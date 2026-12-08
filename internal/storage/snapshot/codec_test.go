@@ -2,15 +2,19 @@ package snapshot_test
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
 
 	raftv1 "github.com/soltiHQ/control-plane/api/gen/solti/raft/v1"
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/domain/wire"
+	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 	"github.com/soltiHQ/control-plane/internal/storage/snapshot"
 	"google.golang.org/protobuf/proto"
@@ -90,11 +94,11 @@ func TestLegacyHeaderRejectedBeforeIncompatibleEntityDecode(t *testing.T) {
 	}
 }
 
-// Snapshots are written in version 4, which carries derived agent credentials,
-// and read in versions 3 and 4. A version-3 snapshot, which a previous version
-// wrote, decodes with its stored credentials as they were, but one that holds a
-// derived credential, which no version-3 writer made, is refused. Versions 2, 1
-// and 5 are refused with the version error.
+// Snapshots are written in version 5 and read in versions 3, 4 and 5. A
+// version-4 snapshot decodes with its derived credentials as they were, and a
+// version-3 one with its stored credentials, but one that holds a derived
+// credential, which no version-3 writer made, is refused. Versions 2, 1 and 6
+// are refused with the version error.
 func TestSnapshotVersions(t *testing.T) {
 	derived, err := model.NewDerivedAgentCredential("agent-1", 1, []byte{1, 2, 3, 4, 5, 6, 7, 8})
 	if err != nil {
@@ -112,18 +116,9 @@ func TestSnapshotVersions(t *testing.T) {
 	if err := proto.Unmarshal(data, &msg); err != nil {
 		t.Fatal(err)
 	}
-	if v := msg.GetHeader().GetVersion(); v != 4 || snapshot.Version != 4 {
-		t.Fatalf("a new snapshot is version %d (Version %d), want 4", v, snapshot.Version)
+	if v := msg.GetHeader().GetVersion(); v != 5 || snapshot.Version != 5 {
+		t.Fatalf("a new snapshot is version %d (Version %d), want 5", v, snapshot.Version)
 	}
-	content, err := snapshot.Unmarshal(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(content.AgentCreds) != 2 || !content.AgentCreds[0].Derived() || content.AgentCreds[0].Generation() != 1 ||
-		content.AgentCreds[1].Derived() || content.AgentCreds[1].Token() != "raw-token" {
-		t.Fatal("a version-4 snapshot changed its credentials on the round trip")
-	}
-
 	encode := func(change func(*raftv1.Snapshot)) []byte {
 		t.Helper()
 		m := proto.Clone(&msg).(*raftv1.Snapshot)
@@ -134,13 +129,23 @@ func TestSnapshotVersions(t *testing.T) {
 		}
 		return out
 	}
+	for _, version := range []uint32{5, 4} {
+		content, err := snapshot.Unmarshal(encode(func(m *raftv1.Snapshot) { m.Header.Version = version }))
+		if err != nil {
+			t.Fatalf("a version-%d snapshot: %v", version, err)
+		}
+		if len(content.AgentCreds) != 2 || !content.AgentCreds[0].Derived() || content.AgentCreds[0].Generation() != 1 ||
+			content.AgentCreds[1].Derived() || content.AgentCreds[1].Token() != "raw-token" {
+			t.Fatalf("a version-%d snapshot changed its credentials on the round trip", version)
+		}
+	}
 	storedOnly := func(version uint32) func(*raftv1.Snapshot) {
 		return func(m *raftv1.Snapshot) {
 			m.Header.Version = version
 			m.AgentCredentials = m.AgentCredentials[1:]
 		}
 	}
-	content, err = snapshot.Unmarshal(encode(storedOnly(3)))
+	content, err := snapshot.Unmarshal(encode(storedOnly(3)))
 	if err != nil {
 		t.Fatalf("a version-3 snapshot: %v", err)
 	}
@@ -156,7 +161,7 @@ func TestSnapshotVersions(t *testing.T) {
 		{"version 3 with a derived credential", encode(func(m *raftv1.Snapshot) { m.Header.Version = 3 }), "version 3 cannot contain derived agent credentials"},
 		{"version 2", encode(storedOnly(2)), "unsupported version 2"},
 		{"version 1", encode(storedOnly(1)), "unsupported version 1"},
-		{"version 5", encode(storedOnly(5)), "unsupported version 5"},
+		{"version 6", encode(storedOnly(6)), "unsupported version 6"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := snapshot.Unmarshal(tc.data); err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -186,7 +191,9 @@ func v4Field(b []byte, num protowire.Number, value any) []byte {
 // A version-4 snapshot, as an earlier Podium wrote it, carries an agent's
 // endpoint, endpoint type, API version and heartbeat interval, and a rollout's
 // task ID, attempts, intent and last push, which the schema now reserves. It
-// restores with those fields discarded and every other field as written.
+// restores with every other field as written, and the fields version 4 did not
+// have at their zero values: an agent at revision 0, a rollout without a
+// manifest.
 func TestRestoreV4SnapshotWithEndpoint(t *testing.T) {
 	const created, updated, seen, stale, pushed, synced = 1_000_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000, 5_000_000_000, 6_000_000_000
 	var header []byte
@@ -247,8 +254,9 @@ func TestRestoreV4SnapshotWithEndpoint(t *testing.T) {
 		t.Fatalf("agent restored as %q, %s/%s, uptime %d, status %s, times %d %d %d %d", a.Name(), a.OS(), a.Arch(), a.UptimeSeconds(), a.Status(),
 			a.CreatedAt().UnixNano(), a.UpdatedAt().UnixNano(), a.LastSeenAt().UnixNano(), a.StaleAt().UnixNano())
 	}
-	if unknown := wire.AgentToProto(a).ProtoReflect().GetUnknown(); len(unknown) != 0 {
-		t.Fatalf("the restored agent carries %d bytes of reserved fields", len(unknown))
+	if a.Revision() != 0 || a.AppliedRevision() != 0 || a.AppliedStoreID() != "" || !a.AppliedAt().IsZero() || a.PurgeOrphans() {
+		t.Fatalf("agent restored at revision %d, applied %d of store %q at %v, purge %v; want none", a.Revision(), a.AppliedRevision(),
+			a.AppliedStoreID(), a.AppliedAt(), a.PurgeOrphans())
 	}
 	r, err := store.GetRollout(ctx, "rid-spec-1-agent-1")
 	if err != nil {
@@ -261,19 +269,129 @@ func TestRestoreV4SnapshotWithEndpoint(t *testing.T) {
 			r.SpecID(), r.AgentID(), r.DesiredGeneration(), r.ObservedGeneration(), r.Status(), r.Error(),
 			r.CreatedAt().UnixNano(), r.UpdatedAt().UnixNano(), r.LastSyncedAt().UnixNano())
 	}
+	if r.Manifest() != nil || r.Revision() != 0 || r.CancelEpoch() != 0 {
+		t.Fatalf("rollout restored with manifest %v, revision %d, cancel epoch %d; want none", r.Manifest(), r.Revision(), r.CancelEpoch())
+	}
+}
 
-	// The snapshot this node writes next holds none of the reserved fields.
-	again, err := snapshot.Marshal(content)
+// A version-5 snapshot carries the store meta in field 13, and the revisions
+// of an agent and the deployed manifest of a rollout. It decodes to what was
+// written, and encodes again to the same bytes. A store meta that no store
+// keeps is refused: an ID that is not 32 lowercase hex characters, or no
+// creation time.
+func TestSnapshotV5RoundTripsStoreMeta(t *testing.T) {
+	meta, err := model.RestoreStoreMeta(strings.Repeat("ab", 16), time.Unix(1000, 7), 42, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := model.NewAgent("agent-1", "edge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.SetCreatedAt(time.Unix(2000, 0))
+	a.SetRevision(42)
+	a.SetAppliedRevision(41)
+	a.SetAppliedStoreID(meta.ID())
+	a.SetAppliedAt(time.Unix(3000, 5))
+	a.SetPurgeOrphans(true)
+	r, err := model.NewRollout("spec-1", "agent-1", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetCreatedAt(time.Unix(2000, 0))
+	r.SetManifest(&taskv1.TaskManifest{
+		ApiVersion: "solti.io/v1", Kind: "Task",
+		Metadata: &taskv1.TaskManifestMeta{Name: "podium-spec-1", Labels: map[string]string{model.ManagedByLabel: model.ManagedByValue(meta.ID())}},
+		Spec:     &taskv1.TaskSpec{Slot: "slot-a", TimeoutMs: 1000},
+	})
+	r.SetRevision(42)
+	r.SetCancelEpoch(2)
+
+	data, err := snapshot.Marshal(inmemory.SnapshotContent{StoreMeta: meta, Agents: []*model.Agent{a}, Rollouts: []*model.Rollout{r}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var msg raftv1.Snapshot
-	if err := proto.Unmarshal(again, &msg); err != nil {
+	if err := proto.Unmarshal(data, &msg); err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range []proto.Message{msg.GetAgents()[0], msg.GetRollouts()[0]} {
-		if unknown := m.ProtoReflect().GetUnknown(); len(unknown) != 0 {
-			t.Fatalf("%T rewritten with %d bytes of reserved fields", m, len(unknown))
+	if v := msg.GetHeader().GetVersion(); v != 5 {
+		t.Fatalf("the snapshot is version %d, want 5", v)
+	}
+	if want := (&raftv1.StoreMetaMsg{Id: meta.ID(), CreatedAtNs: 1_000_000_000_007, Revision: 42, NextLogId: 9}); !proto.Equal(msg.GetStoreMeta(), want) {
+		t.Fatalf("field 13 holds %v, want %v", msg.GetStoreMeta(), want)
+	}
+
+	out, err := snapshot.Unmarshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := out.StoreMeta
+	if got == nil || got.ID() != meta.ID() || !got.CreatedAt().Equal(meta.CreatedAt()) || got.Revision() != 42 || got.NextLogID() != 9 {
+		t.Fatalf("store meta decoded as %+v, want %+v", got, meta)
+	}
+	if len(out.Agents) != 1 || !proto.Equal(wire.AgentToProto(out.Agents[0]), wire.AgentToProto(a)) {
+		t.Fatalf("agents decoded as %v, want %v", out.Agents, wire.AgentToProto(a))
+	}
+	if len(out.Rollouts) != 1 || !proto.Equal(wire.RolloutToProto(out.Rollouts[0]), wire.RolloutToProto(r)) {
+		t.Fatalf("rollouts decoded as %v, want %v", out.Rollouts, wire.RolloutToProto(r))
+	}
+	if again, err := snapshot.Marshal(out); err != nil || !bytes.Equal(again, data) {
+		t.Fatalf("the decoded snapshot encodes differently: %v", err)
+	}
+
+	for name, change := range map[string]func(*raftv1.StoreMetaMsg){
+		"an ID that is not 32 lowercase hex characters": func(m *raftv1.StoreMetaMsg) { m.Id = strings.Repeat("AB", 16) },
+		"no creation time": func(m *raftv1.StoreMetaMsg) { m.CreatedAtNs = 0 },
+	} {
+		m := proto.Clone(&msg).(*raftv1.Snapshot)
+		change(m.StoreMeta)
+		bad, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
 		}
+		if _, err := snapshot.Unmarshal(bad); err == nil {
+			t.Errorf("a store meta with %s decoded", name)
+		}
+	}
+	if _, err := snapshot.Marshal(inmemory.SnapshotContent{StoreMeta: &model.StoreMeta{}}); err == nil {
+		t.Error("the zero store meta encoded")
+	}
+}
+
+// A version-4 snapshot, as every podium before agent pull wrote it, holds no
+// store meta: it decodes to a state without one, which the leader then creates
+// (storage.EnsureStoreMeta).
+func TestSnapshotV4DecodesWithoutStoreMeta(t *testing.T) {
+	a, err := model.NewAgent("agent-1", "edge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.SetCreatedAt(time.Unix(2000, 0))
+	data, err := snapshot.Marshal(inmemory.SnapshotContent{Agents: []*model.Agent{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msg raftv1.Snapshot
+	if err := proto.Unmarshal(data, &msg); err != nil {
+		t.Fatal(err)
+	}
+	msg.Header.Version = 4
+	v4, err := proto.Marshal(&msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	content, err := snapshot.Unmarshal(v4)
+	if err != nil {
+		t.Fatalf("a version-4 snapshot: %v", err)
+	}
+	if content.StoreMeta != nil || len(content.Agents) != 1 {
+		t.Fatalf("a version-4 snapshot decoded with store meta %+v and %d agents, want none and one", content.StoreMeta, len(content.Agents))
+	}
+	store := inmemory.New()
+	store.RestoreFromSnapshot(content)
+	if _, err := store.GetStoreMeta(t.Context()); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("GetStoreMeta after restoring a version-4 snapshot: %v, want ErrNotFound", err)
 	}
 }

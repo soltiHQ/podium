@@ -3,6 +3,7 @@ package model
 import (
 	"testing"
 
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 )
 
@@ -69,5 +70,23 @@ func TestCloneIsIndependent(t *testing.T) {
 	}
 	if cp.DesiredGeneration() != 1 {
 		t.Errorf("clone.DesiredGeneration leaked: got %d, want 1", cp.DesiredGeneration())
+	}
+}
+
+// The deployed manifest is the rollout's own: neither the manifest it was set
+// from, the copy Manifest returns nor a clone shares it.
+func TestManifestDoesNotAlias(t *testing.T) {
+	m := &taskv1.TaskManifest{Metadata: &taskv1.TaskManifestMeta{Name: "task"}}
+	r, _ := NewRollout("spec-1", "agent-1", 1)
+	r.SetManifest(m)
+	m.Metadata.Name = "set"
+	r.Manifest().Metadata.Name = "read"
+	r.Clone().manifest.Metadata.Name = "cloned"
+	if got := r.Manifest().GetMetadata().GetName(); got != "task" {
+		t.Fatalf("manifest name %q, want task", got)
+	}
+	r.SetManifest(nil)
+	if r.Manifest() != nil || r.Clone().Manifest() != nil {
+		t.Fatal("a rollout without a manifest returns one")
 	}
 }

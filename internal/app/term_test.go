@@ -395,8 +395,9 @@ func TestLateQuorumStillSeedsOnce(t *testing.T) {
 
 // Once the administrator is seeded, another node runs bootstrap and changes
 // nothing: one administrator, the same stored password, no password generated,
-// and no password file on another node but one whose seed failed after writing
-// it. The file to trust stays in its data directory.
+// no password file on another node but one whose seed failed after writing it,
+// and the store meta the first leader created. The file to trust stays in its
+// data directory.
 func TestSeedingIsIdempotentAcrossLeaders(t *testing.T) {
 	nodes := clusterNodes(t, "n1", "n2", "n3")
 	for _, n := range nodes {
@@ -407,6 +408,18 @@ func TestSeedingIsIdempotentAcrossLeaders(t *testing.T) {
 	if !ok {
 		t.Fatalf("the password file of %s went away", seed.node.id)
 	}
+	var storeID string
+	waitFor(t, 10*time.Second, "one store meta on every node", func() bool {
+		storeID = ""
+		for _, n := range nodes {
+			m, err := n.app.store.GetStoreMeta(context.Background())
+			if err != nil || (storeID != "" && m.ID() != storeID) {
+				return false
+			}
+			storeID = m.ID()
+		}
+		return true
+	})
 	var others []*clusterNode
 	for _, n := range nodes {
 		if n != seed.node {
@@ -445,6 +458,9 @@ func TestSeedingIsIdempotentAcrossLeaders(t *testing.T) {
 		}
 		if lines := n.logged(t, map[string]any{"message": passwordGenerated}); len(lines) != 0 {
 			t.Fatalf("%s generated a password", n.id)
+		}
+		if m, err := n.app.store.GetStoreMeta(context.Background()); err != nil || m.ID() != storeID {
+			t.Fatalf("%s holds store meta %v, %v after bootstrap ran on %s, want the first leader's, %s", n.id, m, err, next.id, storeID)
 		}
 	}
 	if got, ok := seed.node.passwordFile(t); !ok || got != password {

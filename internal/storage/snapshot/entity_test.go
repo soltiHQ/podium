@@ -9,6 +9,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/domain/wire"
@@ -129,6 +130,11 @@ func TestEntityJSONRoundTrip(t *testing.T) {
 		a.SetStaleAt(created.Add(2 * time.Minute))
 		a.SetCreatedAt(created)
 		a.SetUpdatedAt(created.Add(3 * time.Minute))
+		a.SetRevision(12)
+		a.SetAppliedRevision(11)
+		a.SetAppliedStoreID("store" + nul + "a")
+		a.SetAppliedAt(created.Add(4 * time.Minute))
+		a.SetPurgeOrphans(true)
 		roundTrip(t, agentCodec, a)
 	})
 	t.Run("stored agent credential", func(t *testing.T) {
@@ -265,6 +271,25 @@ func TestEntityJSONRoundTrip(t *testing.T) {
 		r.RestoreState(enum.SyncStatusFailed, 4, "apply failed"+nul, created.Add(2*time.Minute))
 		r.SetCreatedAt(created)
 		r.SetUpdatedAt(created.Add(3 * time.Minute))
+		retries := uint32(3)
+		r.SetManifest(&taskv1.TaskManifest{
+			ApiVersion: "solti.io/v1", Kind: "Task",
+			Metadata: &taskv1.TaskManifestMeta{
+				Name:        "podium-task" + nul,
+				Labels:      map[string]string{model.ManagedByLabel: model.ManagedByValue("store" + nul)},
+				Annotations: map[string]string{"podium.solti.io/spec-id": "spec" + nul + "a"},
+			},
+			Spec: &taskv1.TaskSpec{
+				Slot: "slot" + nul,
+				Workload: &taskv1.TaskWorkload{ApiVersion: "example.workloads/v1", Kind: "Job", Spec: &taskv1.TaskWorkload_Extension{
+					Extension: &taskv1.ExtensionTask{Spec: &taskv1.RawExtension{Raw: []byte(`{"args":["a\u0000b"]}`)}},
+				}},
+				TimeoutMs: 45000, Restart: taskv1.RestartPolicy_RESTART_POLICY_ON_FAILURE, MaxRetries: &retries,
+				Backoff: &taskv1.BackoffPolicy{Jitter: taskv1.JitterPolicy_JITTER_POLICY_FULL, FirstMs: 250, MaxMs: 9000, Factor: 1.5},
+			},
+		})
+		r.SetRevision(7)
+		r.SetCancelEpoch(2)
 		roundTrip(t, rolloutCodec, r)
 	})
 	t.Run("execution record", func(t *testing.T) {
@@ -313,6 +338,13 @@ func TestEntityJSONRefusesWhatItCannotCarry(t *testing.T) {
 		{"a last-seen time at the Unix epoch", func(t *testing.T) ([]byte, error) {
 			return snapshot.MarshalAgentJSON(agent(t, func(a *model.Agent) { a.SetLastSeenAt(time.Unix(0, 0)) }))
 		}},
+		{"an applied time after 2262", func(t *testing.T) ([]byte, error) {
+			return snapshot.MarshalAgentJSON(agent(t, func(a *model.Agent) { a.SetAppliedAt(time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)) }))
+		}},
+		{"a nil store meta", func(*testing.T) ([]byte, error) { return snapshot.MarshalStoreMetaJSON(nil) }},
+		{"a store created at the Unix epoch", func(*testing.T) ([]byte, error) {
+			return snapshot.MarshalStoreMetaJSON(model.NewStoreMeta(time.Unix(0, 0)))
+		}},
 		{"a workload body the message cannot represent", func(t *testing.T) ([]byte, error) {
 			s, err := model.NewSpec("spec-a", "job", "slot")
 			if err != nil {
@@ -340,6 +372,34 @@ func TestEntityJSONRefusesWhatItCannotCarry(t *testing.T) {
 				t.Errorf("marshal: %q, %v; want storage.ErrInvalidArgument", b, err)
 			}
 		})
+	}
+}
+
+// TestStoreMetaJSONRoundTrip writes the store meta, every field set, and reads
+// it back; a body whose ID is not 32 lowercase hex characters is corrupt.
+func TestStoreMetaJSONRoundTrip(t *testing.T) {
+	want, err := model.RestoreStoreMeta("0123456789abcdef0123456789abcdef", created, 42, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := snapshot.MarshalStoreMetaJSON(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := snapshot.UnmarshalStoreMetaJSON(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(wire.StoreMetaToProto(got), wire.StoreMetaToProto(want)) {
+		t.Errorf("round trip:\n got %v\nwant %v", wire.StoreMetaToProto(got), wire.StoreMetaToProto(want))
+	}
+	for name, body := range map[string]string{
+		"an ID that is not hex": `{"id":"store-a","createdAtNs":"1"}`,
+		"no creation time":      `{"id":"0123456789abcdef0123456789abcdef"}`,
+	} {
+		if _, err := snapshot.UnmarshalStoreMetaJSON([]byte(body)); !errors.Is(err, storage.ErrInternal) {
+			t.Errorf("unmarshal of a body with %s: %v, want storage.ErrInternal", name, err)
+		}
 	}
 }
 

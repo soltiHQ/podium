@@ -395,8 +395,11 @@ func (s *Service) SweepCredentials(ctx context.Context) (CredentialSweep, error)
 	return res, nil
 }
 
-// Upsert an agent. The row keeps its creation time and the labels that the
-// control plane owns.
+// Upsert an agent. The row keeps its creation time, the labels that the control
+// plane owns, its revision and its purge request; the applied revision, store
+// and time are m's. A new row takes the next revision of the store meta, in the
+// same transaction, and asks for no purge; without a store meta it is refused,
+// with an error wrapping storage.ErrNotFound.
 //
 // The result says what the sync changed in the row: see UpsertResult. It is
 // judged inside the transaction, against the row the sync replaces, and is zero
@@ -420,12 +423,23 @@ func (s *Service) Upsert(ctx context.Context, m *model.Agent) (UpsertResult, err
 			// existing row that was not, or an uptime that went down.
 			res.Reconnected = m.ReconnectedSince(existing.Status(), existing.UptimeSeconds())
 			m.SetCreatedAt(existing.CreatedAt())
+			m.SetRevision(existing.Revision())
+			m.SetPurgeOrphans(existing.PurgeOrphans())
 			for k, v := range existing.LabelsAll() {
 				m.LabelAdd(k, v)
 			}
 			res.Visible = m.ChangedVisiblySince(existing)
 		case errors.Is(err, storage.ErrNotFound):
 			res = UpsertResult{Visible: true, Reconnected: true}
+			meta, err := tx.GetStoreMeta(ctx)
+			if err != nil {
+				return fmt.Errorf("agent: the store meta: %w", err)
+			}
+			m.SetRevision(meta.NextRevision())
+			m.SetPurgeOrphans(false)
+			if err := tx.UpsertStoreMeta(ctx, meta); err != nil {
+				return err
+			}
 		default:
 			return err
 		}

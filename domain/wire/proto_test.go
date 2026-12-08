@@ -33,6 +33,11 @@ func TestAgent_ProtoRoundtrip(t *testing.T) {
 	a.SetCreatedAt(nowTruncated())
 	a.SetUpdatedAt(a.CreatedAt())
 	a.SetLastSeenAt(a.CreatedAt())
+	a.SetRevision(9)
+	a.SetAppliedRevision(8)
+	a.SetAppliedStoreID("0123456789abcdef0123456789abcdef")
+	a.SetAppliedAt(a.CreatedAt().Add(time.Second))
+	a.SetPurgeOrphans(true)
 
 	data, err := proto.Marshal(wire.AgentToProto(a))
 	if err != nil {
@@ -58,6 +63,10 @@ func TestAgent_ProtoRoundtrip(t *testing.T) {
 	}
 	if v, _ := back.Label("env"); v != "prod" {
 		t.Fatalf("label: got %q", v)
+	}
+	if back.Revision() != 9 || back.AppliedRevision() != 8 || back.AppliedStoreID() != a.AppliedStoreID() ||
+		!back.AppliedAt().Equal(a.AppliedAt()) || !back.PurgeOrphans() {
+		t.Fatalf("revisions: %d, applied %d of %q at %v, purge %v", back.Revision(), back.AppliedRevision(), back.AppliedStoreID(), back.AppliedAt(), back.PurgeOrphans())
 	}
 }
 

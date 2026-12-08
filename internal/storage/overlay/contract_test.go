@@ -1087,6 +1087,45 @@ func readYourWrites() []rywCase {
 				return listingOrder(rows, append(tied, workloadSchema(t, "a", 1).ID())...)
 			},
 		},
+
+		// Store meta.
+		{
+			"GetStoreMeta/created", "GetStoreMeta",
+			func(t *testing.T, tx storage.Storage) error {
+				return tx.UpsertStoreMeta(t.Context(), storeMeta(t, 1))
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				m, err := tx.GetStoreMeta(t.Context())
+				if err != nil {
+					return err
+				}
+				return field("ID", m.ID(), storeMeta(t, 1).ID())
+			},
+		},
+		{
+			"GetStoreMeta/bumped", "GetStoreMeta",
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				if err := tx.UpsertStoreMeta(ctx, storeMeta(t, 1)); err != nil {
+					return err
+				}
+				return errors.Join(storage.BumpAgentRevision(ctx, tx, "agent-b"), storage.BumpAgentRevision(ctx, tx, "agent-b"))
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				m, err := tx.GetStoreMeta(t.Context())
+				if err != nil {
+					return err
+				}
+				a, err := tx.GetAgent(t.Context(), "agent-b")
+				if err != nil {
+					return err
+				}
+				return errors.Join(
+					field("revision of the store", strconv.FormatUint(m.Revision(), 10), "2"),
+					field("revision of agent-b", strconv.FormatUint(a.Revision(), 10), "2"),
+				)
+			},
+		},
 	}
 }
 
@@ -1551,4 +1590,15 @@ func workloadSchema(t *testing.T, name string, created int) *model.WorkloadSchem
 		t.Fatal(err)
 	}
 	return w
+}
+
+// storeMeta returns a store meta created created minutes after the suite's
+// epoch, its counters at zero.
+func storeMeta(t *testing.T, created int) *model.StoreMeta {
+	t.Helper()
+	m, err := model.RestoreStoreMeta(strings.Repeat("5e", 16), minute(created), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
 }

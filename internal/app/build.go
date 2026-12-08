@@ -179,7 +179,8 @@ func withDatabaseHooks(h *databaseHooks) clusterOption {
 // uses, plus a shutdown function for the storage resources (nil for memory)
 // and, in raft mode, the node's cluster administration, which the cluster service
 // changes the membership through and which gives the node's configuration check
-// (nil in memory and in the database mode).
+// (nil in memory and in the database mode). A memory store gets its store meta
+// here; on raft and in the database mode the leader creates it (seedingRunner).
 func buildCluster(cfg cluster.Config, logger zerolog.Logger, opts ...clusterOption) (storage.Storage, cluster.Leadership, *event.Hub, func(), *raftpkg.Admin, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, nil, nil, nil, nil, fmt.Errorf("cluster: %w", err)
@@ -193,6 +194,9 @@ func buildCluster(cfg cluster.Config, logger zerolog.Logger, opts ...clusterOpti
 	switch cfg.Backend {
 	case "", cluster.BackendMemory:
 		logger.Warn().Msg("backend memory: control-plane state will be lost on restart")
+		if _, err := storage.EnsureStoreMeta(o.ctx, inner, time.Now()); err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
 		return inner, memory.NewLeadership(), hub, nil, nil, nil
 	case cluster.BackendRaft:
 		disco, err := discovery.New(cfg.Discovery)
@@ -337,17 +341,21 @@ func bootstrapOptions(cfg config.Config) bootstrap.Options {
 // seedingRunner is the runner that seeds the shared state on a raft node, or a
 // replica of the database mode. At the start of each leadership term of the
 // replica, once the term's WaitReady saw every committed write applied (the
-// database mode's terms need no wait), it runs the whole bootstrap.Run: the
-// built-in roles are reconciled to this replica's definitions, and the
-// administrator is seeded only when the user table is empty or a first seed
-// stopped halfway, through the store, whose writes only the leader makes. It
-// retries a failure while the replica leads, and leaves a lost term to the next
-// one (see [base.NewTermTask]). Its log lines go to logger, which New makes name
-// the replica (replicaLogger): on raft, the node whose line says a password was
-// generated holds the password file.
-func seedingRunner(cfg config.Config, logger zerolog.Logger, leadership cluster.Leadership, svc services) *base.Runner {
+// database mode's terms need no wait), it creates the store meta through store
+// unless the state holds one (storage.EnsureStoreMeta), then runs the whole
+// bootstrap.Run: the built-in roles are reconciled to this replica's
+// definitions, and the administrator is seeded only when the user table is
+// empty or a first seed stopped halfway, through the store, whose writes only
+// the leader makes. It retries a failure while the replica leads, and leaves a
+// lost term to the next one (see [base.NewTermTask]). Its log lines go to
+// logger, which New makes name the replica (replicaLogger): on raft, the node
+// whose line says a password was generated holds the password file.
+func seedingRunner(cfg config.Config, logger zerolog.Logger, leadership cluster.Leadership, store storage.Storage, svc services) *base.Runner {
 	opts := bootstrapOptions(cfg)
 	return base.NewTermTask("bootstrap", leadership, logger, func(ctx context.Context) error {
+		if _, err := storage.EnsureStoreMeta(ctx, store, time.Now()); err != nil {
+			return err
+		}
 		return bootstrap.Run(ctx, logger, opts, svc.role, svc.user, svc.credential)
 	})
 }

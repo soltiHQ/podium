@@ -15,6 +15,7 @@ import (
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/event"
 	raftpkg "github.com/soltiHQ/control-plane/internal/raft"
+	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 )
 
@@ -37,6 +38,7 @@ func (s *bufSink) reader() io.ReadCloser       { return io.NopCloser(bytes.NewRe
 // for later GET lookups in the assertions.
 type populated struct {
 	rolloutID string
+	storeID   string
 }
 
 // populateStore inserts one of every entity type so a round-trip test
@@ -113,7 +115,15 @@ func populateStore(t *testing.T, store *inmemory.Store) populated {
 	if err := store.UpsertRollout(ctx, ro); err != nil {
 		t.Fatal(err)
 	}
-	return populated{rolloutID: ro.ID()}
+
+	meta, err := storage.EnsureStoreMeta(ctx, store, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.BumpAgentRevision(ctx, store, "a1"); err != nil {
+		t.Fatal(err)
+	}
+	return populated{rolloutID: ro.ID(), storeID: meta.ID()}
 }
 
 // TestFSM_SnapshotRoundtrip — full state survives a Persist→Restore cycle.
@@ -169,6 +179,12 @@ func TestFSM_SnapshotRoundtrip(t *testing.T) {
 	}
 	if got, err := dstStore.GetRollout(ctx, src.rolloutID); err != nil || got.SpecID() != "sp1" {
 		t.Fatalf("rollout: %+v err=%v", got, err)
+	}
+	if got, err := dstStore.GetStoreMeta(ctx); err != nil || got.ID() != src.storeID || got.Revision() != 1 {
+		t.Fatalf("store meta: %+v err=%v", got, err)
+	}
+	if got, err := dstStore.GetAgent(ctx, "a1"); err != nil || got.Revision() != 1 {
+		t.Fatalf("agent revision: %+v err=%v", got, err)
 	}
 }
 

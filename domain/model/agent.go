@@ -32,6 +32,12 @@ type Agent struct {
 	metadata     map[string]string
 	labels       map[string]string
 	capabilities []RunnerCapability
+
+	revision        uint64
+	appliedRevision uint64
+	appliedStoreID  string
+	appliedAt       time.Time
+	purgeOrphans    bool
 }
 
 // NewAgent creates a new agent domain entity.
@@ -210,6 +216,40 @@ func (a *Agent) StaleAt() time.Time { return a.staleAt }
 // SetStaleAt sets the staleness deadline for the agent.
 func (a *Agent) SetStaleAt(t time.Time) { a.staleAt = t }
 
+// Revision returns the revision of the agent's desired state: a revision of
+// the store's sequence (StoreMeta), which a change of that state takes.
+func (a *Agent) Revision() uint64 { return a.revision }
+
+// SetRevision sets the revision of the agent's desired state.
+func (a *Agent) SetRevision(r uint64) { a.revision = r }
+
+// AppliedRevision returns the revision the agent last reported applied.
+func (a *Agent) AppliedRevision() uint64 { return a.appliedRevision }
+
+// SetAppliedRevision sets the revision the agent reported applied.
+func (a *Agent) SetAppliedRevision(r uint64) { a.appliedRevision = r }
+
+// AppliedStoreID returns the ID of the store whose revision the agent last
+// reported applied.
+func (a *Agent) AppliedStoreID() string { return a.appliedStoreID }
+
+// SetAppliedStoreID sets the ID of the store whose revision the agent reported
+// applied.
+func (a *Agent) SetAppliedStoreID(id string) { a.appliedStoreID = id }
+
+// AppliedAt returns when the agent last reported an applied revision.
+func (a *Agent) AppliedAt() time.Time { return a.appliedAt }
+
+// SetAppliedAt sets when the agent reported an applied revision.
+func (a *Agent) SetAppliedAt(t time.Time) { a.appliedAt = t }
+
+// PurgeOrphans reports whether the agent's desired state asks it to delete the
+// tasks that the label of another store marks.
+func (a *Agent) PurgeOrphans() bool { return a.purgeOrphans }
+
+// SetPurgeOrphans sets whether the agent's desired state asks for that purge.
+func (a *Agent) SetPurgeOrphans(v bool) { a.purgeOrphans = v }
+
 // CreatedAt returns the creation timestamp.
 func (a *Agent) CreatedAt() time.Time { return a.createdAt }
 
@@ -341,5 +381,11 @@ func (a *Agent) Clone() *Agent {
 		status:     a.status,
 		lastSeenAt: a.lastSeenAt,
 		staleAt:    a.staleAt,
+
+		revision:        a.revision,
+		appliedRevision: a.appliedRevision,
+		appliedStoreID:  a.appliedStoreID,
+		appliedAt:       a.appliedAt,
+		purgeOrphans:    a.purgeOrphans,
 	}
 }

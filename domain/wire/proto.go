@@ -70,6 +70,12 @@ func AgentToProto(a *model.Agent) *raftv1.AgentMsg {
 		Metadata:      md,
 		Labels:        lbl,
 		Capabilities:  CapabilitiesToProto(a.Capabilities()),
+
+		Revision:        a.Revision(),
+		AppliedRevision: a.AppliedRevision(),
+		AppliedStoreId:  a.AppliedStoreID(),
+		PurgeOrphans:    a.PurgeOrphans(),
+		AppliedAtNs:     timeToUnixNano(a.AppliedAt()),
 	}
 }
 
@@ -94,6 +100,11 @@ func AgentFromProto(p *raftv1.AgentMsg) (*model.Agent, error) {
 	a.SetMetadata(p.GetMetadata())
 	a.SetLabels(p.GetLabels())
 	a.SetCapabilities(CapabilitiesFromProto(p.GetCapabilities()))
+	a.SetRevision(p.GetRevision())
+	a.SetAppliedRevision(p.GetAppliedRevision())
+	a.SetAppliedStoreID(p.GetAppliedStoreId())
+	a.SetPurgeOrphans(p.GetPurgeOrphans())
+	a.SetAppliedAt(timeFromUnixNano(p.GetAppliedAtNs()))
 	return a, nil
 }
 
@@ -510,6 +521,9 @@ func RolloutToProto(r *model.Rollout) *raftv1.RolloutMsg {
 		CreatedAtNs:        timeToUnixNano(r.CreatedAt()),
 		UpdatedAtNs:        timeToUnixNano(r.UpdatedAt()),
 		LastSyncedAtNs:     timeToUnixNano(r.LastSyncedAt()),
+		Manifest:           r.Manifest(),
+		Revision:           r.Revision(),
+		CancelEpoch:        r.CancelEpoch(),
 	}
 }
 
@@ -526,6 +540,9 @@ func RolloutFromProto(p *raftv1.RolloutMsg) (*model.Rollout, error) {
 		timeFromUnixNano(p.GetLastSyncedAtNs()))
 	r.SetCreatedAt(timeFromUnixNano(p.GetCreatedAtNs()))
 	r.SetUpdatedAt(timeFromUnixNano(p.GetUpdatedAtNs()))
+	r.SetManifest(p.GetManifest())
+	r.SetRevision(p.GetRevision())
+	r.SetCancelEpoch(p.GetCancelEpoch())
 	return r, nil
 }
 
@@ -554,4 +571,25 @@ func WorkloadSchemaFromProto(m *raftv1.WorkloadSchemaMsg) (*model.WorkloadSchema
 		return nil, fmt.Errorf("workload schema: missing message")
 	}
 	return model.NewWorkloadSchema(m.GetFingerprint(), m.GetApiVersion(), m.GetKind(), m.GetSchema(), m.GetFirstAgentId(), timeFromUnixNano(m.GetFirstSeenAtNs()))
+}
+
+// StoreMetaToProto encodes the store meta as raft's message.
+func StoreMetaToProto(m *model.StoreMeta) *raftv1.StoreMetaMsg {
+	if m == nil {
+		return nil
+	}
+	return &raftv1.StoreMetaMsg{
+		Id:          m.ID(),
+		CreatedAtNs: timeToUnixNano(m.CreatedAt()),
+		Revision:    m.Revision(),
+		NextLogId:   m.NextLogID(),
+	}
+}
+
+// StoreMetaFromProto decodes raft's message; the model checks the ID.
+func StoreMetaFromProto(m *raftv1.StoreMetaMsg) (*model.StoreMeta, error) {
+	if m == nil {
+		return nil, fmt.Errorf("store meta: missing message")
+	}
+	return model.RestoreStoreMeta(m.GetId(), timeFromUnixNano(m.GetCreatedAtNs()), m.GetRevision(), m.GetNextLogId())
 }

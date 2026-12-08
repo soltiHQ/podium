@@ -28,6 +28,7 @@ var schemaTables = []string{
 	"podium_schema_migrations",
 	"podium_sessions",
 	"podium_specs",
+	"podium_store_meta",
 	"podium_users",
 	"podium_verifiers",
 	"podium_workload_schemas",

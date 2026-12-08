@@ -210,6 +210,11 @@ func newAgent(t *testing.T, p model.AgentParams, v int, created time.Time) *mode
 	a.SetStaleAt(created.Add(time.Duration(v+2)*time.Minute + 30*time.Second))
 	a.SetCreatedAt(created)
 	a.SetUpdatedAt(created.Add(time.Duration(v+3) * time.Minute))
+	a.SetRevision(uint64(10 + v))
+	a.SetAppliedRevision(uint64(8 + v))
+	a.SetAppliedStoreID(fmt.Sprintf("%032x", v+1))
+	a.SetAppliedAt(created.Add(time.Duration(v+4) * time.Minute))
+	a.SetPurgeOrphans(v%2 == 0)
 	return a
 }
 
@@ -261,4 +266,9 @@ func equalAgent(t *testing.T, what string, got, want *model.Agent) {
 	f.instant("StaleAt", got.StaleAt(), want.StaleAt())
 	f.instant("CreatedAt", got.CreatedAt(), want.CreatedAt())
 	f.instant("UpdatedAt", got.UpdatedAt(), want.UpdatedAt())
+	f.same("Revision", got.Revision(), want.Revision())
+	f.same("AppliedRevision", got.AppliedRevision(), want.AppliedRevision())
+	f.same("AppliedStoreID", got.AppliedStoreID(), want.AppliedStoreID())
+	f.instant("AppliedAt", got.AppliedAt(), want.AppliedAt())
+	f.same("PurgeOrphans", got.PurgeOrphans(), want.PurgeOrphans())
 }

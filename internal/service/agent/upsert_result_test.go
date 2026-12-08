@@ -81,7 +81,7 @@ func TestUpsertReportsWhatTheSyncChanged(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			store := inmemory.New()
+			store := storeWithMeta(t)
 			svc := New(store, zerolog.New(io.Discard))
 			if tc.stored {
 				first, err := model.NewAgentFrom(syncParams(100))
@@ -197,7 +197,7 @@ func TestUpsertFailureInsideTheTransactionReportsNothing(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			store := inmemory.New()
+			store := storeWithMeta(t)
 			if tc.stored {
 				first, err := model.NewAgentFrom(syncParams(100))
 				if err != nil {

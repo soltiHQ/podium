@@ -202,9 +202,9 @@ func TestNewRejectsLegacySnapshotBeforeTransportAndWritableOpen(t *testing.T) {
 }
 
 // The preflight reads what this version reads: commands and snapshots of
-// versions 3 and 4 pass, a derived credential among them, and version 2 stops
-// the start with the version error before raft replays anything.
-func TestPreflightKnowsVersion4(t *testing.T) {
+// versions 3, 4 and 5 pass, a derived credential among them, and version 2
+// stops the start with the version error before raft replays anything.
+func TestPreflightKnowsVersion5(t *testing.T) {
 	generation := uint32(0)
 	derived := &raftv1.Op{Op: &raftv1.Op_AgentCredentialUpsert{AgentCredentialUpsert: &raftv1.AgentCredentialMsg{
 		AgentId: "a1", Generation: &generation, SecretId: []byte{1, 2, 3, 4, 5, 6, 7, 8}, CreatedAtNs: 1, UpdatedAtNs: 1,
@@ -222,11 +222,15 @@ func TestPreflightKnowsVersion4(t *testing.T) {
 		return data
 	}
 	logs := hraft.NewInmemStore()
-	if err := logs.StoreLogs([]*hraft.Log{{Index: 1, Type: hraft.LogCommand, Data: relabel(3)}, {Index: 2, Type: hraft.LogCommand, Data: current}}); err != nil {
+	if err := logs.StoreLogs([]*hraft.Log{
+		{Index: 1, Type: hraft.LogCommand, Data: relabel(3)},
+		{Index: 2, Type: hraft.LogCommand, Data: relabel(4)},
+		{Index: 3, Type: hraft.LogCommand, Data: current},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := preflightLogs(logs); err != nil {
-		t.Fatalf("a log of version-3 and version-4 commands: %v", err)
+		t.Fatalf("a log of version-3, version-4 and version-5 commands: %v", err)
 	}
 	old := hraft.NewInmemStore()
 	if err := old.StoreLog(&hraft.Log{Index: 1, Type: hraft.LogCommand, Data: relabel(2)}); err != nil {
@@ -249,7 +253,8 @@ func TestPreflightKnowsVersion4(t *testing.T) {
 		data []byte
 		want string // "" for a pass
 	}{
-		{"version 4 with a derived credential", withDerived, ""},
+		{"version 5 with a derived credential", withDerived, ""},
+		{"version 4", mustSnapshot(t, 4), ""},
 		{"version 3", mustSnapshot(t, 3), ""},
 		{"version 2", mustSnapshot(t, 2), "unsupported version 2"},
 	} {

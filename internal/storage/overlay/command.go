@@ -11,9 +11,11 @@ import (
 const (
 	// CommandMagic starts every SOLTI-CMD command, before its version byte.
 	CommandMagic = "SOLTI-CMD"
-	// CommandVersion is the version EncodeCommand writes, which carries derived
-	// agent credentials. DecodeCommand also reads version 3, which has none.
-	CommandVersion byte = 4
+	// CommandVersion is the version EncodeCommand writes, which carries the store
+	// meta, an agent's revisions and a rollout's deployed manifest. DecodeCommand
+	// also reads version 4, which has none of them, and version 3, which has no
+	// derived agent credentials either.
+	CommandVersion byte = 5
 )
 
 // EncodeCommand frames ops as a SOLTI-CMD command: a format guard before the
@@ -32,19 +34,20 @@ func EncodeCommand(ops []*raftv1.Op) ([]byte, error) {
 	return data, nil
 }
 
-// DecodeCommand returns the command EncodeCommand framed, or one of version 3. It
-// refuses a headerless legacy command, another version, an unknown or missing
-// operation, unknown fields of the command or of an operation, and a derived
-// agent credential in a version 3 command. Commands of versions 3 and 4 then
-// decode with the fields the schema has since reserved discarded: the agent's
-// endpoint, endpoint type, API version and heartbeat interval, and the
-// rollout's task ID, attempts, intent and last push.
+// DecodeCommand returns the command EncodeCommand framed, or one of versions 3
+// and 4. It refuses a headerless legacy command, another version, an unknown or
+// missing operation, unknown fields of the command or of an operation, and a
+// derived agent credential in a version 3 command. Commands of versions 3 and 4
+// then decode a second time, with the fields the schema has since reserved
+// discarded: the agent's endpoint, endpoint type, API version and heartbeat
+// interval, and the rollout's task ID, attempts, intent and last push. A
+// command of version 5 is decoded once.
 func DecodeCommand(data []byte) (*raftv1.Command, error) {
 	if len(data) < len(CommandMagic)+1 || !bytes.HasPrefix(data, []byte(CommandMagic)) {
 		return nil, fmt.Errorf("unsupported legacy command format; back up the data directory and migrate offline with a compatible Podium version")
 	}
 	version := data[len(CommandMagic)]
-	if version != CommandVersion && version != 3 {
+	if version != CommandVersion && version != 3 && version != 4 {
 		return nil, fmt.Errorf("unsupported command version %d (want %d); use a compatible Podium version or migrate the backed-up data directory offline", version, CommandVersion)
 	}
 	payload := data[len(CommandMagic)+1:]

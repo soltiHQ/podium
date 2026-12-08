@@ -44,6 +44,9 @@ type state struct {
 	executions  *GenericStore[*model.ExecutionRecord]
 
 	workloadSchemas *GenericStore[*model.WorkloadSchema]
+
+	// meta is the store meta, nil before it is created; the gate guards it.
+	meta *model.StoreMeta
 }
 
 // New creates a new in-memory store with an empty state.

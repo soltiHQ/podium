@@ -21,12 +21,15 @@ func withVersion(command []byte, version byte) []byte {
 	return out
 }
 
-// Commands are written in version 4, which carries derived agent credentials,
-// and read in versions 3 and 4. A version-3 command, which a previous version
-// logged, decodes as written, but one that carries a derived credential, which
-// no version-3 writer made, is refused. Versions 2, 1 and 5 are refused with
-// the version error, and a command or an operation that carries a field the
-// schema does not know is refused too.
+// Commands are written in version 5, which carries the store meta, an agent's
+// revisions and a rollout's deployed manifest, and read in versions 3, 4 and 5.
+// A version-4 command decodes as written, its derived credentials included, and
+// a version-3 one too, but one that carries a derived credential, which no
+// version-3 writer made, is refused. Versions 2, 1 and 6 are refused with the
+// version error, and a command or an operation that carries a field the schema
+// does not know is refused too. Only commands of versions 3 and 4 are decoded a
+// second time, with such fields of their operations' messages discarded: a
+// version-5 command is decoded once.
 func TestCommandVersions(t *testing.T) {
 	generation := uint32(1)
 	derived := &raftv1.Op{Op: &raftv1.Op_AgentCredentialUpsert{AgentCredentialUpsert: &raftv1.AgentCredentialMsg{
@@ -35,19 +38,34 @@ func TestCommandVersions(t *testing.T) {
 	stored := &raftv1.Op{Op: &raftv1.Op_AgentCredentialUpsert{AgentCredentialUpsert: &raftv1.AgentCredentialMsg{
 		AgentId: "agent-2", Token: "raw-token", CreatedAtNs: 1, UpdatedAtNs: 1,
 	}}}
+	meta := &raftv1.Op{Op: &raftv1.Op_StoreMetaUpsert{StoreMetaUpsert: &raftv1.StoreMetaMsg{
+		Id: strings.Repeat("ab", 16), CreatedAtNs: 1, Revision: 7, NextLogId: 3,
+	}}}
+	current, err := overlay.EncodeCommand([]*raftv1.Op{stored, derived, meta})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := current[len(overlay.CommandMagic)]; v != 5 || overlay.CommandVersion != 5 {
+		t.Fatalf("a new command is version %d (CommandVersion %d), want 5", v, overlay.CommandVersion)
+	}
+	decoded, err := overlay.DecodeCommand(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(decoded, &raftv1.Command{Ops: []*raftv1.Op{stored, derived, meta}}) {
+		t.Fatal("a version-5 command changed on its round trip")
+	}
+
 	withDerived, err := overlay.EncodeCommand([]*raftv1.Op{stored, derived})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v := withDerived[len(overlay.CommandMagic)]; v != 4 || overlay.CommandVersion != 4 {
-		t.Fatalf("a new command is version %d (CommandVersion %d), want 4", v, overlay.CommandVersion)
-	}
-	decoded, err := overlay.DecodeCommand(withDerived)
+	decoded, err = overlay.DecodeCommand(withVersion(withDerived, 4))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("a version-4 command: %v", err)
 	}
 	if !proto.Equal(decoded, &raftv1.Command{Ops: []*raftv1.Op{stored, derived}}) {
-		t.Fatal("a version-4 command changed on its round trip")
+		t.Fatal("a version-4 command did not decode as written")
 	}
 
 	storedOnly, err := overlay.EncodeCommand([]*raftv1.Op{stored, {Op: &raftv1.Op_AgentDelete{AgentDelete: "agent-3"}}})
@@ -77,7 +95,7 @@ func TestCommandVersions(t *testing.T) {
 		}}}), 3), "derived agent credential requires command version 4"},
 		{"version 2", withVersion(storedOnly, 2), "unsupported command version 2"},
 		{"version 1", withVersion(storedOnly, 1), "unsupported command version 1"},
-		{"version 5", withVersion(storedOnly, 5), "unsupported command version 5"},
+		{"version 6", withVersion(storedOnly, 6), "unsupported command version 6"},
 		{"an unknown command field", append(append([]byte(nil), storedOnly...), unknown...), "unknown command fields"},
 		{"an unknown operation field", mustEncode(t, opWithUnknown), "unknown or missing command operation"},
 	} {
@@ -86,6 +104,19 @@ func TestCommandVersions(t *testing.T) {
 				t.Fatalf("DecodeCommand: %v, want an error naming %q", err, tc.want)
 			}
 		})
+	}
+
+	// An agent with the endpoint the schema now reserves, in each version.
+	agent := v4Field(v4Field(nil, 1, "agent-1"), 3, "http://10.0.0.5:8085")
+	payload := v4Field(nil, 1, v4Field(nil, 1, agent))
+	for version, kept := range map[byte]bool{3: false, 4: false, 5: true} {
+		decoded, err := overlay.DecodeCommand(append(append([]byte(overlay.CommandMagic), version), payload...))
+		if err != nil {
+			t.Fatalf("a version-%d command with a field the schema reserves: %v", version, err)
+		}
+		if got := len(decoded.GetOps()[0].GetAgentUpsert().ProtoReflect().GetUnknown()) != 0; got != kept {
+			t.Errorf("a version-%d command kept the reserved field: %v, want %v", version, got, kept)
+		}
 	}
 }
 

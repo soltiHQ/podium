@@ -550,6 +550,7 @@ type Counter interface {
 type Storage interface {
 	ExecutionStore
 	WorkloadSchemaStore
+	StoreMetaStore
 	CredentialStore
 	FilterFactory
 	VerifierStore

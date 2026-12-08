@@ -359,7 +359,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		clusterLogger = dbHooks.logger
 	}
 	if elected {
-		runners = append(runners, seedingRunner(cfg, replicaLogger(cfg, clusterLogger, leadership), leaderOnly, svc))
+		runners = append(runners, seedingRunner(cfg, replicaLogger(cfg, clusterLogger, leadership), leaderOnly, store, svc))
 	}
 	// While another replica leads, the check compares this replica's digests
 	// with the leader's, at each change of leader.

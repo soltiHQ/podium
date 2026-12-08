@@ -210,9 +210,10 @@ func noSecrets(t *testing.T, secrets []string, texts map[string]string) {
 	}
 }
 
-// An app on Postgres serves: it migrates the empty database, takes the lease
-// and seeds the administrator with SOLTI_BOOTSTRAP_ADMIN_PASSWORD, /readyz and
-// /leaderz answer 200, a user created through the API is read back through it,
+// An app on Postgres serves: it migrates the empty database, takes the lease,
+// creates the store meta and seeds the administrator with
+// SOLTI_BOOTSTRAP_ADMIN_PASSWORD, /readyz and /leaderz answer 200, a user
+// created through the API is read back through it,
 // the listing through the replica's pool, and the metrics show the leader, the
 // three pools and a store that serves. Each pool and the events listener name
 // themselves in pg_stat_activity. No log line, metric or /version carries the
@@ -228,6 +229,9 @@ func TestDatabaseModeServes(t *testing.T) {
 	opsAnswers(t, ops(), "/readyz", 200, "ok")
 	opsAnswers(t, ops(), "/leaderz", 200, "ok")
 	waitFor(t, 10*time.Second, "the leader seeding the administrator", func() bool { return adminSeeded(n.app.store, dbAdminPassword) })
+	if _, err := n.app.store.GetStoreMeta(context.Background()); err != nil {
+		t.Fatalf("the store meta once the leader seeded: %v", err)
+	}
 	// The seed writes through the store: its lines name the primary and the
 	// replica that seeded. It logs its line once the commit that adminSeeded saw
 	// returned.

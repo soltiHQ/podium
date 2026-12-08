@@ -45,7 +45,7 @@ func MarshalAgentJSON(a *model.Agent) ([]byte, error) {
 	if a == nil {
 		return nil, refused("agent", "it is nil")
 	}
-	if err := carried("agent", false, a.CreatedAt(), a.UpdatedAt(), a.LastSeenAt(), a.StaleAt()); err != nil {
+	if err := carried("agent", false, a.CreatedAt(), a.UpdatedAt(), a.LastSeenAt(), a.StaleAt(), a.AppliedAt()); err != nil {
 		return nil, err
 	}
 	return encode("agent", wire.AgentToProto(a))
@@ -335,4 +335,26 @@ func UnmarshalWorkloadSchemaJSON(b []byte) (*model.WorkloadSchema, error) {
 	}
 	w, err := wire.WorkloadSchemaFromProto(&m)
 	return restored("workload schema", w, err)
+}
+
+// MarshalStoreMetaJSON encodes m as the JSON of raftv1.StoreMetaMsg.
+func MarshalStoreMetaJSON(m *model.StoreMeta) ([]byte, error) {
+	if m == nil {
+		return nil, refused("store meta", "it is nil")
+	}
+	if err := carried("store meta", false, m.CreatedAt()); err != nil {
+		return nil, err
+	}
+	return encode("store meta", wire.StoreMetaToProto(m))
+}
+
+// UnmarshalStoreMetaJSON decodes the store meta MarshalStoreMetaJSON encoded;
+// the model checks its ID again.
+func UnmarshalStoreMetaJSON(b []byte) (*model.StoreMeta, error) {
+	var msg raftv1.StoreMetaMsg
+	if err := decode("store meta", b, &msg); err != nil {
+		return nil, err
+	}
+	m, err := wire.StoreMetaFromProto(&msg)
+	return restored("store meta", m, err)
 }

@@ -24,6 +24,8 @@ type snapshot struct {
 	executions  map[string]*model.ExecutionRecord
 
 	workloadSchemas map[string]*model.WorkloadSchema
+
+	meta *model.StoreMeta
 }
 
 func (s *state) takeSnapshot() snapshot {
@@ -40,6 +42,8 @@ func (s *state) takeSnapshot() snapshot {
 		executions:  copyMap(s.executions),
 
 		workloadSchemas: copyMap(s.workloadSchemas),
+
+		meta: s.meta,
 	}
 }
 
@@ -55,6 +59,7 @@ func (s *state) restoreSnapshot(snap snapshot) {
 	restoreMap(s.rollouts, snap.rollouts)
 	restoreMap(s.executions, snap.executions)
 	restoreMap(s.workloadSchemas, snap.workloadSchemas)
+	s.meta = snap.meta
 }
 
 func copyMap[T domain.Entity[T]](g *GenericStore[T]) map[string]T {

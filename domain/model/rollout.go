@@ -3,6 +3,9 @@ package model
 import (
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain"
 	"github.com/soltiHQ/control-plane/domain/enum"
 )
@@ -24,6 +27,10 @@ type Rollout struct {
 	errMsg  string
 
 	status enum.SyncStatus
+
+	manifest    *taskv1.TaskManifest
+	revision    uint64
+	cancelEpoch uint64
 }
 
 // RolloutID returns the deterministic identifier for a Spec-Agent pair.
@@ -73,6 +80,26 @@ func (ss *Rollout) LastSyncedAt() time.Time { return ss.lastSyncedAt }
 
 // Error returns the last error message.
 func (ss *Rollout) Error() string { return ss.errMsg }
+
+// Manifest returns a copy of the task manifest deployed for the spec on the
+// agent, nil until a deploy stores one.
+func (ss *Rollout) Manifest() *taskv1.TaskManifest { return cloneManifest(ss.manifest) }
+
+// SetManifest sets the deployed task manifest to a copy of m.
+func (ss *Rollout) SetManifest(m *taskv1.TaskManifest) { ss.manifest = cloneManifest(m) }
+
+// Revision returns the agent revision that last changed the rollout.
+func (ss *Rollout) Revision() uint64 { return ss.revision }
+
+// SetRevision sets the agent revision that last changed the rollout.
+func (ss *Rollout) SetRevision(r uint64) { ss.revision = r }
+
+// CancelEpoch returns the rollout's cancel epoch: an increase cancels the
+// task's current run on the agent.
+func (ss *Rollout) CancelEpoch() uint64 { return ss.cancelEpoch }
+
+// SetCancelEpoch restores the cancel epoch (persistence hook).
+func (ss *Rollout) SetCancelEpoch(e uint64) { ss.cancelEpoch = e }
 
 // CreatedAt returns the creation timestamp.
 func (ss *Rollout) CreatedAt() time.Time { return ss.createdAt }
@@ -138,6 +165,10 @@ func (ss *Rollout) Clone() *Rollout {
 		observedGeneration: ss.observedGeneration,
 
 		status: ss.status,
+
+		manifest:    cloneManifest(ss.manifest),
+		revision:    ss.revision,
+		cancelEpoch: ss.cancelEpoch,
 	}
 }
 
@@ -148,4 +179,11 @@ func (ss *Rollout) RestoreState(status enum.SyncStatus, observedGeneration int, 
 	ss.observedGeneration = observedGeneration
 	ss.errMsg = errMsg
 	ss.lastSyncedAt = lastSyncedAt
+}
+
+func cloneManifest(m *taskv1.TaskManifest) *taskv1.TaskManifest {
+	if m == nil {
+		return nil
+	}
+	return proto.Clone(m).(*taskv1.TaskManifest)
 }

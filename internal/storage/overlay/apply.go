@@ -146,6 +146,12 @@ func applyOp(ctx context.Context, dst storage.Storage, op *raftv1.Op) error {
 			return err
 		}
 		return dst.UpsertWorkloadSchema(ctx, w)
+	case *raftv1.Op_StoreMetaUpsert:
+		m, err := wire.StoreMetaFromProto(v.StoreMetaUpsert)
+		if err != nil {
+			return err
+		}
+		return dst.UpsertStoreMeta(ctx, m)
 	default:
 		return fmt.Errorf("%w: %T", wire.ErrUnknownOp, op.GetOp())
 	}

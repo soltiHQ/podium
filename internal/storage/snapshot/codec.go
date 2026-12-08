@@ -18,10 +18,15 @@ import (
 
 const (
 	Magic = "SOLTI-SNAP"
-	// Version is the version Marshal writes, which carries derived agent
-	// credentials. Unmarshal also reads version 3, which has none.
-	Version = uint32(4)
+	// Version is the version Marshal writes, which carries the store meta, an
+	// agent's revisions and a rollout's deployed manifest. Unmarshal also reads
+	// version 4, which has none of them, and version 3, which has no derived
+	// agent credentials either.
+	Version = uint32(5)
 )
+
+// readable reports whether Unmarshal reads snapshots of version.
+func readable(version uint32) bool { return version == Version || version == 3 || version == 4 }
 
 // Marshal encodes a complete snapshot with deterministic entity/map ordering.
 func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
@@ -55,6 +60,7 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 		Rollouts:         make([]*raftv1.RolloutMsg, 0, len(content.Rollouts)),
 		Executions:       make([]*raftv1.ExecutionRecordMsg, 0, len(content.Executions)),
 		WorkloadSchemas:  make([]*raftv1.WorkloadSchemaMsg, 0, len(content.WorkloadSchemas)),
+		StoreMeta:        wire.StoreMetaToProto(content.StoreMeta),
 	}
 	for _, a := range content.Agents {
 		msg.Agents = append(msg.Agents, wire.AgentToProto(a))
@@ -107,6 +113,7 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 // Snapshots of versions 3 and 4 decode with the fields the schema has since
 // reserved discarded: the agent's endpoint, endpoint type, API version and
 // heartbeat interval, and the rollout's task ID, attempts, intent and last push.
+// Their writers wrote no store meta.
 func Unmarshal(data []byte) (inmemory.SnapshotContent, error) {
 	var content inmemory.SnapshotContent
 	version, err := validateHeader(data)
@@ -123,7 +130,7 @@ func Unmarshal(data []byte) (inmemory.SnapshotContent, error) {
 	if hdr.GetMagic() != Magic {
 		return content, fmt.Errorf("storage snapshot: bad magic %q (want %q)", hdr.GetMagic(), Magic)
 	}
-	if hdr.GetVersion() != Version && hdr.GetVersion() != 3 {
+	if !readable(hdr.GetVersion()) {
 		return content, fmt.Errorf("storage snapshot: unsupported version %d (want %d)", hdr.GetVersion(), Version)
 	}
 	if hdr.GetVersion() == 3 {
@@ -214,6 +221,14 @@ func Unmarshal(data []byte) (inmemory.SnapshotContent, error) {
 		content.WorkloadSchemas = append(content.WorkloadSchemas, w)
 	}
 
+	if m := snap.GetStoreMeta(); m != nil {
+		meta, err := wire.StoreMetaFromProto(m)
+		if err != nil {
+			return content, fmt.Errorf("storage snapshot: store meta: %w", err)
+		}
+		content.StoreMeta = meta
+	}
+
 	if err := validate(content); err != nil {
 		return content, err
 	}
@@ -260,6 +275,9 @@ func validate(c inmemory.SnapshotContent) error {
 	}
 	if err := validateEntities(c.WorkloadSchemas); err != nil {
 		return fmt.Errorf("storage snapshot: workload schemas: %w", err)
+	}
+	if m := c.StoreMeta; m != nil && (m.ID() == "" || m.CreatedAt().IsZero()) {
+		return fmt.Errorf("storage snapshot: invalid store meta")
 	}
 	return nil
 }
@@ -318,7 +336,7 @@ func validateHeader(data []byte) (uint32, error) {
 			if header.GetMagic() != Magic {
 				return 0, fmt.Errorf("storage snapshot: bad magic %q (want %q)", header.GetMagic(), Magic)
 			}
-			if header.GetVersion() != Version && header.GetVersion() != 3 {
+			if !readable(header.GetVersion()) {
 				return 0, fmt.Errorf("storage snapshot: unsupported version %d (want %d); restore a compatible backup or migrate offline", header.GetVersion(), Version)
 			}
 			version = header.GetVersion()

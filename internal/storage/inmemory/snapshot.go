@@ -22,6 +22,9 @@ type SnapshotContent struct {
 	Executions  []*model.ExecutionRecord
 
 	WorkloadSchemas []*model.WorkloadSchema
+
+	// StoreMeta is the store meta, nil for a store without one.
+	StoreMeta *model.StoreMeta
 }
 
 // SnapshotForRaft returns a consistent point-in-time snapshot of every entity.
@@ -47,6 +50,8 @@ func (s *Store) SnapshotForRaft() SnapshotContent {
 		Executions:  valuesOf(snap.executions),
 
 		WorkloadSchemas: valuesOf(snap.workloadSchemas),
+
+		StoreMeta: snap.meta.Clone(),
 	}
 }
 
@@ -71,6 +76,8 @@ func (s *Store) RestoreFromSnapshot(c SnapshotContent) {
 		executions:  indexByID(c.Executions),
 
 		workloadSchemas: indexByID(c.WorkloadSchemas),
+
+		meta: c.StoreMeta.Clone(),
 	})
 }
 
