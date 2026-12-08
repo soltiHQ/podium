@@ -626,7 +626,8 @@ func generationFloor(now time.Time) uint32 {
 // and leaves the rollouts, which this drops. The credential of the agent stays, and so does its execution history: an agent that
 // still runs registers again at its next sync, with its credential, and without
 // the labels operators set and without rollouts. ErrNotFound when the store holds
-// neither a row nor a rollout of the ID.
+// neither a row nor a rollout of the ID. Delete issues no revision, as no row is
+// left to hold one: the agent's next row takes the store's next revision (Upsert).
 func (s *Service) Delete(ctx context.Context, id string) (*model.Agent, error) {
 	if id == "" {
 		return nil, storage.ErrInvalidArgument

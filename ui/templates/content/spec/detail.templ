@@ -21,9 +21,8 @@ import (
 // properties grid, and CreateSpec JSON preview.
 //
 // Header behaviour:
-//   - Soft-delete mode (`DeletionRequested=true`) hides Edit/Deploy and
-//     shows a "Deleting…" badge. The sync runner is draining rollouts;
-//     the spec row will go away when done.
+//   - Soft-delete mode (`DeletionRequested=true`, which an earlier version
+//     set) hides the actions and shows a "Deleting…" badge.
 //   - Drift mode (`DirtyForRollout=true`) surfaces an "apply pending"
 //     badge + a banner nudging the user to click Deploy.
 templ Detail(ts restv1.RolloutSpec, p policy.SpecDetail) {
@@ -41,13 +40,6 @@ templ Detail(ts restv1.RolloutSpec, p policy.SpecDetail) {
 						@visual.Badge(fmt.Sprintf("gen %d", ts.Generation), visual.VariantMuted)
 						if ts.DeletionRequested {
 							@visual.Badge("Deleting…", visual.VariantDanger)
-							if p.CanDelete && hasStuckRollouts(ts) {
-								@button.Button("Force delete", "button", false, button.VariantDanger, false,
-									templ.Attributes{"x-data": "", "x-on:click": modal.OpenEvent("force-delete-spec")},
-								) {
-									@asset.Icon("delete")
-								}
-							}
 						} else {
 							if ts.DirtyForRollout {
 								@visual.Badge("apply pending", visual.VariantPrimary)
@@ -160,35 +152,7 @@ templ Detail(ts restv1.RolloutSpec, p policy.SpecDetail) {
 			modal.MethodDelete,
 			modal.VariantDanger,
 		)
-		if ts.DeletionRequested && hasStuckRollouts(ts) {
-			@modal.Confirm(
-				"force-delete-spec",
-				"Force delete",
-				"One or more rollouts are stuck on unreachable agents. "+
-					"Force-deleting the spec will drop all rollouts immediately. "+
-					"Any task still running on an agent will be left orphaned — "+
-					"the agent operator will have to clean it up manually. Continue?",
-				"Force delete",
-				routepath.ApiSpecForceDelete(ts.ID),
-				modal.MethodDelete,
-				modal.VariantDanger,
-			)
-		}
 	}
-}
-
-// hasStuckRollouts reports whether the spec has at least one rollout
-// whose sync status is Failed. That is the signal that the sync
-// runner has given up (it skips retry-exhausted rollouts until they
-// drop out of the actionable filter) and a normal soft-delete can
-// never complete. The UI surfaces the Force delete button only then.
-func hasStuckRollouts(ts restv1.RolloutSpec) bool {
-	for _, r := range ts.Entries {
-		if r.Status == "failed" {
-			return true
-		}
-	}
-	return false
 }
 
 // Rollouts renders the per-agent rollout entries.

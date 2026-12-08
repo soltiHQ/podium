@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/soltiHQ/control-plane/domain/enum"
@@ -91,8 +92,9 @@ func TestBlockedDeployReportsSafePlacementReasonWithoutSuccess(t *testing.T) {
 	}
 }
 
-// deployFixture is a spec that targets the agents labelled env=prod, one such
-// agent, and an operator who may preview and deploy it.
+// deployFixture is a store with its store meta, a spec that targets the agents
+// labelled env=prod, one such agent, and an operator who may preview and deploy
+// it.
 type deployFixture struct {
 	store   *inmemory.Store
 	hub     *event.Hub
@@ -103,6 +105,9 @@ type deployFixture struct {
 func newDeployFixture(t *testing.T) *deployFixture {
 	t.Helper()
 	store := inmemory.New()
+	if _, err := storage.EnsureStoreMeta(context.Background(), store, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	saved, err := model.NewSpec("saved", "Saved spec", "lane")
 	if err != nil {
 		t.Fatal(err)

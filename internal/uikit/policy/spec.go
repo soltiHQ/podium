@@ -5,7 +5,6 @@ import "github.com/soltiHQ/control-plane/internal/auth/identity"
 // SpecDetail is a UI-oriented policy for the task spec detail page.
 //
 // It governs edit/deploy/delete actions shown on the detail view.
-// CanDelete covers both delete and force delete; the API requires specsDelete for both.
 type SpecDetail struct {
 	CanEdit          bool
 	CanDeploy        bool

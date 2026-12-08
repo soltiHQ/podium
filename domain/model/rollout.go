@@ -101,6 +101,13 @@ func (ss *Rollout) CancelEpoch() uint64 { return ss.cancelEpoch }
 // SetCancelEpoch restores the cancel epoch (persistence hook).
 func (ss *Rollout) SetCancelEpoch(e uint64) { ss.cancelEpoch = e }
 
+// BumpCancelEpoch raises the cancel epoch, which cancels the task's current run
+// on the agent.
+func (ss *Rollout) BumpCancelEpoch() {
+	ss.cancelEpoch++
+	ss.updatedAt = time.Now()
+}
+
 // CreatedAt returns the creation timestamp.
 func (ss *Rollout) CreatedAt() time.Time { return ss.createdAt }
 

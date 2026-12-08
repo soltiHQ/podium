@@ -255,15 +255,6 @@ func (ts *Spec) BumpGeneration() {
 	ts.updatedAt = time.Now()
 }
 
-// MarkForDeletion flips the soft-delete flag.
-func (ts *Spec) MarkForDeletion() {
-	if ts.deletionRequested {
-		return
-	}
-	ts.deletionRequested = true
-	ts.updatedAt = time.Now()
-}
-
 // Clone creates a deep copy of the Spec.
 func (ts *Spec) Clone() *Spec {
 	targets := make([]string, len(ts.targets))

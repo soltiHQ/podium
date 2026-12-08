@@ -20,10 +20,27 @@ func TaskNameForSpec(id string) string {
 	return fmt.Sprintf("podium-%x", sum)
 }
 
-// SpecManifest converts desired control-plane state to the current Task manifest.
-// Every workload travels as an extension: its type and the JSON of its body,
-// which the agent's runner validates against its own schema.
-func SpecManifest(ts *model.Spec) (*taskv1.TaskManifest, error) {
+// SpecManifest converts desired control-plane state to the Task manifest that a
+// deploy stores for the agents of the store storeID: labelled
+// model.ManagedByLabel with the store's model.ManagedByValue. The store ID must
+// be 32 lowercase hex characters.
+func SpecManifest(ts *model.Spec, storeID string) (*taskv1.TaskManifest, error) {
+	if !storeIDPattern.MatchString(storeID) {
+		return nil, fmt.Errorf("manifest: the store ID is not 32 lowercase hex characters")
+	}
+	m, err := specManifest(ts)
+	if err != nil {
+		return nil, err
+	}
+	m.Metadata.Labels = map[string]string{model.ManagedByLabel: model.ManagedByValue(storeID)}
+	return m, nil
+}
+
+// specManifest converts desired control-plane state to the current Task
+// manifest, without a store's label. Every workload travels as an extension:
+// its type and the JSON of its body, which the agent's runner validates against
+// its own schema.
+func specManifest(ts *model.Spec) (*taskv1.TaskManifest, error) {
 	if ts == nil {
 		return nil, fmt.Errorf("manifest: nil spec")
 	}
@@ -190,6 +207,7 @@ var (
 	slotPattern       = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	labelPartPattern  = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$`)
 	dnsSegmentPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
+	storeIDPattern    = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
 
 func validLabelKey(key string) bool {

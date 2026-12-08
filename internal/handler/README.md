@@ -276,7 +276,6 @@ reader that stopped reading is not guaranteed to be dropped at 30s.
 | GET | `/api/v1/specs/{id}` | `SpecsGet` |
 | PUT | `/api/v1/specs/{id}` | `SpecsEdit` |
 | DELETE | `/api/v1/specs/{id}` | `SpecsDelete` |
-| DELETE | `/api/v1/specs/{id}/force` | `SpecsDelete` |
 | POST | `/api/v1/specs/{id}/deploy` | `SpecsDeploy` |
 | GET | `/api/v1/specs/{id}/sync` | `SpecsGet` |
 | GET | `/api/v1/specs/{id}/placement` | `SpecsGet` + `AgentsGet` |

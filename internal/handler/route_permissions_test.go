@@ -270,7 +270,6 @@ var routePermissionMatrix = []routePermission{
 	{method: http.MethodGet, pattern: "/api/v1/specs/{id}", id: "spec-1", perms: []enum.Permission{enum.SpecsGet}},
 	{method: http.MethodPut, pattern: "/api/v1/specs/{id}", id: "spec-1", body: `{"version":1,"name":"Renamed"}`, perms: []enum.Permission{enum.SpecsEdit}},
 	{method: http.MethodDelete, pattern: "/api/v1/specs/{id}", id: "spec-1", perms: []enum.Permission{enum.SpecsDelete}},
-	{method: http.MethodDelete, pattern: "/api/v1/specs/{id}/force", id: "spec-1", perms: []enum.Permission{enum.SpecsDelete}},
 	{method: http.MethodPost, pattern: "/api/v1/specs/{id}/deploy", id: "spec-1", perms: []enum.Permission{enum.SpecsDeploy}},
 	{method: http.MethodGet, pattern: "/api/v1/specs/{id}/sync", id: "spec-1", perms: []enum.Permission{enum.SpecsGet}},
 	{method: http.MethodGet, pattern: "/api/v1/specs/{id}/placement", id: "spec-1", perms: []enum.Permission{enum.SpecsGet, enum.AgentsGet}},
@@ -376,25 +375,22 @@ func TestRoutePermissionMatrix(t *testing.T) {
 }
 
 func TestSpecDeleteRequiresSpecsDelete(t *testing.T) {
-	for _, target := range []string{"/api/v1/specs/spec-1", "/api/v1/specs/spec-1/force"} {
-		t.Run(target, func(t *testing.T) {
-			f := newAPIFixture(t)
-			f.spec(t, "spec-1")
-			editor := f.user(t, "spec-editor", enum.RoleSpecEditorID)
-			if w := f.do(http.MethodDelete, target, "", editor); w.Code != http.StatusForbidden {
-				t.Fatalf("specEditor: %d %s, want 403", w.Code, w.Body.String())
-			}
-			if _, err := f.store.GetSpec(context.Background(), "spec-1"); err != nil {
-				t.Fatalf("refused delete removed the spec: %v", err)
-			}
-			admin := f.user(t, "spec-admin", enum.RoleSpecAdminID)
-			if w := f.do(http.MethodDelete, target, "", admin); w.Code != http.StatusNoContent {
-				t.Fatalf("specAdmin: %d %s, want 204", w.Code, w.Body.String())
-			}
-			if _, err := f.store.GetSpec(context.Background(), "spec-1"); !errors.Is(err, storage.ErrNotFound) {
-				t.Fatalf("specAdmin delete kept the spec: %v", err)
-			}
-		})
+	const target = "/api/v1/specs/spec-1"
+	f := newAPIFixture(t)
+	f.spec(t, "spec-1")
+	editor := f.user(t, "spec-editor", enum.RoleSpecEditorID)
+	if w := f.do(http.MethodDelete, target, "", editor); w.Code != http.StatusForbidden {
+		t.Fatalf("specEditor: %d %s, want 403", w.Code, w.Body.String())
+	}
+	if _, err := f.store.GetSpec(context.Background(), "spec-1"); err != nil {
+		t.Fatalf("refused delete removed the spec: %v", err)
+	}
+	admin := f.user(t, "spec-admin", enum.RoleSpecAdminID)
+	if w := f.do(http.MethodDelete, target, "", admin); w.Code != http.StatusNoContent {
+		t.Fatalf("specAdmin: %d %s, want 204", w.Code, w.Body.String())
+	}
+	if _, err := f.store.GetSpec(context.Background(), "spec-1"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("specAdmin delete kept the spec: %v", err)
 	}
 }
 

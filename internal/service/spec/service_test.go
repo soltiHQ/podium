@@ -10,8 +10,11 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
+	"github.com/soltiHQ/control-plane/domain/wire"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 )
@@ -19,9 +22,32 @@ import (
 func mkService(t *testing.T) (*Service, *inmemory.Store) {
 	t.Helper()
 	store := inmemory.New()
+	if _, err := storage.EnsureStoreMeta(context.Background(), store, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	log := zerolog.New(io.Discard)
 	seedTestSchema(t, store)
 	return New(store, log), store
+}
+
+// revisions returns the store meta's revision and the revision of each agent
+// of ids.
+func revisions(t *testing.T, store *inmemory.Store, ids ...string) (uint64, map[string]uint64) {
+	t.Helper()
+	ctx := context.Background()
+	meta, err := store.GetStoreMeta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents := make(map[string]uint64, len(ids))
+	for _, id := range ids {
+		a, err := store.GetAgent(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		agents[id] = a.Revision()
+	}
+	return meta.Revision(), agents
 }
 
 func mkSpec(t *testing.T, svc *Service, store *inmemory.Store, id string, targets []string) *model.Spec {
@@ -170,6 +196,153 @@ func TestDeployDeletesRolloutOfRemovedTarget(t *testing.T) {
 	}
 }
 
+// Deploy stores with each rollout the spec's manifest labelled with the store,
+// issues each agent it changes one revision, and records that revision in the
+// rollout. A deploy that changes no rollout issues none.
+func TestDeployStoresLabeledManifestAndBumpsRevision(t *testing.T) {
+	svc, store := mkService(t)
+	ctx := context.Background()
+	agents := []string{"agent-a", "agent-b"}
+	ts := mkSpec(t, svc, store, "sp-1", agents)
+	metaBefore, before := revisions(t, store, agents...)
+
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+
+	meta, err := store.GetStoreMeta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := wire.SpecManifest(ts, meta.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := want.GetMetadata().GetLabels()[model.ManagedByLabel]; got != "podium."+meta.ID() {
+		t.Fatalf("the manifest's %s label is %q, want podium.%s", model.ManagedByLabel, got, meta.ID())
+	}
+	metaAfter, after := revisions(t, store, agents...)
+	if metaAfter != metaBefore+2 {
+		t.Fatalf("the deploy issued %d revisions, want one per agent, 2", metaAfter-metaBefore)
+	}
+	for _, id := range agents {
+		r, err := store.GetRollout(ctx, model.RolloutID("sp-1", id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !proto.Equal(r.Manifest(), want) {
+			t.Errorf("%s: rollout manifest %v, want %v", id, r.Manifest(), want)
+		}
+		if after[id] <= before[id] || r.Revision() != after[id] {
+			t.Errorf("%s: agent revision %d → %d, rollout revision %d, want a new revision recorded in the rollout", id, before[id], after[id], r.Revision())
+		}
+	}
+
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatalf("second Deploy: %v", err)
+	}
+	if again, _ := revisions(t, store); again != metaAfter {
+		t.Fatalf("a deploy that changed no rollout issued %d revisions", again-metaAfter)
+	}
+}
+
+// A target that left the spec loses its rollout at the next deploy and gets a
+// revision; the target that stays, whose rollout does not change, does not.
+func TestRetargetRemovesRolloutAndBumps(t *testing.T) {
+	svc, store := mkService(t)
+	ctx := context.Background()
+	ts := mkSpec(t, svc, store, "sp-1", []string{"agent-a", "agent-b"})
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	metaBefore, before := revisions(t, store, "agent-a", "agent-b")
+
+	ts.SetTargets([]string{"agent-a"})
+	if _, err := svc.Upsert(ctx, ts, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.GetRollout(ctx, model.RolloutID("sp-1", "agent-b")); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("rollout of the removed target: %v, want it deleted", err)
+	}
+	metaAfter, after := revisions(t, store, "agent-a", "agent-b")
+	if metaAfter != metaBefore+1 || after["agent-b"] <= before["agent-b"] || after["agent-a"] != before["agent-a"] {
+		t.Fatalf("revisions: store %d → %d, agent-a %d → %d, agent-b %d → %d; want one new revision, agent-b's",
+			metaBefore, metaAfter, before["agent-a"], after["agent-a"], before["agent-b"], after["agent-b"])
+	}
+}
+
+// Delete removes the spec and its rollouts at once, with no soft delete, and
+// issues every agent that had one of them a revision.
+func TestSpecDeleteRemovesAtOnce(t *testing.T) {
+	svc, store := mkService(t)
+	ctx := context.Background()
+	agents := []string{"agent-a", "agent-b"}
+	mkSpec(t, svc, store, "sp-1", agents)
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	metaBefore, before := revisions(t, store, agents...)
+
+	if err := svc.Delete(ctx, "sp-1"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if _, err := store.GetSpec(ctx, "sp-1"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("spec after delete: %v, want it gone", err)
+	}
+	if rs := listRollouts(t, store, "sp-1"); len(rs) != 0 {
+		t.Fatalf("delete left %d rollouts", len(rs))
+	}
+	metaAfter, after := revisions(t, store, agents...)
+	if metaAfter != metaBefore+2 {
+		t.Fatalf("the delete issued %d revisions, want one per agent, 2", metaAfter-metaBefore)
+	}
+	for _, id := range agents {
+		if after[id] <= before[id] {
+			t.Errorf("%s: revision %d → %d, want a new one", id, before[id], after[id])
+		}
+	}
+}
+
+// A store has no store meta until its leader creates one: until then a deploy
+// or a delete that would change an agent's desired state is refused as
+// unavailable, and writes nothing.
+func TestDeployAndDeleteWithoutStoreMetaAreUnavailable(t *testing.T) {
+	ctx := context.Background()
+	store := inmemory.New()
+	seedTestSchema(t, store)
+	svc := New(store, zerolog.New(io.Discard))
+	mkSpec(t, svc, store, "sp-1", []string{"agent-a"})
+
+	if err := svc.Deploy(ctx, "sp-1", nil); !errors.Is(err, storage.ErrUnavailable) {
+		t.Fatalf("Deploy without a store meta: %v, want ErrUnavailable", err)
+	}
+	if rs := listRollouts(t, store, "sp-1"); len(rs) != 0 {
+		t.Fatalf("the refused deploy wrote %d rollouts", len(rs))
+	}
+
+	r, err := model.NewRollout("sp-1", "agent-a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRollout(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Delete(ctx, "sp-1"); !errors.Is(err, storage.ErrUnavailable) {
+		t.Fatalf("Delete without a store meta: %v, want ErrUnavailable", err)
+	}
+	if _, err := store.GetSpec(ctx, "sp-1"); err != nil {
+		t.Fatalf("the refused delete removed the spec: %v", err)
+	}
+	if rs := listRollouts(t, store, "sp-1"); len(rs) != 1 {
+		t.Fatalf("the refused delete left %d rollouts, want 1", len(rs))
+	}
+}
+
 func TestDeleteFastPathWithoutRollouts(t *testing.T) {
 	svc, store := mkService(t)
 	mkSpec(t, svc, store, "sp-1", nil)
@@ -203,31 +376,6 @@ func TestDeleteDropsSpecAndRollouts(t *testing.T) {
 	}
 	if err := svc.Delete(context.Background(), "sp-1"); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("second delete: %v, want ErrNotFound", err)
-	}
-}
-
-func TestForceDeleteDropsSpecAndRollouts(t *testing.T) {
-	svc, store := mkService(t)
-	mkSpec(t, svc, store, "sp-1", []string{"agent-a", "agent-b"})
-	_ = svc.Deploy(context.Background(), "sp-1", nil)
-
-	for _, ag := range []string{"agent-a", "agent-b"} {
-		r, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", ag))
-		r.MarkFailed("agent unreachable")
-		_ = store.UpsertRollout(context.Background(), r)
-	}
-
-	if err := svc.ForceDelete(context.Background(), "sp-1"); err != nil {
-		t.Fatalf("ForceDelete: %v", err)
-	}
-
-	if _, err := store.GetSpec(context.Background(), "sp-1"); err == nil {
-		t.Error("spec must be gone after force delete")
-	}
-	for _, ag := range []string{"agent-a", "agent-b"} {
-		if _, err := store.GetRollout(context.Background(), model.RolloutID("sp-1", ag)); err == nil {
-			t.Errorf("rollout for %s must be gone after force delete", ag)
-		}
 	}
 }
 
@@ -336,7 +484,7 @@ func TestUpsertRejectsTombstonedSpec(t *testing.T) {
 	svc, store := mkService(t)
 	ts := mkSpec(t, svc, store, "sp-1", []string{"agent-a"})
 
-	ts.MarkForDeletion()
+	ts.SetDeletionRequested(true)
 	if err := store.UpsertSpec(context.Background(), ts); err != nil {
 		t.Fatalf("seed: %v", err)
 	}

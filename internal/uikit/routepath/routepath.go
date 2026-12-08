@@ -83,13 +83,12 @@ func ApiAgentTaskLogs(agentID, taskID string, uid ...string) string {
 
 // Specs.
 
-func PageSpecInfoByID(id string) string   { return PageSpecInfo + url.PathEscape(id) }
-func PageSpecEditByID(id string) string   { return PageSpecEdit + url.PathEscape(id) }
-func ApiSpecByID(id string) string        { return ApiSpec + url.PathEscape(id) }
-func ApiSpecDeploy(id string) string      { return ApiSpec + url.PathEscape(id) + "/deploy" }
-func ApiSpecPlacement(id string) string   { return ApiSpec + url.PathEscape(id) + "/placement" }
-func ApiSpecSync(id string) string        { return ApiSpec + url.PathEscape(id) + "/sync" }
-func ApiSpecForceDelete(id string) string { return ApiSpec + url.PathEscape(id) + "/force" }
+func PageSpecInfoByID(id string) string { return PageSpecInfo + url.PathEscape(id) }
+func PageSpecEditByID(id string) string { return PageSpecEdit + url.PathEscape(id) }
+func ApiSpecByID(id string) string      { return ApiSpec + url.PathEscape(id) }
+func ApiSpecDeploy(id string) string    { return ApiSpec + url.PathEscape(id) + "/deploy" }
+func ApiSpecPlacement(id string) string { return ApiSpec + url.PathEscape(id) + "/placement" }
+func ApiSpecSync(id string) string      { return ApiSpec + url.PathEscape(id) + "/sync" }
 
 // Cluster.
 

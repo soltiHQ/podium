@@ -100,7 +100,7 @@ func TestSpec_ProtoRoundtrip(t *testing.T) {
 	ts.SetTargets([]string{"a1", "a2"})
 	ts.SetVersion(3)
 	ts.SetGeneration(2)
-	ts.MarkForDeletion()
+	ts.SetDeletionRequested(true)
 	ts.SetCreatedAt(nowTruncated())
 
 	message, err := wire.SpecToProto(ts)

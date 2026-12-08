@@ -9,12 +9,18 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"github.com/soltiHQ/control-plane/domain/enum"
+	"google.golang.org/protobuf/proto"
+
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/domain/wire"
 	"github.com/soltiHQ/control-plane/internal/service"
 	"github.com/soltiHQ/control-plane/internal/storage"
 )
+
+// validationStoreID stands in for the store's ID when a spec is validated: the
+// ID only labels the manifest that a deploy stores.
+const validationStoreID = "00000000000000000000000000000000"
 
 // Option configures a Service.
 type Option func(*Service)
@@ -155,7 +161,10 @@ func (s *Service) Upsert(ctx context.Context, ts *model.Spec, expectedVersion in
 	return true, nil
 }
 
-// Delete drops a spec and all its rollouts, in one transaction.
+// Delete drops a spec and all its rollouts at once, in one transaction that
+// issues the agent of each rollout the next revision of the store
+// (storage.BumpAgentRevision). A store without its store meta refuses to delete
+// a spec that has rollouts, as storage.ErrUnavailable.
 func (s *Service) Delete(ctx context.Context, id string) error {
 	if id == "" {
 		return storage.ErrInvalidArgument
@@ -165,8 +174,22 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 		if _, err := tx.GetSpec(ctx, id); err != nil {
 			return err
 		}
+		rollouts, err := storage.AllRollouts(ctx, tx, tx.BuildRolloutFilter(storage.RolloutQueryCriteria{SpecID: id}))
+		if err != nil {
+			return err
+		}
+		if len(rollouts) > 0 {
+			if _, err := storeMeta(ctx, tx); err != nil {
+				return err
+			}
+		}
 		if err := tx.DeleteRolloutsBySpec(ctx, id); err != nil {
 			return err
+		}
+		for _, r := range rollouts {
+			if err := storage.BumpAgentRevision(ctx, tx, r.AgentID()); err != nil {
+				return err
+			}
 		}
 		return tx.DeleteSpec(ctx, id)
 	})
@@ -175,28 +198,6 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	}
 
 	s.logger.Debug().Str("spec_id", id).Msg("spec deleted")
-	return nil
-}
-
-// ForceDelete drops a spec and all its rollouts immediately, without waiting for agents to confirm task teardown.
-//
-// Use sparingly - any task still running on an agent becomes orphaned:
-// the agent keeps running it until its own lifecycle ends or a human manually cancels it.
-func (s *Service) ForceDelete(ctx context.Context, id string) error {
-	if id == "" {
-		return storage.ErrInvalidArgument
-	}
-
-	err := s.store.WithTx(ctx, func(tx storage.Storage) error {
-		if err := tx.DeleteRolloutsBySpec(ctx, id); err != nil {
-			return err
-		}
-		return tx.DeleteSpec(ctx, id)
-	})
-	if err != nil {
-		return err
-	}
-	s.logger.Warn().Str("spec_id", id).Msg("spec force-deleted; agent tasks may be orphaned")
 	return nil
 }
 
@@ -224,13 +225,18 @@ func (s *Service) RolloutsBySpec(ctx context.Context, specID string) ([]*model.R
 }
 
 // Deploy is the reconciler that maps the current desired state (spec targets + spec generation) onto the set of Rollout records.
-// It is idempotent: clicking Deploy on a fully-synced spec is a no-op.
+// A rollout holds what its agent is to run: the manifest of the spec generation, labelled with the store (wire.SpecManifest).
+// It is idempotent: clicking Deploy on a spec whose rollouts all hold the manifest of its generation is a no-op.
 //
 // For each agent:
-//   - Agent in `spec.Targets`, no rollout yet            → create, pending at the spec generation
-//   - Agent in `spec.Targets`, rollout behind generation → pending at the spec generation
-//   - Agent in `spec.Targets`, rollout at current gen    → leave
-//   - Agent NOT in `spec.Targets`, rollout exists        → delete the rollout
+//   - Agent in `spec.Targets`, no rollout yet                            → create, pending with the manifest
+//   - Agent in `spec.Targets`, rollout of another generation or manifest → pending with the manifest
+//   - Agent in `spec.Targets`, rollout of the generation and manifest    → leave
+//   - Agent NOT in `spec.Targets`, rollout exists                        → delete the rollout
+//
+// Each agent whose rollout it creates, changes or deletes gets the next revision of the store, once, in the same
+// transaction (storage.BumpAgentRevision); a rollout it creates or changes records that revision. A store without its
+// store meta refuses a deploy that acts on an agent, as storage.ErrUnavailable.
 //
 // Deploying a spec flagged for deletion is rejected.
 //
@@ -273,29 +279,51 @@ func (s *Service) Deploy(ctx context.Context, specID string, planTokens []string
 		if len(blocked.incompatible) > 0 {
 			return &IncompatibleTargetsError{Agents: blocked.incompatible, Reasons: blocked.reasons}
 		}
+		if len(steps) == 0 {
+			return nil
+		}
+		meta, err := storeMeta(ctx, tx)
+		if err != nil {
+			return err
+		}
+		var manifest *taskv1.TaskManifest
+		if slices.ContainsFunc(steps, func(step deployStep) bool { return step.action != deployUninstall }) {
+			if manifest, err = wire.SpecManifest(ts, meta.ID()); err != nil {
+				return fmt.Errorf("%w: %v", storage.ErrInvalidArgument, err)
+			}
+		}
 
+		var revision uint64
 		for _, step := range steps {
 			r := step.rollout
 			switch step.action {
 			case deployInstall:
-				if r, err = model.NewRollout(specID, step.agentID, ts.Generation()); err != nil {
+				if r, err = model.NewRollout(specID, step.agentID, generation); err != nil {
 					return err
 				}
 				install++
 			case deployUpdate:
-				if r.ObservedGeneration() == ts.Generation() && r.Status() == enum.SyncStatusSynced {
+				if r.DesiredGeneration() == generation && proto.Equal(r.Manifest(), manifest) {
 					noop++
 					continue
 				}
-				r.MarkPending(ts.Generation())
+				r.MarkPending(generation)
 				update++
 			case deployUninstall:
 				if err = tx.DeleteRollout(ctx, r.ID()); err != nil {
 					return err
 				}
+				if err = storage.BumpAgentRevision(ctx, tx, step.agentID); err != nil {
+					return err
+				}
 				uninstall++
 				continue
 			}
+			r.SetManifest(manifest)
+			if revision, err = bumpRevision(ctx, tx, step.agentID); err != nil {
+				return err
+			}
+			r.SetRevision(revision)
 			if err = tx.UpsertRollout(ctx, r); err != nil {
 				return err
 			}
@@ -323,6 +351,34 @@ func (s *Service) Deploy(ctx context.Context, specID string, planTokens []string
 	return nil
 }
 
+// errNoStoreMeta refuses a write that changes the desired state of an agent
+// while the store has no store meta, which its leader creates: the write
+// succeeds once the store has one. It is storage.ErrUnavailable, so that the
+// client is told to retry, not that the spec is missing.
+var errNoStoreMeta = fmt.Errorf("%w: spec: the store has no store meta yet", storage.ErrUnavailable)
+
+// storeMeta returns the store meta of tx, errNoStoreMeta when it has none.
+func storeMeta(ctx context.Context, tx storage.Storage) (*model.StoreMeta, error) {
+	meta, err := tx.GetStoreMeta(ctx)
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, errNoStoreMeta
+	}
+	return meta, err
+}
+
+// bumpRevision issues the agent agentID the next revision of the store in tx
+// (storage.BumpAgentRevision) and returns it, read back from the agent's row.
+func bumpRevision(ctx context.Context, tx storage.Storage, agentID string) (uint64, error) {
+	if err := storage.BumpAgentRevision(ctx, tx, agentID); err != nil {
+		return 0, err
+	}
+	a, err := tx.GetAgent(ctx, agentID)
+	if err != nil {
+		return 0, err
+	}
+	return a.Revision(), nil
+}
+
 func (s *Service) validateSpec(ctx context.Context, ts *model.Spec) error {
 	if ts == nil || strings.TrimSpace(ts.Name()) == "" {
 		return fmt.Errorf("%w: spec name is required", storage.ErrInvalidArgument)
@@ -337,7 +393,7 @@ func (s *Service) validateSpec(ctx context.Context, ts *model.Spec) error {
 	}
 	// The envelope (slot, restart, timeout, backoff, runner labels) is what the
 	// manifest carries with the body; a spec it cannot convert is refused here.
-	if _, err := wire.SpecManifest(ts); err != nil {
+	if _, err := wire.SpecManifest(ts, validationStoreID); err != nil {
 		return fmt.Errorf("%w: %v", storage.ErrInvalidArgument, err)
 	}
 	return nil

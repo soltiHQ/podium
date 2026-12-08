@@ -42,26 +42,13 @@ func TestVersionAndGenerationAreIndependent(t *testing.T) {
 	}
 }
 
-// MarkForDeletion flips the soft-delete flag. The service keeps the
-// record alive until the sync runner finalizer drops it.
-func TestMarkForDeletionFlipsFlag(t *testing.T) {
-	ts, _ := NewSpec("sp-1", "demo", "slot-1")
-	if ts.DeletionRequested() {
-		t.Fatal("precondition: DeletionRequested should be false")
-	}
-	ts.MarkForDeletion()
-	if !ts.DeletionRequested() {
-		t.Fatalf("MarkForDeletion should set DeletionRequested=true")
-	}
-}
-
 // Clone carries every new field over. Service layer clones on Get/List,
 // so a leak here would silently desynchronise the live object from its
 // stored copy.
 func TestCloneCopiesNewFields(t *testing.T) {
 	ts, _ := NewSpec("sp-1", "demo", "slot-1")
 	ts.BumpGeneration()
-	ts.MarkForDeletion()
+	ts.SetDeletionRequested(true)
 
 	cp := ts.Clone()
 

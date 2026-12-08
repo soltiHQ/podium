@@ -163,7 +163,7 @@ func TestPlacementPreviewUsesOnlyReadsAndDeletionIsBlocked(t *testing.T) {
 	if err != nil || !plan.DeployAllowed {
 		t.Fatalf("read-only preview required mutation: %+v %v", plan, err)
 	}
-	ts.MarkForDeletion()
+	ts.SetDeletionRequested(true)
 	if err := store.UpsertSpec(context.Background(), ts); err != nil {
 		t.Fatal(err)
 	}

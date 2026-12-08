@@ -110,8 +110,8 @@ func SessionToREST(s *model.Session) restv1.Session {
 }
 
 // SpecToREST maps a domain Spec to its REST DTO. Attaches the manifest
-// preview via SpecManifest — used by the UI to show what the agent will
-// actually receive.
+// preview — used by the UI to show what the agent will actually receive,
+// without the store's label, which a deploy adds (SpecManifest).
 func SpecToREST(ts *model.Spec) restv1.Spec {
 	if ts == nil {
 		return restv1.Spec{}
@@ -143,7 +143,7 @@ func SpecToREST(ts *model.Spec) restv1.Spec {
 	if w := ts.Workload(); !w.IsZero() {
 		out.Workload = &restv1.Workload{APIVersion: w.APIVersion, Kind: w.Kind, SchemaFingerprint: w.SchemaFingerprint, Body: w.Body}
 	}
-	if p, err := SpecManifest(ts); err == nil {
+	if p, err := specManifest(ts); err == nil {
 		if preview, perr := CreateSpecWirePreview(p); perr == nil && len(preview) > 0 {
 			out.CreateSpec = json.RawMessage(preview)
 		}

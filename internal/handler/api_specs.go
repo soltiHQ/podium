@@ -47,7 +47,6 @@ func (a *API) Specs(w http.ResponseWriter, r *http.Request) {
 //   - GET    /api/v1/specs/{id}
 //   - PUT    /api/v1/specs/{id}
 //   - DELETE /api/v1/specs/{id}
-//   - DELETE /api/v1/specs/{id}/force
 //   - POST   /api/v1/specs/{id}/deploy
 //   - GET    /api/v1/specs/{id}/sync
 //   - GET    /api/v1/specs/{id}/placement
@@ -58,7 +57,6 @@ func (a *API) SpecsRouter(w http.ResponseWriter, r *http.Request) {
 			a.specUpsert(w, r, m, id, modeUpdate)
 		}},
 		route.Subroute{Action: "", Method: http.MethodDelete, Perm: enum.SpecsDelete, Fn: a.specDelete},
-		route.Subroute{Action: "force", Method: http.MethodDelete, Perm: enum.SpecsDelete, Fn: a.specForceDelete},
 		route.Subroute{Action: "deploy", Method: http.MethodPost, Perm: enum.SpecsDeploy, Fn: a.specDeploy},
 		route.Subroute{Action: "sync", Method: http.MethodGet, Perm: enum.SpecsGet, Fn: a.specRollouts},
 		route.Subroute{Action: "placement", Method: http.MethodGet, Perm: enum.SpecsGet, Fn: a.specPlacement},
@@ -307,23 +305,6 @@ func (a *API) specDelete(w http.ResponseWriter, r *http.Request, mode httpctx.Re
 		return
 	}
 	a.logger.Info().Str("spec", id).Msg("spec deleted")
-	a.hub.Notify(event.RefreshSpecs)
-	htmx.Redirect(w, routepath.PageSpecs)
-	response.NoContent(w, r)
-}
-
-// specForceDelete drops the spec and its rollouts immediately, without
-// waiting for agents to uninstall their tasks. Logs a warning because
-// any running task on an agent becomes orphaned: the agent keeps it
-// alive until a human intervenes. UI surfaces this option only when a
-// normal Delete got stuck on retry-exhausted Uninstall rollouts.
-func (a *API) specForceDelete(w http.ResponseWriter, r *http.Request, mode httpctx.RenderMode, id string) {
-	if err := a.specSVC.ForceDelete(r.Context(), id); err != nil && !errors.Is(err, storage.ErrNotFound) {
-		a.failure(err).Str("spec", id).Msg("spec force-delete failed")
-		response.StoreFailed(w, r, mode, err)
-		return
-	}
-	a.logger.Warn().Str("spec", id).Msg("spec force-deleted; agent tasks may be orphaned")
 	a.hub.Notify(event.RefreshSpecs)
 	htmx.Redirect(w, routepath.PageSpecs)
 	response.NoContent(w, r)
