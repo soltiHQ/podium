@@ -127,22 +127,21 @@ type wake struct {
 	at   time.Time
 }
 
-// waitOn starts a waiter of key on feed, which waits up to within, and returns
-// once the waiter is about to wait. Its wake comes on woken.
+// waitOn watches key on feed, and waits on the watch, up to within, in a
+// goroutine of its own: a Notify of key from the call on wakes it. Its wake
+// comes on woken.
 func waitOn(feed *changefeed.Feed, who, key string, within time.Duration, woken chan<- wake) {
-	waiting := make(chan struct{})
+	w := feed.Watch(key)
 	go func() {
-		close(waiting)
-		woke := feed.Wait(context.Background(), key, within)
+		woke := w.Wait(context.Background(), within)
 		woken <- wake{who: who + " " + key, woke: woke, at: time.Now()}
 	}()
-	<-waiting
 }
 
 // TestDatabaseNotifyWakesOtherReplica runs the change listeners of two replicas
 // on one database, each with a feed of its own, and writes an agent and log
 // records of it in one transaction of a store on the database: the waiters of
-// both keys on both feeds, waiting before the write, wake within a second of
+// both keys on both feeds, watching before the write, wake within a second of
 // it.
 func TestDatabaseNotifyWakesOtherReplica(t *testing.T) {
 	databaseURL, admin := migratedDatabase(t)
@@ -181,10 +180,11 @@ func TestDatabaseNotifyWakesOtherReplica(t *testing.T) {
 // TestDatabaseWaiterRecheckWithoutNotify stops the change listener of a replica,
 // so that no notification reaches its feed, as when a NOTIFY is lost with the
 // listener's connection, then raises an agent's revision through a store on the
-// database. A waiter that reads the revision and, while it is the one it had,
-// waits on the feed at most changefeed.Recheck at a time, as a Poll does, sees
-// the new revision once a wait runs out, no later than Recheck and a second
-// after the write, though no wait was woken (Review Focus 4).
+// database. A waiter that watches the agent's key, reads the revision and,
+// while it is the one it had, waits on the watch at most changefeed.Recheck, as
+// a Poll does, sees the new revision once a wait runs out, no later than
+// Recheck and a second after the write, though no wait was woken (Review Focus
+// 4).
 func TestDatabaseWaiterRecheckWithoutNotify(t *testing.T) {
 	databaseURL, admin := migratedDatabase(t)
 	n := startChangeNode(t, databaseURL)
@@ -209,17 +209,20 @@ func TestDatabaseWaiterRecheckWithoutNotify(t *testing.T) {
 	go func() {
 		var woken []bool
 		for {
+			w := n.feed.Watch(changefeed.RevKey("a1"))
 			a, err := store.GetAgent(ctx, "a1")
 			switch {
 			case err != nil:
+				w.Stop()
 				result <- seen{err: err}
 				return
 			case a.Revision() > 1:
+				w.Stop()
 				result <- seen{revision: a.Revision(), at: time.Now(), woken: woken}
 				return
 			}
 			startedWaiting()
-			woken = append(woken, n.feed.Wait(ctx, changefeed.RevKey("a1"), changefeed.Recheck))
+			woken = append(woken, w.Wait(ctx, changefeed.Recheck))
 		}
 	}()
 	<-waiting

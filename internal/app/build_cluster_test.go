@@ -68,8 +68,8 @@ func TestBuildMemory(t *testing.T) {
 
 // buildCluster hands the change feed it is given to the in-memory store of the
 // memory mode, and to the inner store of a raft node, through which its FSM
-// applies the commands: a waiter of an agent's key on the feed wakes on the
-// agent's write.
+// applies the commands: a watch of an agent's key on the feed, joined before
+// the agent's write, is woken by it.
 func TestBuildClusterWiresTheChangeFeed(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -91,13 +91,7 @@ func TestBuildClusterWiresTheChangeFeed(t *testing.T) {
 				}
 			})
 			waitFor(t, 10*time.Second, "the node leading", leadership.AmLeader)
-			woken := make(chan bool, 1)
-			waiting := make(chan struct{})
-			go func() {
-				close(waiting)
-				woken <- feed.Wait(context.Background(), changefeed.RevKey("a1"), 10*time.Second)
-			}()
-			<-waiting
+			w := feed.Watch(changefeed.RevKey("a1"))
 			agent, err := model.NewAgent("a1", "fixture")
 			if err != nil {
 				t.Fatal(err)
@@ -105,7 +99,7 @@ func TestBuildClusterWiresTheChangeFeed(t *testing.T) {
 			if err := store.UpsertAgent(context.Background(), agent); err != nil {
 				t.Fatalf("write the agent: %v", err)
 			}
-			if !<-woken {
+			if !w.Wait(context.Background(), 10*time.Second) {
 				t.Fatal("the feed did not wake on the agent's write within 10s")
 			}
 		})

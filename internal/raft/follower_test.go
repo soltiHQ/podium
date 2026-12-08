@@ -141,7 +141,7 @@ func (k *keyCounts) of(key string) int {
 // TestRaftFollowerNotifiedOnApply writes an agent on the leader of three nodes,
 // whose inner stores each tell a change feed of their own the keys of the
 // commands the node applies. A waiter of the agent's key on a follower's feed,
-// waiting before the write, wakes within a second of it, as the follower
+// watching before the write, wakes within a second of it, as the follower
 // applies the command; and the store of every node tells the key once, the
 // leader's too, which proposed the command and applied it.
 func TestRaftFollowerNotifiedOnApply(t *testing.T) {
@@ -166,13 +166,11 @@ func TestRaftFollowerNotifiedOnApply(t *testing.T) {
 		at   time.Time
 	}
 	woken := make(chan wake, 1)
-	waiting := make(chan struct{})
+	watch := feeds[follower.id].Watch(key)
 	go func() {
-		close(waiting)
-		woke := feeds[follower.id].Wait(context.Background(), key, 10*time.Second)
+		woke := watch.Wait(context.Background(), 10*time.Second)
 		woken <- wake{woke, time.Now()}
 	}()
-	<-waiting
 	start := time.Now()
 	if err := leader.profile.Store().UpsertAgent(context.Background(), testAgent(t, "a1")); err != nil {
 		t.Fatalf("write on the leader: %v", err)

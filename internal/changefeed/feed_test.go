@@ -134,3 +134,85 @@ func TestFeedWaitTimesOut(t *testing.T) {
 		t.Fatalf("the waiters that timed out left %d keys behind", left)
 	}
 }
+
+// TestFeedWatchSeesNotifyBeforeWait watches a key, as a waiter does before it
+// reads the store, and notifies the key before the watch waits: its Wait
+// returns true at once. A Notify of another key in between does not count. A
+// watch waits once: a second Wait returns false at once, and the key is gone.
+func TestFeedWatchSeesNotifyBeforeWait(t *testing.T) {
+	f := New()
+	key := RevKey("a")
+
+	other := f.Watch(key)
+	f.Notify(LogsKey("a"))
+	if other.Wait(t.Context(), 50*time.Millisecond) {
+		t.Fatal("Wait = true for a Notify of another key between Watch and Wait")
+	}
+
+	w := f.Watch(key)
+	f.Notify(key)
+	start := time.Now()
+	if !w.Wait(t.Context(), 5*time.Second) {
+		t.Fatal("Wait = false for a Notify between Watch and Wait")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Wait returned %s after it began for a Notify that came before, want at once", elapsed)
+	}
+	start = time.Now()
+	if w.Wait(t.Context(), 5*time.Second) {
+		t.Fatal("a second Wait of a watch = true")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("a second Wait of a watch returned after %s, want at once", elapsed)
+	}
+	f.mu.Lock()
+	left := len(f.keys)
+	f.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("the watches that waited left %d keys behind", left)
+	}
+}
+
+// TestFeedWatchStopLeavesNothing stops a watch of a key twice, without a Wait,
+// while another watch of the key goes on: the second Stop changes nothing, and
+// the other watch still wakes on a Notify. A watch stopped without a Wait
+// leaves no key and no goroutine behind, and its Wait returns false at once.
+func TestFeedWatchStopLeavesNothing(t *testing.T) {
+	f := New()
+	key := RevKey("a")
+	before := runtime.NumGoroutine()
+
+	a, b := f.Watch(key), f.Watch(key)
+	if got := waiting(f, key); got != 2 {
+		t.Fatalf("%d watches of %s, want 2", got, key)
+	}
+	a.Stop()
+	a.Stop()
+	if got := waiting(f, key); got != 1 {
+		t.Fatalf("%d watches of %s once one stopped twice, want 1", got, key)
+	}
+	f.Notify(key)
+	if !b.Wait(t.Context(), 5*time.Second) {
+		t.Fatal("the watch that goes on: Wait = false after a Notify of its key")
+	}
+
+	c := f.Watch(key)
+	c.Stop()
+	c.Stop()
+	start := time.Now()
+	if c.Wait(t.Context(), 5*time.Second) {
+		t.Fatal("Wait of a stopped watch = true")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Wait of a stopped watch returned after %s, want at once", elapsed)
+	}
+	f.mu.Lock()
+	left := len(f.keys)
+	f.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("the stopped watches left %d keys behind", left)
+	}
+	if now := runtime.NumGoroutine(); now > before {
+		t.Fatalf("%d goroutines once the watches stopped, %d before them", now, before)
+	}
+}
