@@ -531,6 +531,19 @@ func warnOpenDiscovery(logger zerolog.Logger, cfg config.Config) {
 	}
 }
 
+// warnForwarding logs, once at the start of a raft node or of a replica of the
+// database mode, backend, that its forwards to the leader run plaintext when
+// tls.server is unset: a follower forwards the writes it gets, logins, cookies
+// and tokens included, over HTTP and gRPC alike. Memory forwards nothing, and
+// New calls it with an elected leader only.
+func warnForwarding(logger zerolog.Logger, cfg config.Config, backend cluster.Backend) {
+	if cfg.TLS.Server.Enabled() {
+		return
+	}
+	logger.Warn().
+		Msg(string(backend) + " forwarding runs plaintext: without tls.server a follower forwards the writes it gets, logins, cookies and tokens included, to the leader over plain HTTP and gRPC; set tls.server on every node, tls.forward.ca_file to the CA of the nodes' server certificates, and tls.forward.server_name to a name every one of them carries when the nodes' addresses change")
+}
+
 // outboundTLS builds the client sides of podium's outbound TLS from cfg: client,
 // tls.client's configuration, for the calls to agents, and forward, the same
 // with tls.forward's CA and server name over it, for the forwards of a follower

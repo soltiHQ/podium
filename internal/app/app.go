@@ -252,6 +252,9 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		Str("forward_server_name", cfg.TLS.Forward.ServerName).
 		Msg("tls configuration")
 	warnOpenDiscovery(logger, cfg)
+	if elected {
+		warnForwarding(logger, cfg, cfg.Cluster.Backend)
+	}
 
 	// With an elected leader the resolver trusts the hosts of the members too, the
 	// raft configuration's or the database registry's, so the leader believes the

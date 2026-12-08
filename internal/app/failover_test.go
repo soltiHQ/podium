@@ -150,6 +150,17 @@ func serving(t *testing.T, nodes ...*clusterNode) {
 	}
 }
 
+// warnedOfPlaintextForwarding fails the test unless each of nodes, run without
+// tls.server, logged the WARN of its plaintext forwarding once at its start.
+func warnedOfPlaintextForwarding(t *testing.T, nodes ...*clusterNode) {
+	t.Helper()
+	for _, n := range nodes {
+		if got := n.logged(t, map[string]any{"level": "warn", "message": plaintextForwardingWarning}); len(got) != 1 {
+			t.Fatalf("%s logged the WARN of plaintext forwarding %d times, want once", n.id, len(got))
+		}
+	}
+}
+
 // httpClient follows no redirect, so that a test reads each answer itself.
 func httpClient() *http.Client {
 	return &http.Client{
@@ -262,9 +273,12 @@ func servedAPI(t *testing.T, n *clusterNode, method, path string, status int) bo
 // both survivors hold it: the Leader middleware sends it to the leader it knows
 // at each request, with the cookies of the login made before the failover. The
 // new leader's access log holds the creation, the follower's does not, and the
-// follower follows the new leader once the write is answered.
+// follower follows the new leader once the write is answered. Every node, which
+// runs without tls.server, logged the WARN of its plaintext forwarding once at
+// start.
 func TestFollowerWritesLandOnTheNewLeaderAfterFailover(t *testing.T) {
 	nodes := startWholeNodes(t, loopbackIPs(t, 3), 3, nil, "n1", "n2", "n3")
+	warnedOfPlaintextForwarding(t, nodes...)
 	leader, followers := readyNodes(t, nodes)
 	ctx := context.Background()
 	userHeld := func(subject string) func(storage.Storage) bool {
