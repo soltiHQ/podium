@@ -36,6 +36,7 @@ import (
 	clustersvc "github.com/soltiHQ/control-plane/internal/service/cluster"
 	"github.com/soltiHQ/control-plane/internal/service/credential"
 	"github.com/soltiHQ/control-plane/internal/service/history"
+	"github.com/soltiHQ/control-plane/internal/service/logs"
 	"github.com/soltiHQ/control-plane/internal/service/role"
 	"github.com/soltiHQ/control-plane/internal/service/session"
 	"github.com/soltiHQ/control-plane/internal/service/spec"
@@ -55,6 +56,7 @@ import (
 type services struct {
 	credential *credential.Service
 	history    *history.Service
+	logs       *logs.Service
 	session    *session.Service
 	access     *access.Service
 	agent      *agent.Service
@@ -70,9 +72,13 @@ type services struct {
 // of the passwords the credential service stores. agentAuth gives the agent
 // service the enrollment secret that closes enrollment to unknown agent IDs and
 // that derived credentials derive from, and tells it when agent auth is off.
-func initServices(store storage.Storage, authModel *kit.Auth, historyCfg history.Config, agentAuth config.AgentAuthConfig, logger zerolog.Logger, passwordCost int) (services, error) {
-	historySVC, err := history.New(store, historyCfg)
+// historyCfg bounds the archive and the task logs.
+func initServices(store storage.Storage, authModel *kit.Auth, historyCfg config.HistoryConfig, agentAuth config.AgentAuthConfig, logger zerolog.Logger, passwordCost int) (services, error) {
+	historySVC, err := history.New(store, historyCfg.Archive)
 	if err != nil {
+		return services{}, err
+	}
+	if err := historyCfg.Logs.Validate(); err != nil {
 		return services{}, err
 	}
 	agentOpts := []agent.Option{agent.WithEnrollSecret(agentAuth.EnrollSecret)}
@@ -82,6 +88,7 @@ func initServices(store storage.Storage, authModel *kit.Auth, historyCfg history
 	workloadSVC := workload.New(store, logger)
 	return services{
 		history:    historySVC,
+		logs:       logs.New(store, historyCfg.Logs, time.Now),
 		access:     access.New(authModel, store, logger),
 		credential: credential.New(store, logger, passwordCost),
 		session:    session.New(store, logger),
@@ -126,6 +133,10 @@ type clusterOptions struct {
 	// dbHooks, when set, is filled with the database mode's logger and the rest
 	// of its startup retry (databaseHooks).
 	dbHooks *databaseHooks
+	// logSnapshotBytes are the bytes of task log records a raft node appends
+	// between two snapshots (raftpkg.Config.LogSnapshotBytes); zero takes no such
+	// snapshot.
+	logSnapshotBytes int64
 }
 
 // clusterOption is an option of buildCluster.
@@ -171,6 +182,13 @@ func withDatabaseHooks(h *databaseHooks) clusterOption {
 	return func(o *clusterOptions) { o.dbHooks = h }
 }
 
+// withLogSnapshotBytes makes a raft node take a snapshot once the task log
+// records it appended since the last one exceed n bytes; memory and the
+// database mode, which keep no raft log, ignore it.
+func withLogSnapshotBytes(n int64) clusterOption {
+	return func(o *clusterOptions) { o.logSnapshotBytes = n }
+}
+
 // buildCluster assembles the storage + leadership + event-hub trio declared
 // by cfg. In raft mode the hub is also wired to replicate mutations through
 // the Raft log, and in the database mode through the database (buildDatabase).
@@ -205,6 +223,7 @@ func buildCluster(cfg cluster.Config, logger zerolog.Logger, opts ...clusterOpti
 		}
 		node := raftNodeConfig(cfg.Raft)
 		node.ConfigDigests = o.digests
+		node.LogSnapshotBytes = o.logSnapshotBytes
 		var raftOpts []raftpkg.Option
 		if o.metrics != nil {
 			raftOpts = append(raftOpts, raftpkg.WithCommitObserver(o.metrics.StoreCommit("raft")))
@@ -358,6 +377,17 @@ func seedingRunner(cfg config.Config, logger zerolog.Logger, leadership cluster.
 		}
 		return bootstrap.Run(ctx, logger, opts, svc.role, svc.user, svc.credential)
 	})
+}
+
+// logsRunner is the runner that counts the task logs (logs.Service.Resume) at
+// the start of each leadership term of this replica, once the term's state is
+// ready: once at start in memory, which always leads, and once per term on a
+// raft node or a replica of the database mode, where another replica may have
+// written logs while this one did not lead. The logs service refuses to append
+// and to prune until it has. A failure is retried while the term lasts (see
+// [base.NewTermTask]).
+func logsRunner(logger zerolog.Logger, leadership cluster.Leadership, svc *logs.Service) *base.Runner {
+	return base.NewTermTask("logs", leadership, logger, svc.Resume)
 }
 
 // replicaLogger is logger naming this replica: a raft node by its node_id, a

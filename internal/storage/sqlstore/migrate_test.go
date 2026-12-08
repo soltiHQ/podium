@@ -23,6 +23,7 @@ var entityTables = []string{
 	"podium_agents",
 	"podium_credentials",
 	"podium_executions",
+	"podium_logs",
 	"podium_roles",
 	"podium_rollouts",
 	"podium_sessions",
@@ -104,7 +105,8 @@ func TestMigrateCreatesSchema(t *testing.T) {
 
 	// An entity's strings and its body are bytea, which compares by bytes and
 	// carries a NUL, and its times bigint nanoseconds; a status podium fills from
-	// its own enum may be a smallint, and the execution record's text.
+	// its own enum may be a smallint, and the execution record's text. A log
+	// record's ID is a bigint.
 	rows, err := db.QueryContext(ctx, `SELECT table_name, column_name, data_type FROM information_schema.columns
 		WHERE table_schema = current_schema() ORDER BY table_name, ordinal_position`)
 	if err != nil {
@@ -125,6 +127,9 @@ func TestMigrateCreatesSchema(t *testing.T) {
 		case "id", "body":
 			want = "bytea"
 		case "created_at":
+			want = "bigint"
+		}
+		if table == "podium_logs" && column == "id" {
 			want = "bigint"
 		}
 		switch {

@@ -452,3 +452,62 @@ func TestSnapshotRoundTripsAgentTasks(t *testing.T) {
 		t.Error("a task without an agent ID decoded")
 	}
 }
+
+// A snapshot carries the log records in field 15, by ID, and reads them back
+// with every field; one with a record without a receipt time, or two under one
+// ID, is refused.
+func TestSnapshotRoundTripsLogs(t *testing.T) {
+	exit := int32(2)
+	line, err := model.NewLogRecord(model.LogRecordParams{
+		ID: 7, AgentID: "agent-1", TaskName: "job", TaskUID: "uid-1", Generation: 3, Attempt: 2, Kind: model.LogChunk,
+		Stream: 2, Seq: 41, TsMs: 1_700_000_000_123, Line: []byte{0, 0xff, 'x'}, Truncated: true, ReceivedAt: time.Unix(3000, 5),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	end, err := model.NewLogRecord(model.LogRecordParams{
+		ID: 3, AgentID: "agent-1", TaskUID: "uid-1", Generation: 3, Attempt: 2, Kind: model.LogRunFinished,
+		ExitCode: &exit, Skipped: 1, SkippedBytes: 9, ReceivedAt: time.Unix(3000, 6),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := snapshot.Marshal(inmemory.SnapshotContent{Logs: []*model.LogRecord{line, end}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m raftv1.Snapshot
+	if err := proto.Unmarshal(data, &m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.GetLogs()) != 2 || m.GetLogs()[0].GetId() != 3 || m.GetLogs()[1].GetId() != 7 {
+		t.Fatalf("field 15 holds %v, want the two records by ID", m.GetLogs())
+	}
+	out, err := snapshot.Unmarshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Logs) != 2 || !proto.Equal(wire.LogRecordToProto(out.Logs[0]), wire.LogRecordToProto(end)) ||
+		!proto.Equal(wire.LogRecordToProto(out.Logs[1]), wire.LogRecordToProto(line)) {
+		t.Fatalf("log records decoded as %v", out.Logs)
+	}
+	if again, err := snapshot.Marshal(out); err != nil || !bytes.Equal(again, data) {
+		t.Fatalf("the decoded snapshot encodes differently: %v", err)
+	}
+
+	if _, err := snapshot.Marshal(inmemory.SnapshotContent{Logs: []*model.LogRecord{line, line}}); err == nil {
+		t.Error("a snapshot with a record twice encoded")
+	}
+	if _, err := snapshot.Marshal(inmemory.SnapshotContent{Logs: []*model.LogRecord{{}}}); err == nil {
+		t.Error("the zero record encoded")
+	}
+	bad := proto.Clone(&m).(*raftv1.Snapshot)
+	bad.Logs[0].ReceivedAtNs = 0
+	raw, err := proto.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot.Unmarshal(raw); err == nil {
+		t.Error("a record without a receipt time decoded")
+	}
+}

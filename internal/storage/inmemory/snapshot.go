@@ -27,6 +27,8 @@ type SnapshotContent struct {
 	StoreMeta *model.StoreMeta
 
 	AgentTasks []*model.AgentTask
+
+	Logs []*model.LogRecord
 }
 
 // SnapshotForRaft returns a consistent point-in-time snapshot of every entity.
@@ -56,6 +58,8 @@ func (s *Store) SnapshotForRaft() SnapshotContent {
 		StoreMeta: snap.meta.Clone(),
 
 		AgentTasks: valuesOf(snap.agentTasks),
+
+		Logs: s.logs.all(),
 	}
 }
 
@@ -85,6 +89,10 @@ func (s *Store) RestoreFromSnapshot(c SnapshotContent) {
 
 		agentTasks: indexByID(c.AgentTasks),
 	})
+	s.logs = newLogStore()
+	for _, r := range c.Logs {
+		s.logs.put(r.Clone())
+	}
 }
 
 // valuesOf returns the values of m as a slice. Order is unspecified.

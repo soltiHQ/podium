@@ -23,6 +23,7 @@ var schemaTables = []string{
 	"podium_events",
 	"podium_executions",
 	"podium_leader",
+	"podium_logs",
 	"podium_replicas",
 	"podium_roles",
 	"podium_rollouts",

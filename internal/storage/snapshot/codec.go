@@ -11,6 +11,7 @@ import (
 	"github.com/soltiHQ/control-plane/domain"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/domain/wire"
+	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -45,6 +46,7 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 	content.Executions = sortedEntities(content.Executions)
 	content.WorkloadSchemas = sortedEntities(content.WorkloadSchemas)
 	content.AgentTasks = sortedEntities(content.AgentTasks)
+	content.Logs = sortedLogs(content.Logs)
 	msg := &raftv1.Snapshot{
 		Header: &raftv1.SnapshotHeader{
 			Magic:   Magic,
@@ -63,6 +65,7 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 		WorkloadSchemas:  make([]*raftv1.WorkloadSchemaMsg, 0, len(content.WorkloadSchemas)),
 		StoreMeta:        wire.StoreMetaToProto(content.StoreMeta),
 		AgentTasks:       make([]*raftv1.AgentTaskMsg, 0, len(content.AgentTasks)),
+		Logs:             make([]*raftv1.LogRecordMsg, 0, len(content.Logs)),
 	}
 	for _, a := range content.Agents {
 		msg.Agents = append(msg.Agents, wire.AgentToProto(a))
@@ -105,6 +108,9 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 	for _, t := range content.AgentTasks {
 		msg.AgentTasks = append(msg.AgentTasks, wire.AgentTaskToProto(t))
 	}
+	for _, r := range content.Logs {
+		msg.Logs = append(msg.Logs, wire.LogRecordToProto(r))
+	}
 
 	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(msg)
 	if err != nil {
@@ -118,7 +124,7 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 // Snapshots of versions 3 and 4 decode with the fields the schema has since
 // reserved discarded: the agent's endpoint, endpoint type, API version and
 // heartbeat interval, and the rollout's task ID, attempts, intent and last push.
-// Their writers wrote no store meta and no agent tasks.
+// Their writers wrote no store meta, no agent tasks and no log records.
 func Unmarshal(data []byte) (inmemory.SnapshotContent, error) {
 	var content inmemory.SnapshotContent
 	version, err := validateHeader(data)
@@ -234,6 +240,14 @@ func Unmarshal(data []byte) (inmemory.SnapshotContent, error) {
 		content.AgentTasks = append(content.AgentTasks, t)
 	}
 
+	for _, m := range snap.GetLogs() {
+		r, err := wire.LogRecordFromProto(m)
+		if err != nil {
+			return content, fmt.Errorf("storage snapshot: log record: %w", err)
+		}
+		content.Logs = append(content.Logs, r)
+	}
+
 	if m := snap.GetStoreMeta(); m != nil {
 		meta, err := wire.StoreMetaFromProto(m)
 		if err != nil {
@@ -295,7 +309,31 @@ func validate(c inmemory.SnapshotContent) error {
 	if m := c.StoreMeta; m != nil && (m.ID() == "" || m.CreatedAt().IsZero()) {
 		return fmt.Errorf("storage snapshot: invalid store meta")
 	}
+	if err := validateLogs(c.Logs); err != nil {
+		return fmt.Errorf("storage snapshot: log records: %w", err)
+	}
 	return nil
+}
+
+// validateLogs refuses a record no store keeps, and two under one ID.
+func validateLogs(rs []*model.LogRecord) error {
+	seen := make(map[uint64]struct{}, len(rs))
+	for i, r := range rs {
+		if storage.ValidateLogRecord(r) != nil {
+			return fmt.Errorf("invalid log record at index %d", i)
+		}
+		if _, exists := seen[r.ID()]; exists {
+			return fmt.Errorf("duplicate id %d", r.ID())
+		}
+		seen[r.ID()] = struct{}{}
+	}
+	return nil
+}
+
+func sortedLogs(rs []*model.LogRecord) []*model.LogRecord {
+	result := append([]*model.LogRecord(nil), rs...)
+	sort.Slice(result, func(i, j int) bool { return result[i].ID() < result[j].ID() })
+	return result
 }
 
 func validateEntities[T domain.Entity[T]](items []T) error {

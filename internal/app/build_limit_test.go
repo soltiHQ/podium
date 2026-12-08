@@ -43,7 +43,7 @@ func mainHandlerOf(t *testing.T, cfg config.Config, store storage.Storage, logge
 	t.Helper()
 	cfg.Auth.JWTSecret = mainHandlerSecret
 	authModel := kit.New(store, cfg.Auth, bcrypt.MinCost)
-	svc, err := initServices(store, authModel, cfg.History.Archive, cfg.AgentAuth, logger, bcrypt.MinCost)
+	svc, err := initServices(store, authModel, cfg.History, cfg.AgentAuth, logger, bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -34,6 +34,9 @@ type FSM struct {
 	store  storage.Storage
 	hub    *event.Hub
 	logger zerolog.Logger
+	// onSnapshot runs as each snapshot is taken, nil for nothing; New sets it
+	// before raft runs.
+	onSnapshot func()
 }
 
 // NewFSM builds an FSM wrapping store and hub. store must be the plain
@@ -175,6 +178,9 @@ func (f *FSM) Snapshot() (hraft.FSMSnapshot, error) {
 	store, ok := f.store.(*inmemory.Store)
 	if !ok {
 		return nil, fmt.Errorf("raft snapshot: requires *inmemory.Store, got %T", f.store)
+	}
+	if f.onSnapshot != nil {
+		f.onSnapshot()
 	}
 	return &fsmSnapshot{content: store.SnapshotForRaft()}, nil
 }

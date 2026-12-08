@@ -1151,6 +1151,86 @@ func readYourWrites() []rywCase {
 			},
 		},
 
+		// Log records.
+		{
+			"ListLogRecords/appended and deleted", "ListLogRecords",
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				return errors.Join(
+					tx.AppendLogRecords(ctx, []*model.LogRecord{logRecord(t, 9, "agent-b", "uid-b", 1, 1), logRecord(t, 3, "agent-b", "uid-b", 1, 2)}),
+					tx.DeleteLogRecords(ctx, []uint64{4, 7}),
+				)
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				for _, c := range []struct {
+					q    storage.LogQuery
+					want []uint64
+				}{
+					{storage.LogQuery{AgentID: "agent-b", TaskUID: "uid-b"}, []uint64{2, 3, 6, 9}},
+					{storage.LogQuery{AgentID: "agent-b", TaskUID: "uid-b", AfterID: 2, Limit: 2}, []uint64{3, 6}},
+					{storage.LogQuery{AgentID: "agent-b", TaskUID: "uid-b", Limit: 1}, []uint64{2}},
+					{storage.LogQuery{AgentID: "agent-d", TaskUID: "uid-x"}, []uint64{8}},
+				} {
+					rows, err := tx.ListLogRecords(ctx, c.q)
+					if err != nil {
+						return err
+					}
+					if got := logIDs(rows); !slices.Equal(got, c.want) {
+						return fmt.Errorf("%+v: got %v, want %v", c.q, got, c.want)
+					}
+				}
+				return nil
+			},
+		},
+		{
+			"ListLogRecords/past deleted committed records", "ListLogRecords",
+			func(t *testing.T, tx storage.Storage) error {
+				return tx.DeleteLogRecords(t.Context(), []uint64{2, 4})
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				rows, err := tx.ListLogRecords(t.Context(), storage.LogQuery{AgentID: "agent-b", TaskUID: "uid-b", Limit: 1})
+				if err != nil {
+					return err
+				}
+				if got := logIDs(rows); !slices.Equal(got, []uint64{6}) {
+					return fmt.Errorf("got %v, want [6]", got)
+				}
+				return nil
+			},
+		},
+		{
+			"ListRunLogRecords/appended and deleted", "ListRunLogRecords",
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				return errors.Join(
+					tx.AppendLogRecords(ctx, []*model.LogRecord{logRecord(t, 10, "agent-b", "uid-b", 1, 1), logRecord(t, 11, "agent-b", "uid-b", 2, 1)}),
+					tx.DeleteLogRecords(ctx, []uint64{2}),
+				)
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				for _, c := range []struct {
+					generation uint64
+					attempt    uint32
+					want       []uint64
+				}{
+					{1, 1, []uint64{6, 10}},
+					{1, 2, []uint64{4}},
+					{2, 1, []uint64{11}},
+				} {
+					rows, err := tx.ListRunLogRecords(ctx, model.LogRunKey("agent-b", "uid-b", c.generation, c.attempt))
+					if err != nil {
+						return err
+					}
+					if got := logIDs(rows); !slices.Equal(got, c.want) {
+						return fmt.Errorf("run %d/%d: got %v, want %v", c.generation, c.attempt, got, c.want)
+					}
+				}
+				return nil
+			},
+		},
+
 		// Store meta.
 		{
 			"GetStoreMeta/created", "GetStoreMeta",
@@ -1405,6 +1485,12 @@ func seed(t *testing.T, tx storage.Storage) error {
 		tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-b", 1)),
 		tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-d", 1)),
 		tx.UpsertAgentTask(ctx, agentTask(t, "agent-d", "task-x", 1)),
+		tx.AppendLogRecords(ctx, []*model.LogRecord{
+			logRecord(t, 2, "agent-b", "uid-b", 1, 1),
+			logRecord(t, 4, "agent-b", "uid-b", 1, 2),
+			logRecord(t, 6, "agent-b", "uid-b", 1, 1),
+			logRecord(t, 8, "agent-d", "uid-x", 1, 1),
+		}),
 	)
 }
 
@@ -1678,4 +1764,27 @@ func agentTask(t *testing.T, agentID, name string, gen uint64) *model.AgentTask 
 		t.Fatal(err)
 	}
 	return task
+}
+
+// logRecord returns the line id of the attempt of the generation of the task uid
+// of agent agentID, received a minute after the epoch.
+func logRecord(t *testing.T, id uint64, agentID, uid string, generation uint64, attempt uint32) *model.LogRecord {
+	t.Helper()
+	r, err := model.NewLogRecord(model.LogRecordParams{
+		ID: id, AgentID: agentID, TaskUID: uid, Generation: generation, Attempt: attempt,
+		Kind: model.LogChunk, Stream: 1, Seq: id, Line: []byte("line"), ReceivedAt: minute(1),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// logIDs returns the IDs of rs, in order.
+func logIDs(rs []*model.LogRecord) []uint64 {
+	ids := make([]uint64, len(rs))
+	for i, r := range rs {
+		ids[i] = r.ID()
+	}
+	return ids
 }

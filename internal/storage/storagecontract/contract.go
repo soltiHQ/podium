@@ -51,6 +51,7 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Storage) {
 		{"WorkloadSchemas", workloadSchemas},
 		{"StoreMeta", storeMeta},
 		{"AgentTasks", agentTasks},
+		{"LogRecords", logRecords},
 		{"Users", users},
 		{"Credentials", credentials},
 		{"Verifiers", verifiers},

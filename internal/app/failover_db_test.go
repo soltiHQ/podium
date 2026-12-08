@@ -33,8 +33,8 @@ const (
 	failoverLease = 4500 * time.Millisecond
 	// leaderOnlyRunners is how many runners of an app of the database mode run
 	// their work under WhenLeader, agent auth required as by default: lifecycle,
-	// history, agent-credentials and bootstrap.
-	leaderOnlyRunners = 4
+	// history, logs, agent-credentials and bootstrap.
+	leaderOnlyRunners = 5
 	// failoverAgents agents have their labels written through the apps, each
 	// every failoverSyncEvery: often enough together that a write reaches a
 	// replica soon after the takeover.

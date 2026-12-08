@@ -9,6 +9,7 @@ import (
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/cluster/memory"
 	historysvc "github.com/soltiHQ/control-plane/internal/service/history"
+	logssvc "github.com/soltiHQ/control-plane/internal/service/logs"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 )
@@ -19,7 +20,7 @@ func TestTickEnforcesRetention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := New(Config{}, zerolog.Nop(), svc, memory.NewLeadership())
+	r, err := New(Config{}, zerolog.Nop(), svc, logssvc.New(s, logssvc.Config{}, nil), memory.NewLeadership())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,6 +35,40 @@ func TestTickEnforcesRetention(t *testing.T) {
 	rows, err := storage.AllExecutions(context.Background(), s, nil)
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("tick kept a row past retention: rows=%d err=%v", len(rows), err)
+	}
+}
+
+// A tick prunes the task logs past their retention too.
+func TestTickPrunesLogs(t *testing.T) {
+	ctx := context.Background()
+	s := inmemory.New()
+	if _, err := storage.EnsureStoreMeta(ctx, s, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := historysvc.New(s, historysvc.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-14 * 24 * time.Hour)
+	logs := logssvc.New(s, logssvc.Config{}, func() time.Time { return at })
+	if err := logs.Resume(ctx); err != nil {
+		t.Fatal(err)
+	}
+	line, err := model.NewLogRecord(model.LogRecordParams{AgentID: "old", TaskUID: "u", Kind: model.LogChunk, Line: []byte("line")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := logs.Append(ctx, "old", []*model.LogRecord{line}); err != nil {
+		t.Fatal(err)
+	}
+	at = time.Now()
+	r, err := New(Config{}, zerolog.Nop(), svc, logs, memory.NewLeadership())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.tick(ctx)
+	if usage, err := s.ScanLogUsage(ctx); err != nil || usage.Bytes != 0 {
+		t.Fatalf("tick kept a log record past retention: %d bytes, err=%v", usage.Bytes, err)
 	}
 }
 
@@ -81,7 +116,7 @@ func TestTakingLeadershipRereadsHistoryWrittenMeanwhile(t *testing.T) {
 	if n, err := svc.Prune(ctx); err != nil || n != 0 {
 		t.Fatalf("removed %d rows it had no way to know of: %v", n, err)
 	}
-	r, err := New(Config{}, zerolog.Nop(), svc, brief{})
+	r, err := New(Config{}, zerolog.Nop(), svc, logssvc.New(s, logssvc.Config{}, nil), brief{})
 	if err != nil {
 		t.Fatal(err)
 	}

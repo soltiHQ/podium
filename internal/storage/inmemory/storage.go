@@ -50,6 +50,9 @@ type state struct {
 
 	// agentTasks are the reported agent tasks by ID; the gate guards them.
 	agentTasks map[string]*model.AgentTask
+
+	// logs are the task log records; the gate guards them.
+	logs *logStore
 }
 
 // New creates a new in-memory store with an empty state.
@@ -69,6 +72,8 @@ func New() *Store {
 		workloadSchemas: NewGenericStore[*model.WorkloadSchema](),
 
 		agentTasks: make(map[string]*model.AgentTask),
+
+		logs: newLogStore(),
 	}}
 }
 

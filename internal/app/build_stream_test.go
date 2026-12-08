@@ -39,7 +39,7 @@ func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 	cfg.Auth = cfg.Auth.WithDefaults()
 	store := inmemory.New()
 	authModel := kit.New(store, cfg.Auth, bcrypt.MinCost)
-	svc, err := initServices(store, authModel, cfg.History.Archive, cfg.AgentAuth, logger, bcrypt.MinCost)
+	svc, err := initServices(store, authModel, cfg.History, cfg.AgentAuth, logger, bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
 	}

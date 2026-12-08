@@ -621,3 +621,59 @@ func AgentTaskFromProto(m *raftv1.AgentTaskMsg) (*model.AgentTask, error) {
 	return model.NewAgentTask(m.GetAgentId(), m.GetName(), m.GetUid(), m.GetGeneration(), m.GetStoreId(), m.GetStatus(),
 		m.GetApplyError(), timeFromUnixNano(m.GetReportedAtNs()), timeFromUnixNano(m.GetCreatedAtNs()))
 }
+
+// LogRecordToProto encodes the log record as raft's message.
+func LogRecordToProto(r *model.LogRecord) *raftv1.LogRecordMsg {
+	if r == nil {
+		return nil
+	}
+	return &raftv1.LogRecordMsg{
+		Id:           r.ID(),
+		AgentId:      r.AgentID(),
+		TaskName:     r.TaskName(),
+		TaskUid:      r.TaskUID(),
+		Generation:   r.Generation(),
+		Attempt:      r.Attempt(),
+		Kind:         uint32(r.Kind()),
+		Stream:       r.Stream(),
+		Seq:          r.Seq(),
+		TsMs:         r.TsMs(),
+		Line:         r.Line(),
+		Truncated:    r.Truncated(),
+		ExitCode:     r.ExitCode(),
+		Skipped:      r.Skipped(),
+		SkippedBytes: r.SkippedBytes(),
+		ReceivedAtNs: timeToUnixNano(r.ReceivedAt()),
+	}
+}
+
+// LogRecordFromProto decodes raft's message; the model checks the agent ID, the
+// task UID and the kind.
+func LogRecordFromProto(m *raftv1.LogRecordMsg) (*model.LogRecord, error) {
+	if m == nil {
+		return nil, fmt.Errorf("log record: missing message")
+	}
+	var exitCode *int32
+	if m.ExitCode != nil {
+		v := m.GetExitCode()
+		exitCode = &v
+	}
+	return model.NewLogRecord(model.LogRecordParams{
+		ID:           m.GetId(),
+		AgentID:      m.GetAgentId(),
+		TaskName:     m.GetTaskName(),
+		TaskUID:      m.GetTaskUid(),
+		Generation:   m.GetGeneration(),
+		Attempt:      m.GetAttempt(),
+		Kind:         model.LogKind(m.GetKind()),
+		Stream:       m.GetStream(),
+		Seq:          m.GetSeq(),
+		TsMs:         m.GetTsMs(),
+		Line:         m.GetLine(),
+		Truncated:    m.GetTruncated(),
+		ExitCode:     exitCode,
+		Skipped:      m.GetSkipped(),
+		SkippedBytes: m.GetSkippedBytes(),
+		ReceivedAt:   timeFromUnixNano(m.GetReceivedAtNs()),
+	})
+}

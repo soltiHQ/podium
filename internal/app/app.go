@@ -138,6 +138,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 	clusterOpts := []clusterOption{
 		withHubOptions(hubOptions(cfg)...), withProbes(&hooks), withMetrics(m),
 		withStartContext(ctx), withTimings(o.database), withDatabaseHooks(&dbHooks),
+		withLogSnapshotBytes(cfg.History.Logs.WithDefaults().MaxBytes),
 	}
 	// A raft node, and a replica of the database mode, digests the settings that
 	// every replica must share, and checks them against its leader's (configCheckRunner):
@@ -181,7 +182,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 
 	m.Inventory(store)
 	authModel := kit.New(store, cfg.Auth, o.passwordCost)
-	svc, err := initServices(store, authModel, cfg.History.Archive, cfg.AgentAuth, logger, o.passwordCost)
+	svc, err := initServices(store, authModel, cfg.History, cfg.AgentAuth, logger, o.passwordCost)
 	if err != nil {
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
@@ -290,7 +291,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		return nil, err
 	}
 
-	historyRunner, err := historyrunner.New(cfg.History.Collector, logger, svc.history, leaderOnly)
+	historyRunner, err := historyrunner.New(cfg.History.Collector, logger, svc.history, svc.logs, leaderOnly)
 	if err != nil {
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
@@ -337,7 +338,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 	})
 	opsHandler.Handle("GET /metrics", m.Handler())
 	listeners := []listener{httpRunner, grpcRunner}
-	runners := []server.Runner{httpRunner, grpcRunner, lifecycleRunner, historyRunner}
+	runners := []server.Runner{httpRunner, grpcRunner, lifecycleRunner, historyRunner, logsRunner(logger, leaderOnly, svc.logs)}
 	var opsRunner *httpserver.Runner
 	if cfg.Ops.Enabled() {
 		opsRunner, err = httpserver.New(cfg.Ops.HTTP(), logger, opsHandler)

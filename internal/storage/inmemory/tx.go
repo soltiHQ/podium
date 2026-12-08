@@ -85,7 +85,8 @@ func restoreMap[T domain.Entity[T]](g *GenericStore[T], snap map[string]T) {
 // WithTx excludes every public read and write until the callback commits or
 // rolls back. The callback receives ungated operations, so nested transactions
 // compose without attempting to reacquire the gate. A cancelled callback is
-// rolled back even when it returns nil.
+// rolled back even when it returns nil. The log records roll back by their
+// journal, so that a transaction copies none of them.
 func (s *Store) WithTx(ctx context.Context, fn func(tx storage.Storage) error) error {
 	if fn == nil {
 		return storage.ErrInvalidArgument
@@ -99,11 +100,15 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx storage.Storage) error) e
 		return err
 	}
 	snap := s.takeSnapshot()
+	s.logs.begin()
 	committed := false
 	defer func() {
-		if !committed {
-			s.restoreSnapshot(snap)
+		if committed {
+			s.logs.commit()
+			return
 		}
+		s.restoreSnapshot(snap)
+		s.logs.rollback()
 	}()
 	if err := fn(s.state); err != nil {
 		return err

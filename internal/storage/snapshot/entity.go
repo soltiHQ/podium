@@ -380,3 +380,32 @@ func UnmarshalAgentTaskJSON(b []byte) (*model.AgentTask, error) {
 	t, err := wire.AgentTaskFromProto(&m)
 	return restored("agent task", t, err)
 }
+
+// MarshalLogRecordJSON encodes r as the JSON of raftv1.LogRecordMsg.
+func MarshalLogRecordJSON(r *model.LogRecord) ([]byte, error) {
+	if r == nil {
+		return nil, refused("log record", "it is nil")
+	}
+	if err := carried("log record", false, r.ReceivedAt()); err != nil {
+		return nil, err
+	}
+	return encode("log record", wire.LogRecordToProto(r))
+}
+
+// UnmarshalLogRecordJSON decodes the log record MarshalLogRecordJSON encoded;
+// the model checks its agent ID, task UID and kind again, and the store that it
+// has an ID and a receipt time.
+func UnmarshalLogRecordJSON(b []byte) (*model.LogRecord, error) {
+	var m raftv1.LogRecordMsg
+	if err := decode("log record", b, &m); err != nil {
+		return nil, err
+	}
+	r, err := wire.LogRecordFromProto(&m)
+	if err == nil && storage.ValidateLogRecord(r) != nil {
+		err = errors.New("it has no ID or no receipt time")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: snapshot: the log record does not decode to a record a store keeps: %v", storage.ErrInternal, err)
+	}
+	return r, nil
+}

@@ -63,6 +63,8 @@ type Tx struct {
 	meta *model.StoreMeta
 
 	agentTasks writes[*model.AgentTask]
+
+	logs logWrites
 }
 
 // New starts a transaction over base.

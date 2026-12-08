@@ -29,6 +29,7 @@ import (
 	"github.com/soltiHQ/control-plane/internal/server/runner/ops"
 	"github.com/soltiHQ/control-plane/internal/service/agent"
 	"github.com/soltiHQ/control-plane/internal/service/history"
+	"github.com/soltiHQ/control-plane/internal/service/logs"
 	"github.com/soltiHQ/control-plane/internal/transport/clientip"
 	"github.com/soltiHQ/control-plane/internal/transport/http/middleware"
 	"github.com/soltiHQ/control-plane/internal/transport/tlsconf"
@@ -137,10 +138,12 @@ func (c LogConfig) Validate() error {
 	return nil
 }
 
-// HistoryConfig separates durable retention from bounded collection.
+// HistoryConfig separates durable retention from bounded collection, and
+// bounds the task logs.
 type HistoryConfig struct {
 	Archive   history.Config       `yaml:"archive"`
 	Collector historyrunner.Config `yaml:"collector"`
+	Logs      logs.Config          `yaml:"logs"`
 }
 
 // Config holds the full application configuration.
@@ -185,7 +188,7 @@ func Default() Config {
 		Auth:      auth.Config{CookieSecure: auth.CookieSecureAuto}, // JWTSecret must be supplied externally
 		Cluster:   cluster.DefaultConfig(),
 		Events:    event.DefaultConfig(),
-		History:   HistoryConfig{Archive: history.DefaultConfig(), Collector: historyrunner.DefaultConfig()},
+		History:   HistoryConfig{Archive: history.DefaultConfig(), Collector: historyrunner.DefaultConfig(), Logs: logs.DefaultConfig()},
 		AgentAuth: AgentAuthConfig{Require: true},
 		Log:       LogConfig{Level: "info", Format: "json"},
 	}
@@ -219,6 +222,9 @@ func (c Config) validate(checkCluster func(cluster.Config) error) error {
 	}
 	if err := c.History.Collector.Validate(); err != nil {
 		return fmt.Errorf("config.history.collector: %w", err)
+	}
+	if err := c.History.Logs.Validate(); err != nil {
+		return fmt.Errorf("config.history.logs: %w", err)
 	}
 	if err := checkCluster(c.Cluster); err != nil {
 		return fmt.Errorf("config.cluster: %w", err)

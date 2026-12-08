@@ -6,6 +6,7 @@ import (
 	"time"
 
 	raftv1 "github.com/soltiHQ/control-plane/api/gen/solti/raft/v1"
+	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/domain/wire"
 	"github.com/soltiHQ/control-plane/internal/storage"
 )
@@ -162,6 +163,18 @@ func applyOp(ctx context.Context, dst storage.Storage, op *raftv1.Op) error {
 		return dst.DeleteAgentTask(ctx, v.AgentTaskDelete.GetAgentId(), v.AgentTaskDelete.GetName())
 	case *raftv1.Op_AgentTasksDeleteByAgent:
 		return dst.DeleteAgentTasksByAgent(ctx, v.AgentTasksDeleteByAgent)
+	case *raftv1.Op_LogAppend:
+		rs := make([]*model.LogRecord, len(v.LogAppend.GetRecords()))
+		for i, m := range v.LogAppend.GetRecords() {
+			r, err := wire.LogRecordFromProto(m)
+			if err != nil {
+				return err
+			}
+			rs[i] = r
+		}
+		return dst.AppendLogRecords(ctx, rs)
+	case *raftv1.Op_LogDelete:
+		return dst.DeleteLogRecords(ctx, v.LogDelete.GetIds())
 	default:
 		return fmt.Errorf("%w: %T", wire.ErrUnknownOp, op.GetOp())
 	}

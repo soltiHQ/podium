@@ -458,3 +458,36 @@ func TestAgentTaskJSONRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// TestLogRecordJSONRoundTrip writes a record with a NUL in its text and bytes
+// that are not UTF-8 in its line, and reads it back; a body that is not the
+// message of a stored record is corrupt.
+func TestLogRecordJSONRoundTrip(t *testing.T) {
+	exit := int32(-1)
+	want, err := model.NewLogRecord(model.LogRecordParams{
+		ID: 9, AgentID: "agent-1", TaskName: "job" + nul, TaskUID: "uid", Generation: 2, Attempt: 1, Kind: model.LogRunFinished,
+		Stream: 1, Seq: 4, TsMs: -5, Line: []byte{0xff, 0}, ExitCode: &exit, ReceivedAt: created,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := snapshot.MarshalLogRecordJSON(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := snapshot.UnmarshalLogRecordJSON(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(wire.LogRecordToProto(got), wire.LogRecordToProto(want)) {
+		t.Errorf("round trip:\n got %v\nwant %v", wire.LogRecordToProto(got), wire.LogRecordToProto(want))
+	}
+	if _, err := snapshot.MarshalLogRecordJSON(nil); !errors.Is(err, storage.ErrInvalidArgument) {
+		t.Errorf("a nil record: err = %v, want ErrInvalidArgument", err)
+	}
+	for _, body := range []string{`{`, `{"id":"1","agentId":"a","taskUid":"u","kind":9,"receivedAtNs":"1"}`, `{"agentId":"a","taskUid":"u","kind":1,"receivedAtNs":"1"}`} {
+		if _, err := snapshot.UnmarshalLogRecordJSON([]byte(body)); !errors.Is(err, storage.ErrInternal) {
+			t.Errorf("body %q: err = %v, want ErrInternal", body, err)
+		}
+	}
+}
