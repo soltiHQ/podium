@@ -14,6 +14,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/soltiHQ/control-plane/domain/model"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	raftpkg "github.com/soltiHQ/control-plane/internal/raft"
 	"github.com/soltiHQ/control-plane/internal/storage"
@@ -62,6 +63,52 @@ func TestBuildMemory(t *testing.T) {
 	defer hub.Close()
 	if _, err = store.GetAgent(ctx, "a1"); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("restart: %v, want the state lost", err)
+	}
+}
+
+// buildCluster hands the change feed it is given to the in-memory store of the
+// memory mode, and to the inner store of a raft node, through which its FSM
+// applies the commands: a waiter of an agent's key on the feed wakes on the
+// agent's write.
+func TestBuildClusterWiresTheChangeFeed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  func(t *testing.T) cluster.Config
+	}{
+		{"memory", func(*testing.T) cluster.Config { return cluster.DefaultConfig() }},
+		{"raft", func(t *testing.T) cluster.Config { return raftConfigs(t, "n1")[0] }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			feed := changefeed.New()
+			store, leadership, hub, shutdown, _, err := buildCluster(tc.cfg(t), zerolog.Nop(), withChangeFeed(feed))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				hub.Close()
+				if shutdown != nil {
+					shutdown()
+				}
+			})
+			waitFor(t, 10*time.Second, "the node leading", leadership.AmLeader)
+			woken := make(chan bool, 1)
+			waiting := make(chan struct{})
+			go func() {
+				close(waiting)
+				woken <- feed.Wait(context.Background(), changefeed.RevKey("a1"), 10*time.Second)
+			}()
+			<-waiting
+			agent, err := model.NewAgent("a1", "fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.UpsertAgent(context.Background(), agent); err != nil {
+				t.Fatalf("write the agent: %v", err)
+			}
+			if !<-woken {
+				t.Fatal("the feed did not wake on the agent's write within 10s")
+			}
+		})
 	}
 }
 

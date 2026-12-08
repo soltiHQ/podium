@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/soltiHQ/control-plane/domain/model"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/storage"
 )
 
@@ -147,6 +148,7 @@ func (s *state) AppendLogRecords(ctx context.Context, rs []*model.LogRecord) err
 	}
 	for _, r := range rs {
 		s.logs.put(r.Clone())
+		s.note(changefeed.LogsKey(r.AgentID()))
 	}
 	return nil
 }
@@ -200,9 +202,7 @@ func (s *state) ScanLogUsage(ctx context.Context) (storage.LogUsage, error) {
 }
 
 func (s *Store) AppendLogRecords(ctx context.Context, rs []*model.LogRecord) error {
-	s.gate.Lock()
-	defer s.gate.Unlock()
-	return s.state.AppendLogRecords(ctx, rs)
+	return s.write(func() error { return s.state.AppendLogRecords(ctx, rs) })
 }
 
 func (s *Store) ListLogRecords(ctx context.Context, q storage.LogQuery) ([]*model.LogRecord, error) {

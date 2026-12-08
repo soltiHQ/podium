@@ -8,6 +8,7 @@ import (
 
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/storage"
 )
 
@@ -53,11 +54,29 @@ type state struct {
 
 	// logs are the task log records; the gate guards them.
 	logs *logStore
+
+	// sink is told the keys of each commit (WithSink), nil for none; changed
+	// holds the keys of the writes not committed yet, which the gate guards.
+	sink    func(keys ...string)
+	changed map[string]struct{}
+}
+
+// Option changes how New builds a store.
+type Option func(*state)
+
+// WithSink makes the store tell sink what each commit changed, once it
+// committed and released the store's gate, on the goroutine of the write:
+// changefeed.RevKey of each agent it upserted and changefeed.LogsKey of each
+// agent it appended log records of, each key once. A write or a transaction
+// that fails tells it nothing, and so do the other writes and a restore from a
+// snapshot. sink must not block.
+func WithSink(sink func(keys ...string)) Option {
+	return func(s *state) { s.sink = sink }
 }
 
 // New creates a new in-memory store with an empty state.
-func New() *Store {
-	return &Store{state: &state{
+func New(opts ...Option) *Store {
+	st := &state{
 		agents:      NewGenericStore[*model.Agent](),
 		agentCreds:  NewGenericStore[*model.AgentCredential](),
 		users:       NewGenericStore[*model.User](),
@@ -74,7 +93,13 @@ func New() *Store {
 		agentTasks: make(map[string]*model.AgentTask),
 
 		logs: newLogStore(),
-	}}
+
+		changed: make(map[string]struct{}),
+	}
+	for _, opt := range opts {
+		opt(st)
+	}
+	return &Store{state: st}
 }
 
 // --- Agents ---
@@ -83,7 +108,11 @@ func (s *state) UpsertAgent(ctx context.Context, a *model.Agent) error {
 	if a == nil {
 		return storage.ErrInvalidArgument
 	}
-	return s.agents.Upsert(ctx, a)
+	if err := s.agents.Upsert(ctx, a); err != nil {
+		return err
+	}
+	s.note(changefeed.RevKey(a.ID()))
+	return nil
 }
 
 func (s *state) GetAgent(ctx context.Context, id string) (*model.Agent, error) {

@@ -42,7 +42,8 @@ const (
 const connectTimeout = 5 * time.Second
 
 // The application_name of each pool of the database mode, which names its
-// connections in pg_stat_activity; the events listener's is podium-events.
+// connections in pg_stat_activity; the events listener's is podium-events, the
+// change listener's podium-changes.
 const (
 	primaryName    = "podium"
 	replicaName    = "podium-replica"
@@ -188,14 +189,16 @@ func (p pools) close() {
 // within the startup retry (reach), the schema, migrated when cfg migrates, and
 // the store on it, with the leadership as its fence; and the events transport,
 // which becomes hub's writer before any event can be emitted. It then runs the
-// leadership, the transport and the ping of the primary until the function it
-// returns, which stops the ping, then the transport, then the leadership, whose
-// end releases the lease, and closes the pools. The leader-only work under
-// WhenLeader, the app's runners, has stopped before: App.Run waits for it, up to
-// its drain deadline; work that outlived that deadline leaves the lease to
-// expire (database.Leadership). o's metrics get the pools, the lease's counters
-// and the dropped events, its probes the ping's failure, and its database hooks
-// the logger and the rest of the startup retry.
+// leadership, the transport, the change listener, which tells o's feed the keys
+// the store's writes notify on the primary, and the ping of the primary until
+// the function it returns, which stops the ping, then the change listener, then
+// the transport, then the leadership, whose end releases the lease, and closes
+// the pools. The leader-only work under WhenLeader, the app's runners, has
+// stopped before: App.Run waits for it, up to its drain deadline; work that
+// outlived that deadline leaves the lease to expire (database.Leadership). o's
+// metrics get the pools, the lease's counters and the dropped events, its probes
+// the ping's failure, and its database hooks the logger and the rest of the
+// startup retry.
 func buildDatabase(cfg cluster.DatabaseConfig, logger zerolog.Logger, hub *event.Hub, o clusterOptions) (*sqlstore.Store, *database.Leadership, func(), error) {
 	p, err := openPools(cfg)
 	if err != nil {
@@ -244,6 +247,7 @@ func buildDatabase(cfg cluster.DatabaseConfig, logger zerolog.Logger, hub *event
 	ping := &storePing{db: p.primary, every: o.database.ping, timeout: o.database.pingTimeout, logger: logger}
 	stopLeadership := goRun(func(ctx context.Context) { _ = lead.Run(ctx) })
 	stopTransport := goRun(func(ctx context.Context) { _ = transport.Run(ctx) })
+	stopChanges := goRun(database.NewChangeListener(cfg.URL, o.feed, logger).Run)
 	stopPing := goRun(ping.run)
 	o.metrics.Database(p.primary, p.replica, p.lease, lead.AmLeader, transport.Dropped)
 	if o.probes != nil {
@@ -257,6 +261,7 @@ func buildDatabase(cfg cluster.DatabaseConfig, logger zerolog.Logger, hub *event
 	}
 	return store, lead, func() {
 		stopPing()
+		stopChanges()
 		stopTransport()
 		stopLeadership()
 		p.close()

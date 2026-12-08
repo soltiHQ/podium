@@ -11,9 +11,7 @@ import (
 
 // Public operations share the store-wide gate with transactions.
 func (s *Store) UpsertAgent(ctx context.Context, a *model.Agent) error {
-	s.gate.Lock()
-	defer s.gate.Unlock()
-	return s.state.UpsertAgent(ctx, a)
+	return s.write(func() error { return s.state.UpsertAgent(ctx, a) })
 }
 
 func (s *Store) GetAgent(ctx context.Context, id string) (*model.Agent, error) {

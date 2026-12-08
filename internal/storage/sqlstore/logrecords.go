@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/soltiHQ/control-plane/domain/model"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/snapshot"
 )
@@ -40,7 +41,8 @@ const (
 
 // AppendLogRecords writes each record in place of the row under its ID, once
 // it checked and encoded all of them, so that a refused batch writes nothing.
-// Of the records of a batch under one ID, the last is written.
+// Of the records of a batch under one ID, the last is written. It notifies the
+// log key, changefeed.LogsKey, of each agent of the records.
 func (w *writer) AppendLogRecords(ctx context.Context, rs []*model.LogRecord) error {
 	rows := make([][]any, 0, len(rs))
 	at := make(map[uint64]int, len(rs))
@@ -64,6 +66,11 @@ func (w *writer) AppendLogRecords(ctx context.Context, rs []*model.LogRecord) er
 		}
 		values := logValues + strings.Repeat(", "+logValues, len(batch)-1)
 		if _, err := w.exec(ctx, insertLogs+values+logsUpsert, args...); err != nil {
+			return err
+		}
+	}
+	for _, r := range rs {
+		if err := w.notifyChange(ctx, changefeed.LogsKey(r.AgentID())); err != nil {
 			return err
 		}
 	}

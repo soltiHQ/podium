@@ -5,12 +5,18 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
+	"github.com/soltiHQ/control-plane/domain/model"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/storage"
+	"github.com/soltiHQ/control-plane/internal/storage/sqlstore/pgtest"
 )
 
 // errCallback is the error a test's callback fails with.
@@ -337,5 +343,95 @@ func raise(most *atomic.Int32, n int32) {
 		if most.CompareAndSwap(m, n) {
 			return
 		}
+	}
+}
+
+// TestWritesNotifyChangesOnCommit listens on ChangesChannel, as the change
+// listener of a replica does, and writes through the store. A transaction that
+// rolls back notifies nothing. One that commits notifies, once each,
+// changefeed.RevKey of every agent it upserted and changefeed.LogsKey of every
+// agent it appended log records of, and nothing for its other writes. An agent
+// whose ID holds a NUL, which a notification cannot carry, is written without
+// its key, and its transaction goes on and commits.
+func TestWritesNotifyChangesOnCommit(t *testing.T) {
+	databaseURL := pgtest.NewDatabase(t)
+	db := pgtest.Open(t, databaseURL)
+	if err := Migrate(t.Context(), db, Postgres{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	s, ctx := openStore(t, Options{Primary: db}), t.Context()
+	listener, err := pgx.Connect(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("connect the listener: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close(context.Background()) })
+	if _, err := listener.Exec(ctx, "LISTEN "+pgx.Identifier{ChangesChannel}.Sanitize()); err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	line := func(id uint64, agentID string) *model.LogRecord {
+		r, err := model.NewLogRecord(model.LogRecordParams{
+			ID: id, AgentID: agentID, TaskUID: "uid", Kind: model.LogChunk, Line: []byte("line"), ReceivedAt: testTime,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	err = s.WithTx(ctx, func(tx storage.Storage) error {
+		if err := tx.UpsertAgent(ctx, testAgent(t, "rolled-back", testTime)); err != nil {
+			return err
+		}
+		if err := tx.AppendLogRecords(ctx, []*model.LogRecord{line(1, "rolled-back")}); err != nil {
+			return err
+		}
+		return errCallback
+	})
+	if !errors.Is(err, errCallback) {
+		t.Fatalf("the transaction that rolls back: %v, want the callback's error", err)
+	}
+	nul := "nul\x00id"
+	err = s.WithTx(ctx, func(tx storage.Storage) error {
+		for _, write := range []func() error{
+			func() error { return tx.UpsertAgent(ctx, testAgent(t, "a1", testTime)) },
+			func() error { return tx.UpsertAgent(ctx, testAgent(t, nul, testTime)) },
+			func() error { return tx.UpsertAgent(ctx, testAgent(t, "a1", testTime)) },
+			func() error {
+				return tx.AppendLogRecords(ctx, []*model.LogRecord{line(1, "a1"), line(2, "a3"), line(3, "a1")})
+			},
+			func() error { return tx.UpsertAgent(ctx, testAgent(t, "a2", testTime)) },
+			func() error { return tx.UpsertUser(ctx, testUser(t, "u1", "alice", testTime)) },
+		} {
+			if err := write(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("the transaction that commits: %v", err)
+	}
+	if _, err := s.GetAgent(ctx, nul); err != nil {
+		t.Fatalf("the agent whose ID holds a NUL: %v", err)
+	}
+
+	var got []string
+	for {
+		wait, cancel := context.WithTimeout(ctx, time.Second)
+		n, err := listener.WaitForNotification(wait)
+		quiet := wait.Err() != nil
+		cancel()
+		if err != nil {
+			if !quiet {
+				t.Fatalf("wait for a notification: %v", err)
+			}
+			break
+		}
+		got = append(got, n.Payload)
+	}
+	slices.Sort(got)
+	want := []string{changefeed.LogsKey("a1"), changefeed.LogsKey("a3"), changefeed.RevKey("a1"), changefeed.RevKey("a2")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("the notifications %q, want %q", got, want)
 	}
 }

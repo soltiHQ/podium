@@ -3,6 +3,7 @@ package inmemory
 import (
 	"context"
 	"maps"
+	"slices"
 
 	"github.com/soltiHQ/control-plane/domain"
 	"github.com/soltiHQ/control-plane/domain/model"
@@ -86,7 +87,8 @@ func restoreMap[T domain.Entity[T]](g *GenericStore[T], snap map[string]T) {
 // rolls back. The callback receives ungated operations, so nested transactions
 // compose without attempting to reacquire the gate. A cancelled callback is
 // rolled back even when it returns nil. The log records roll back by their
-// journal, so that a transaction copies none of them.
+// journal, so that a transaction copies none of them. A transaction that
+// committed tells the sink its keys once it released the gate (WithSink).
 func (s *Store) WithTx(ctx context.Context, fn func(tx storage.Storage) error) error {
 	if fn == nil {
 		return storage.ErrInvalidArgument
@@ -94,10 +96,18 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx storage.Storage) error) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	keys, err := s.transact(ctx, fn)
+	s.notify(keys)
+	return err
+}
+
+// transact runs the transaction of WithTx under the gate, and returns the keys
+// of its writes once it committed.
+func (s *Store) transact(ctx context.Context, fn func(tx storage.Storage) error) ([]string, error) {
 	s.gate.Lock()
 	defer s.gate.Unlock()
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	snap := s.takeSnapshot()
 	s.logs.begin()
@@ -109,15 +119,60 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx storage.Storage) error) e
 		}
 		s.restoreSnapshot(snap)
 		s.logs.rollback()
+		s.changes(false)
 	}()
 	if err := fn(s.state); err != nil {
-		return err
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	committed = true
-	return nil
+	return s.changes(true), nil
+}
+
+// write runs fn, one write of the state outside a transaction, under the gate,
+// and tells the sink the keys of what it wrote once it succeeded and the gate
+// is released.
+func (s *Store) write(fn func() error) error {
+	var keys []string
+	err := func() error {
+		s.gate.Lock()
+		defer s.gate.Unlock()
+		err := fn()
+		keys = s.changes(err == nil)
+		return err
+	}()
+	s.notify(keys)
+	return err
+}
+
+// notify tells the sink keys, unless there are none.
+func (s *Store) notify(keys []string) {
+	if len(keys) > 0 {
+		s.sink(keys...)
+	}
+}
+
+// note records key for the sink of a store with one. The gate is held.
+func (s *state) note(key string) {
+	if s.sink != nil {
+		s.changed[key] = struct{}{}
+	}
+}
+
+// changes returns the keys recorded since the last call, or none when their
+// writes did not commit, and forgets them. The gate is held.
+func (s *state) changes(committed bool) []string {
+	if len(s.changed) == 0 {
+		return nil
+	}
+	var keys []string
+	if committed {
+		keys = slices.Collect(maps.Keys(s.changed))
+	}
+	clear(s.changed)
+	return keys
 }
 
 func (s *state) WithTx(ctx context.Context, fn func(tx storage.Storage) error) error {

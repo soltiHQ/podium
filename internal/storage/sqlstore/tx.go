@@ -3,9 +3,19 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/soltiHQ/control-plane/internal/storage"
 )
+
+// ChangesChannel is the channel a write transaction notifies the keys of its
+// changes on (notifyChange), and the change listener of every replica of the
+// database mode listens on.
+const ChangesChannel = "podium_changes"
+
+// notifyChangeSQL notifies ChangesChannel with a key.
+const notifyChangeSQL = "SELECT pg_notify('" + ChangesChannel + "', ?)"
 
 // handle is a write transaction as its callback sees it: every read and write
 // of the callback runs on tx, on the primary, and a transaction the callback
@@ -53,7 +63,7 @@ func (s *Store) transact(ctx context.Context, fn func(h *handle) error) error {
 	if err := s.fence.Check(ctx, tx); err != nil {
 		return err
 	}
-	h := &handle{writer: writer{reader{d: s.dialect, q: tx}}, store: s, tx: tx}
+	h := &handle{writer: writer{reader: reader{d: s.dialect, q: tx}, notified: make(map[string]struct{})}, store: s, tx: tx}
 	if err := fn(h); err != nil {
 		return err
 	}
@@ -102,4 +112,22 @@ func (h *handle) WithTx(ctx context.Context, fn func(tx storage.Storage) error) 
 // the form every write method of the store takes outside WithTx.
 func (s *Store) write(ctx context.Context, fn func(w *writer) error) error {
 	return s.transact(ctx, func(h *handle) error { return fn(&h.writer) })
+}
+
+// notifyChange notifies key on ChangesChannel, each key once per transaction:
+// Postgres delivers the notification to the listeners once the transaction
+// commits, and drops it when the transaction rolls back. A key that a
+// notification cannot carry, one with a NUL or not UTF-8, is not sent, so that
+// the statement cannot fail the transaction; its waiters read the store again
+// on their own (changefeed.Recheck). A key stays far below the 8000 bytes of a
+// payload: the IDs the store writes are maxKeyBytes at most.
+func (w *writer) notifyChange(ctx context.Context, key string) error {
+	if _, ok := w.notified[key]; ok || strings.IndexByte(key, 0) >= 0 || !utf8.ValidString(key) {
+		return nil
+	}
+	if _, err := w.exec(ctx, notifyChangeSQL, key); err != nil {
+		return err
+	}
+	w.notified[key] = struct{}{}
+	return nil
 }

@@ -215,9 +215,9 @@ func noSecrets(t *testing.T, secrets []string, texts map[string]string) {
 // SOLTI_BOOTSTRAP_ADMIN_PASSWORD, /readyz and /leaderz answer 200, a user
 // created through the API is read back through it,
 // the listing through the replica's pool, and the metrics show the leader, the
-// three pools and a store that serves. Each pool and the events listener name
-// themselves in pg_stat_activity. No log line, metric or /version carries the
-// URL or its credentials.
+// three pools and a store that serves. Each pool, the events listener and the
+// change listener name themselves in pg_stat_activity. No log line, metric or
+// /version carries the URL or its credentials.
 func TestDatabaseModeServes(t *testing.T) {
 	databaseURL := pgtest.NewDatabase(t)
 	n := databaseNodes(t, databaseURL, "127.0.0.1")[0]
@@ -277,7 +277,8 @@ func TestDatabaseModeServes(t *testing.T) {
 		t.Errorf("podium_database_lease_renewals_total: %v, %v; want a series", v, ok)
 	}
 
-	// Each pool, and the events listener, names itself to the server.
+	// Each pool, the events listener and the change listener name themselves to
+	// the server.
 	var names []string
 	rows, err := serverDB(t).QueryContext(context.Background(), `SELECT DISTINCT application_name FROM pg_stat_activity WHERE datname = $1`, databaseName(t, databaseURL))
 	if err != nil {
@@ -291,7 +292,7 @@ func TestDatabaseModeServes(t *testing.T) {
 		names = append(names, name)
 	}
 	_ = rows.Close()
-	for _, want := range []string{"podium", "podium-replica", "podium-lease", "podium-events"} {
+	for _, want := range []string{"podium", "podium-replica", "podium-lease", "podium-events", "podium-changes"} {
 		if !slices.Contains(names, want) {
 			t.Errorf("no session of %s on the database, which has %q", want, names)
 		}
@@ -433,12 +434,12 @@ func TestBootstrapNeedsPassword(t *testing.T) {
 
 // The database goes away under a running app, as at a restart or a failover:
 // it takes no connection, and a superuser ends every session of podium, each
-// pool's and the events listener's, which name themselves. Requests answer 503,
-// /readyz says "storage failed", podium_store_failed is 1, the gRPC health
-// service NOT_SERVING, and the leader steps down. Once the database takes
-// connections again, all of it recovers without a restart: reads and writes
-// answer, /readyz is ready, and the lease is taken again. No log line carries
-// the URL or its credentials.
+// pool's and the events and change listeners', which name themselves. Requests
+// answer 503, /readyz says "storage failed", podium_store_failed is 1, the gRPC
+// health service NOT_SERVING, and the leader steps down. Once the database
+// takes connections again, all of it recovers without a restart: reads and
+// writes answer, /readyz is ready, and the lease is taken again. No log line
+// carries the URL or its credentials.
 func TestDatabaseOutageRecovers(t *testing.T) {
 	databaseURL := pgtest.NewDatabase(t)
 	name := databaseName(t, databaseURL)
@@ -473,7 +474,7 @@ func TestDatabaseOutageRecovers(t *testing.T) {
 	// Until /readyz says so and the leader, whose renewals stop landing, stepped down.
 	endSessionsUntil(t, server, "storage failed and the leader stepping down once podium's sessions ended", func() bool {
 		return storageFailed(ops()) && !n.app.leadership.AmLeader()
-	}, `datname = $1 AND application_name IN ('podium', 'podium-replica', 'podium-lease', 'podium-events')`, name)
+	}, `datname = $1 AND application_name IN ('podium', 'podium-replica', 'podium-lease', 'podium-events', 'podium-changes')`, name)
 
 	waitFor(t, 10*time.Second, "a read answering 503", func() bool { return answers(http.MethodGet, "/api/v1/users", "") == http.StatusServiceUnavailable })
 	if v, ok := series(scrapeOps(t, ops()), "podium_store_failed"); !ok || v != 1 {

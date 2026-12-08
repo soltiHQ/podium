@@ -35,8 +35,12 @@ type reader struct {
 // writer holds the write methods of the entity stores: its q is a write
 // transaction, and its reads are that transaction's. The store runs each write
 // method outside WithTx in a transaction of its own, through its gate and fence;
-// the handle of WithTx is a writer.
-type writer struct{ reader }
+// the handle of WithTx is a writer. notified holds the keys the transaction
+// notified (notifyChange).
+type writer struct {
+	reader
+	notified map[string]struct{}
+}
 
 // fail returns what a method answers for err, an error of the driver.
 func (r *reader) fail(ctx context.Context, err error) error { return classify(ctx, r.d, err) }

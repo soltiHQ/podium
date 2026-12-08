@@ -20,6 +20,7 @@ import (
 	"github.com/soltiHQ/control-plane/internal/auth"
 	"github.com/soltiHQ/control-plane/internal/auth/kit"
 	"github.com/soltiHQ/control-plane/internal/bootstrap"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/cluster/database"
 	"github.com/soltiHQ/control-plane/internal/cluster/discovery"
@@ -137,6 +138,9 @@ type clusterOptions struct {
 	// between two snapshots (raftpkg.Config.LogSnapshotBytes); zero takes no such
 	// snapshot.
 	logSnapshotBytes int64
+	// feed is told the keys of the changes the store commits, on this replica
+	// whichever replica wrote them; one of buildCluster's own unless set.
+	feed *changefeed.Feed
 }
 
 // clusterOption is an option of buildCluster.
@@ -189,6 +193,12 @@ func withLogSnapshotBytes(n int64) clusterOption {
 	return func(o *clusterOptions) { o.logSnapshotBytes = n }
 }
 
+// withChangeFeed makes buildCluster tell f the keys of the changes the store
+// commits, the feed that the waiters of this replica wait on.
+func withChangeFeed(f *changefeed.Feed) clusterOption {
+	return func(o *clusterOptions) { o.feed = f }
+}
+
 // buildCluster assembles the storage + leadership + event-hub trio declared
 // by cfg. In raft mode the hub is also wired to replicate mutations through
 // the Raft log, and in the database mode through the database (buildDatabase).
@@ -199,15 +209,19 @@ func withLogSnapshotBytes(n int64) clusterOption {
 // changes the membership through and which gives the node's configuration check
 // (nil in memory and in the database mode). A memory store gets its store meta
 // here; on raft and in the database mode the leader creates it (seedingRunner).
+// The change feed learns the keys of the store's commits from the in-memory
+// store in memory, from the inner store that a raft node's FSM applies every
+// command through on every node, and in the database mode from the change
+// listener (buildDatabase).
 func buildCluster(cfg cluster.Config, logger zerolog.Logger, opts ...clusterOption) (storage.Storage, cluster.Leadership, *event.Hub, func(), *raftpkg.Admin, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, nil, nil, nil, nil, fmt.Errorf("cluster: %w", err)
 	}
-	o := clusterOptions{ctx: context.Background(), database: defaultDatabaseTimings()}
+	o := clusterOptions{ctx: context.Background(), database: defaultDatabaseTimings(), feed: changefeed.New()}
 	for _, opt := range opts {
 		opt(&o)
 	}
-	inner := inmemory.New()
+	inner := inmemory.New(inmemory.WithSink(o.feed.Notify))
 	hub := event.NewHub(logger, o.hub...)
 	switch cfg.Backend {
 	case "", cluster.BackendMemory:
