@@ -18,8 +18,8 @@ import (
 // field and list by agent and task UID, or by run, in ID order; a record under
 // a stored ID replaces it; a delete by IDs ignores the IDs no record has; a
 // transaction reads its own appends and deletes, and rolls them back; and the
-// usage counts the bytes, the oldest receipt, and per run the first ID, the
-// highest line of each stream and the start and end of the attempt.
+// usage counts the bytes, the oldest receipt, and per run the first and last
+// IDs, the highest line of each stream and the start and end of the attempt.
 func logRecords(t *testing.T, newStore storeFunc) {
 	t.Run("append and tail by agent and uid after id", func(t *testing.T) {
 		s, ctx := newStore(t), t.Context()
@@ -235,9 +235,9 @@ func logRecords(t *testing.T, newStore storeFunc) {
 			Bytes:  7*o + 10 + 3 + 4,
 			Oldest: minute(1),
 			Runs: map[string]*storage.RunLogUsage{
-				first: {Bytes: 5*o + 10 + 3, Oldest: minute(3), FirstID: 1, MaxSeq: map[uint32]uint64{1: 3, 2: 2}, Started: true, Finished: true},
-				next:  {Bytes: o + 4, Oldest: minute(9), FirstID: 6, MaxSeq: map[uint32]uint64{1: 9}},
-				lag:   {Bytes: o, Oldest: minute(1), FirstID: 7},
+				first: {Bytes: 5*o + 10 + 3, Oldest: minute(3), FirstID: 1, LastID: 5, MaxSeq: map[uint32]uint64{1: 3, 2: 2}, Started: true, Finished: true},
+				next:  {Bytes: o + 4, Oldest: minute(9), FirstID: 6, LastID: 6, MaxSeq: map[uint32]uint64{1: 9}},
+				lag:   {Bytes: o, Oldest: minute(1), FirstID: 7, LastID: 7},
 			},
 		})
 
@@ -252,8 +252,8 @@ func logRecords(t *testing.T, newStore storeFunc) {
 				Bytes:  6*o + 10 + 3 + 5,
 				Oldest: minute(3),
 				Runs: map[string]*storage.RunLogUsage{
-					first: {Bytes: 5*o + 10 + 3, Oldest: minute(3), FirstID: 1, MaxSeq: map[uint32]uint64{1: 3, 2: 2}, Started: true, Finished: true},
-					next:  {Bytes: o + 5, Oldest: minute(10), FirstID: 8, MaxSeq: map[uint32]uint64{1: 10}},
+					first: {Bytes: 5*o + 10 + 3, Oldest: minute(3), FirstID: 1, LastID: 5, MaxSeq: map[uint32]uint64{1: 3, 2: 2}, Started: true, Finished: true},
+					next:  {Bytes: o + 5, Oldest: minute(10), FirstID: 8, LastID: 8, MaxSeq: map[uint32]uint64{1: 10}},
 				},
 			})
 			return errRollback
@@ -269,7 +269,7 @@ func logRecords(t *testing.T, newStore storeFunc) {
 			Bytes:  3*o + 10,
 			Oldest: minute(6),
 			Runs: map[string]*storage.RunLogUsage{
-				first: {Bytes: 3*o + 10, Oldest: minute(6), FirstID: 2, MaxSeq: map[uint32]uint64{1: 3}, Finished: true},
+				first: {Bytes: 3*o + 10, Oldest: minute(6), FirstID: 2, LastID: 5, MaxSeq: map[uint32]uint64{1: 3}, Finished: true},
 			},
 		})
 		expect(t, outcome{"ScanLogUsage with a done context", errOf(s.ScanLogUsage(doneContext(t))), context.Canceled})
@@ -358,6 +358,7 @@ func equalUsage(t *testing.T, what string, got, want storage.LogUsage) {
 		f.same("Bytes", g.Bytes, w.Bytes)
 		f.instant("Oldest", g.Oldest, w.Oldest)
 		f.same("FirstID", g.FirstID, w.FirstID)
+		f.same("LastID", g.LastID, w.LastID)
 		if !reflect.DeepEqual(g.MaxSeq, w.MaxSeq) {
 			t.Errorf("%s run %q: MaxSeq = %v, want %v", what, k, g.MaxSeq, w.MaxSeq)
 		}

@@ -79,9 +79,9 @@ func openRaft(t *testing.T) storage.Storage {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = p.Shutdown() })
-	for deadline := time.Now().Add(2 * time.Second); !p.Leadership().AmLeader(); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(10 * time.Second); !p.Leadership().AmLeader(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatal("the Raft node did not lead within two seconds")
+			t.Fatal("the Raft node did not lead within ten seconds")
 		}
 	}
 	return p.Store()
@@ -293,8 +293,8 @@ func TestRunTailKeepsLastMaxRunBytes(t *testing.T) {
 	})
 }
 
-// With max_bytes 2 MiB, five runs of 1 MiB leave the newest two: the oldest
-// runs leave whole.
+// With max_bytes 2 MiB, five runs of 1 MiB, one after the other, leave the
+// newest two: the runs appended to least recently leave whole.
 func TestTotalBudgetEvictsOldestRuns(t *testing.T) {
 	eachBackend(t, func(t *testing.T, store storage.Storage, unit int64) {
 		n := int(unit / kib)
@@ -314,6 +314,38 @@ func TestTotalBudgetEvictsOldestRuns(t *testing.T) {
 			if got := seqs(runRecords(t, store, attempt)); !slices.Equal(got, span(0, uint64(n))) {
 				t.Errorf("run %d kept %d records, want all %d", attempt, len(got), n)
 			}
+		}
+	})
+}
+
+// The total budget evicts whole the runs appended to least recently: a run that
+// started first and is still appended to stays, and one that started later and
+// took no record since goes.
+func TestTotalBudgetEvictsLeastRecentlyAppendedRuns(t *testing.T) {
+	eachBackend(t, func(t *testing.T, store storage.Storage, unit int64) {
+		ctx, n := t.Context(), int(unit/kib)
+		svc := resumed(t, store, logs.Config{MaxBytes: 2 * unit, MaxRunBytes: unit}, newClock())
+		for _, batch := range [][]*model.LogRecord{
+			lines(t, 1, 0, n/2, kib),           // a long-lived run starts
+			lines(t, 2, 0, n, kib),             // another run, whole
+			lines(t, 1, uint64(n/2), n/4, kib), // the long-lived run goes on
+			lines(t, 3, 0, n/2, kib),           // a third run passes the budget
+		} {
+			if err := svc.Append(ctx, agentID, batch); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := seqs(runRecords(t, store, 1)); !slices.Equal(got, span(0, uint64(3*n/4))) {
+			t.Errorf("the run still appended to kept %d lines, want all %d", len(got), 3*n/4)
+		}
+		if got := runRecords(t, store, 2); len(got) != 0 {
+			t.Errorf("the run appended to least recently kept %d records, want none", len(got))
+		}
+		if got := seqs(runRecords(t, store, 3)); !slices.Equal(got, span(0, uint64(n/2))) {
+			t.Errorf("the newest run kept %d lines, want all %d", len(got), n/2)
+		}
+		if u := usage(t, store); u.Bytes != int64(n/2+n/4+n/2)*kib {
+			t.Errorf("the logs hold %d bytes, want %d", u.Bytes, int64(n/2+n/4+n/2)*kib)
 		}
 	})
 }

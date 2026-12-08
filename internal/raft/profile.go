@@ -98,8 +98,8 @@ type Config struct {
 	ConfigDigests *cluster.Digests
 
 	// LogSnapshotBytes is the bytes of task log records, by LogRecord.Size, that
-	// the node's store appends between two snapshots: past it the node takes a
-	// snapshot (Profile.NoteLogBytes). Zero takes none for log records.
+	// the node applies from its raft log between two snapshots: past it the node
+	// takes a snapshot (Profile.NoteLogBytes). Zero takes none for log records.
 	LogSnapshotBytes int64
 }
 
@@ -322,14 +322,14 @@ func New(cfg Config, inner storage.Storage, hub *event.Hub, disco cluster.Discov
 	var logSnaps *logSnapshots
 	if cfg.LogSnapshotBytes > 0 {
 		logSnaps = &logSnapshots{max: cfg.LogSnapshotBytes, logger: logger}
-		fsm.onSnapshot = logSnaps.reset
+		fsm.onLogBytes, fsm.onSnapshot = logSnaps.note, logSnaps.reset
 	}
 	r, err = newRaft(rcfg, fsm, logStore, stable, snap, transport)
 	if err != nil {
 		return nil, fmt.Errorf("raft: new raft: %w", err)
 	}
 	if logSnaps != nil {
-		logSnaps.snapshot = func() error { return r.Snapshot().Error() }
+		logSnaps.raft.Store(r)
 	}
 
 	p := &Profile{
@@ -349,9 +349,6 @@ func New(cfg Config, inner storage.Storage, hub *event.Hub, disco cluster.Discov
 	}
 	p.store = NewStore(inner, r)
 	p.store.onCommit = o.onCommit
-	if logSnaps != nil {
-		p.store.onLogBytes = p.NoteLogBytes
-	}
 	// Plug the event-writer so hub mutations replicate through Raft. From
 	// this point Notify/Record/DeleteIssues on any replica go via the log;
 	// the FSM fires ApplyLocal* on every node.
@@ -428,10 +425,11 @@ func checkIdentity(nodeID, advertise string, logs hraft.LogStore, snaps hraft.Sn
 func (p *Profile) Store() storage.Storage { return p.store }
 
 // NoteLogBytes counts n bytes of task log records, by LogRecord.Size, that the
-// node appended to its raft log, and takes a snapshot, in the background, once
-// the bytes counted since the last snapshot exceed Config.LogSnapshotBytes; the
-// node's store counts the records it appends. A node without that bound counts
-// nothing.
+// node applied from its raft log, and takes a snapshot, in the background, once
+// the bytes counted since the last snapshot exceed Config.LogSnapshotBytes. The
+// FSM counts the records of every command it applies, on every node, the leader
+// included, and starts the count again as the node takes or restores a
+// snapshot. A node without that bound counts nothing.
 func (p *Profile) NoteLogBytes(n int64) {
 	if p.logSnapshots != nil {
 		p.logSnapshots.note(n)
@@ -439,27 +437,28 @@ func (p *Profile) NoteLogBytes(n int64) {
 }
 
 // logSnapshots takes a snapshot once the task log records counted since the
-// last one exceed max bytes. The FSM resets the count as the node takes a
-// snapshot, whatever started it.
+// last one exceed max bytes.
 type logSnapshots struct {
 	max     int64
 	pending atomic.Int64
 	running atomic.Bool
-	// snapshot takes a snapshot of the node, raft.Snapshot, and waits for it.
-	snapshot func() error
-	logger   zerolog.Logger
+	// raft is the node to snapshot, nil until New has started it: the count
+	// runs from the first command raft applies.
+	raft   atomic.Pointer[hraft.Raft]
+	logger zerolog.Logger
 }
 
 // note counts n bytes, and starts a snapshot, unless one runs, once the count
-// passes max: a write that holds the store's transaction lock calls it, so it
-// never waits.
+// passes max. The FSM calls it on the goroutine that takes the snapshot, so it
+// never waits for one.
 func (l *logSnapshots) note(n int64) {
-	if l.pending.Add(n) <= l.max || !l.running.CompareAndSwap(false, true) {
+	r := l.raft.Load()
+	if l.pending.Add(n) <= l.max || r == nil || !l.running.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
 		defer l.running.Store(false)
-		err := l.snapshot()
+		err := r.Snapshot().Error()
 		if err != nil && !errors.Is(err, hraft.ErrNothingNewToSnapshot) && !errors.Is(err, hraft.ErrRaftShutdown) {
 			l.logger.Warn().Err(err).Msg("raft: the snapshot that the task log records started failed")
 		}

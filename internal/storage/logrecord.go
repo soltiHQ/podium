@@ -39,13 +39,15 @@ type LogUsage struct {
 }
 
 // RunLogUsage is what the records of one run hold: besides their bytes and the
-// receipt time of the oldest, the lowest ID, the highest sequence of a line on
-// each stream (nil for a run without a line), and whether the start and the
-// end of the attempt are among them, which a record sent again repeats.
+// receipt time of the oldest, the lowest and the highest ID, the highest
+// sequence of a line on each stream (nil for a run without a line), and whether
+// the start and the end of the attempt are among them, which a record sent
+// again repeats.
 type RunLogUsage struct {
 	Bytes    int64
 	Oldest   time.Time
 	FirstID  uint64
+	LastID   uint64
 	MaxSeq   map[uint32]uint64
 	Started  bool
 	Finished bool
@@ -63,14 +65,14 @@ func (u *LogUsage) Add(r *model.LogRecord) {
 	}
 	run, ok := u.Runs[r.Run()]
 	if !ok {
-		run = &RunLogUsage{Oldest: at, FirstID: r.ID()}
+		run = &RunLogUsage{Oldest: at, FirstID: r.ID(), LastID: r.ID()}
 		u.Runs[r.Run()] = run
 	}
 	run.Bytes += size
 	if at.Before(run.Oldest) {
 		run.Oldest = at
 	}
-	run.FirstID = min(run.FirstID, r.ID())
+	run.FirstID, run.LastID = min(run.FirstID, r.ID()), max(run.LastID, r.ID())
 	switch r.Kind() {
 	case model.LogChunk:
 		if run.MaxSeq == nil {

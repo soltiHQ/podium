@@ -6,9 +6,9 @@ import (
 )
 
 // Config bounds the task logs podium keeps. Each run keeps its newest records
-// within MaxRunBytes, all runs together within MaxBytes, the oldest runs leaving
-// first, and no record older than Retention, aged from the time podium received
-// it. IngestRate is the bytes per second the leader takes in, with a burst of
+// within MaxRunBytes, all runs together within MaxBytes, the runs appended to
+// least recently leaving first, whole, and no record older than Retention, aged
+// from the time podium received it. IngestRate is the bytes per second the leader takes in, with a burst of
 // one second's worth. Bytes are LogRecord.Size: a record's line and 64.
 type Config struct {
 	Retention   time.Duration `yaml:"retention"`

@@ -27,7 +27,8 @@ var ErrNotResumed = fmt.Errorf("%w: logs: not resumed in this leadership term", 
 //
 // It weighs the limits by a count of the logs that is what ScanLogUsage reads:
 // their bytes, the oldest receipt, and per run its bytes, oldest receipt, first
-// ID, highest line of each stream and whether its start and end are stored.
+// and last IDs, highest line of each stream and whether its start and end are
+// stored.
 // Resume counts the store at the start of each leadership term, as another
 // replica may have written while this one did not lead; until it has in the
 // current term, Append and Prune refuse with ErrNotResumed. A transaction of
@@ -84,8 +85,8 @@ func New(store storage.Storage, cfg Config, now func() time.Time) *Service {
 // drops the records sent again, gives the others the next IDs of the store
 // meta, in the order given, and the time of the call, and evicts what the
 // limits drop: the oldest records of each run past MaxRunBytes, keeping the
-// newest, then the oldest runs, by their first ID, whole, past MaxBytes. A
-// batch with nothing new writes nothing.
+// newest, then, past MaxBytes, the runs appended to least recently, by their
+// newest ID, whole. A batch with nothing new writes nothing.
 func (s *Service) Append(ctx context.Context, agentID string, recs []*model.LogRecord) error {
 	if agentID == "" {
 		return storage.ErrInvalidArgument
@@ -349,13 +350,14 @@ func (s *Service) trimRun(ctx context.Context, tx storage.Storage, key string) (
 	return left.Runs[key], nil
 }
 
-// trimTotal deletes in tx the oldest runs of u, by their first ID, whole, while
-// u holds more than MaxBytes, and takes them out of u.
+// trimTotal deletes in tx the runs of u appended to least recently, by their
+// newest ID, whole, while u holds more than MaxBytes, and takes them out of u:
+// a run still appended to stays, however long ago it started.
 func (s *Service) trimTotal(ctx context.Context, tx storage.Storage, u *storage.LogUsage) error {
 	if u.Bytes <= s.cfg.MaxBytes {
 		return nil
 	}
-	keys := slices.SortedFunc(maps.Keys(u.Runs), func(a, b string) int { return cmp.Compare(u.Runs[a].FirstID, u.Runs[b].FirstID) })
+	keys := slices.SortedFunc(maps.Keys(u.Runs), func(a, b string) int { return cmp.Compare(u.Runs[a].LastID, u.Runs[b].LastID) })
 	for _, key := range keys {
 		if u.Bytes <= s.cfg.MaxBytes {
 			break

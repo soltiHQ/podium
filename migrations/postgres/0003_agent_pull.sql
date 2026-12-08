@@ -25,13 +25,16 @@ CREATE INDEX podium_agent_tasks_agent ON podium_agent_tasks (agent_id);
 -- is the store meta's next_log_id at the append. The tail of a task reads by
 -- the agent and the task UID, the eviction of a run by the run.
 CREATE TABLE podium_logs (
-    id         bigint PRIMARY KEY, -- next_log_id of the store meta at the append
-    created_at bigint NOT NULL,    -- the time podium received the record
-    agent_id   bytea  NOT NULL,    -- the agent that ran the task
-    task_uid   bytea  NOT NULL,    -- the UID of the task
-    run        bytea  NOT NULL,    -- agent ID, NUL, task UID, NUL, generation, NUL, attempt
-    size       bigint NOT NULL,    -- the line's bytes and 64, what the limits weigh
-    body       bytea  NOT NULL
+    id         bigint   PRIMARY KEY, -- next_log_id of the store meta at the append
+    created_at bigint   NOT NULL,    -- the time podium received the record
+    agent_id   bytea    NOT NULL,    -- the agent that ran the task
+    task_uid   bytea    NOT NULL,    -- the UID of the task
+    run        bytea    NOT NULL,    -- agent ID, NUL, task UID, NUL, generation, NUL, attempt
+    size       bigint   NOT NULL,    -- the line's bytes and 64, what the limits weigh
+    kind       smallint NOT NULL,    -- 1 a line, 2 the start of an attempt, 3 its end, 4 dropped output
+    stream     bigint   NOT NULL,    -- the output stream of a line
+    seq        bigint   NOT NULL,    -- the sequence of a line within its stream
+    body       bytea    NOT NULL
 );
 CREATE INDEX podium_logs_task ON podium_logs (agent_id, task_uid, id);
 CREATE INDEX podium_logs_run ON podium_logs (run, id);

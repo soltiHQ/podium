@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/storage"
@@ -12,19 +13,29 @@ import (
 )
 
 // A log record's row is keyed by its ID, a bigint, which the store meta issues
-// from 1 on; an ID above the range of a bigint is refused. The row holds the
-// record's agent and task UID, which the tail of a task reads by, its run,
-// which eviction reads by, and its size (LogRecord.Size) beside the body.
+// from 1 on. The row holds the record's agent and task UID, which the tail of a
+// task reads by, its run, which eviction reads by, and its size
+// (LogRecord.Size), kind, stream and sequence, which the usage is counted from
+// without a body read, beside the body. An ID or a sequence above the range of
+// a bigint is refused.
 
 const (
 	// logRowsPerStatement is how many rows one insert writes, and how many IDs
 	// one delete names.
 	logRowsPerStatement = 500
 
-	insertLogs = "INSERT INTO podium_logs (id, created_at, agent_id, task_uid, run, size, body) VALUES "
-	logValues  = "(?, ?, ?, ?, ?, ?, ?)"
+	insertLogs = "INSERT INTO podium_logs (id, created_at, agent_id, task_uid, run, size, kind, stream, seq, body) VALUES "
+	logValues  = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 	logsUpsert = " ON CONFLICT (id) DO UPDATE SET created_at = EXCLUDED.created_at, agent_id = EXCLUDED.agent_id," +
-		" task_uid = EXCLUDED.task_uid, run = EXCLUDED.run, size = EXCLUDED.size, body = EXCLUDED.body"
+		" task_uid = EXCLUDED.task_uid, run = EXCLUDED.run, size = EXCLUDED.size, kind = EXCLUDED.kind," +
+		" stream = EXCLUDED.stream, seq = EXCLUDED.seq, body = EXCLUDED.body"
+
+	// logRunUsage and logStreamUsage count the records per run, and the highest
+	// line per run and stream; their arguments are the kinds of a start, an end
+	// and a line.
+	logRunUsage = "SELECT run, sum(size)::bigint, min(created_at), min(id), max(id), bool_or(kind = ?), bool_or(kind = ?)" +
+		" FROM podium_logs GROUP BY run"
+	logStreamUsage = "SELECT run, stream, max(seq) FROM podium_logs WHERE kind = ? GROUP BY run, stream"
 )
 
 // AppendLogRecords writes each record in place of the row under its ID, once
@@ -83,7 +94,10 @@ func logRow(r *model.LogRecord) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []any{id, created, bin(r.AgentID()), bin(r.TaskUID()), run, r.Size(), body}, nil
+	if r.Seq() > math.MaxInt64 {
+		return nil, fmt.Errorf("%w: sqlstore: the log record's sequence is above the range of a bigint", storage.ErrInvalidArgument)
+	}
+	return []any{id, created, bin(r.AgentID()), bin(r.TaskUID()), run, r.Size(), int16(r.Kind()), int64(r.Stream()), int64(r.Seq()), body}, nil
 }
 
 // logID returns id as the bigint the id column holds.
@@ -151,40 +165,89 @@ func (w *writer) DeleteLogRecords(ctx context.Context, ids []uint64) error {
 	return nil
 }
 
-// ScanLogUsage counts every record in one snapshot, decoding the rows one at a
-// time: the body holds what the size column does not, the kind, stream and
-// sequence of each record.
+// ScanLogUsage counts every record in one snapshot, from the columns of the
+// rows, with no body read: one statement per run and one per run and stream.
 func (r *reader) ScanLogUsage(ctx context.Context) (storage.LogUsage, error) {
 	if err := ctx.Err(); err != nil {
 		return storage.LogUsage{}, err
 	}
 	var u storage.LogUsage
 	err := r.snapshot(ctx, func(r *reader) error {
-		rows, err := r.q.QueryContext(ctx, r.d.Rebind("SELECT body FROM podium_logs"))
-		if err != nil {
-			return r.fail(ctx, err)
+		u = storage.LogUsage{}
+		if err := r.runUsage(ctx, &u); err != nil {
+			return err
 		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var body []byte
-			if err := rows.Scan(&body); err != nil {
-				return r.fail(ctx, err)
-			}
-			rec, err := snapshot.UnmarshalLogRecordJSON(body)
-			if err != nil {
-				return err
-			}
-			u.Add(rec)
-		}
-		if err := rows.Err(); err != nil {
-			return r.fail(ctx, err)
-		}
-		return nil
+		return r.streamUsage(ctx, &u)
 	})
 	if err != nil {
 		return storage.LogUsage{}, err
 	}
 	return u, nil
+}
+
+// runUsage counts the records of each run into u.
+func (r *reader) runUsage(ctx context.Context, u *storage.LogUsage) error {
+	rows, err := r.q.QueryContext(ctx, r.d.Rebind(logRunUsage), int16(model.LogRunStarted), int16(model.LogRunFinished))
+	if err != nil {
+		return r.fail(ctx, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			run                        []byte
+			bytes, oldest, first, last int64
+			started, finished          bool
+		)
+		if err := rows.Scan(&run, &bytes, &oldest, &first, &last, &started, &finished); err != nil {
+			return r.fail(ctx, err)
+		}
+		at := time.Unix(0, oldest)
+		if u.Runs == nil {
+			u.Runs = make(map[string]*storage.RunLogUsage)
+		}
+		if len(u.Runs) == 0 || at.Before(u.Oldest) {
+			u.Oldest = at
+		}
+		u.Bytes += bytes
+		u.Runs[string(run)] = &storage.RunLogUsage{
+			Bytes: bytes, Oldest: at, FirstID: uint64(first), LastID: uint64(last), Started: started, Finished: finished,
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return r.fail(ctx, err)
+	}
+	return nil
+}
+
+// streamUsage sets in u, of the runs it holds, the highest line of each
+// stream.
+func (r *reader) streamUsage(ctx context.Context, u *storage.LogUsage) error {
+	rows, err := r.q.QueryContext(ctx, r.d.Rebind(logStreamUsage), int16(model.LogChunk))
+	if err != nil {
+		return r.fail(ctx, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			run         []byte
+			stream, seq int64
+		)
+		if err := rows.Scan(&run, &stream, &seq); err != nil {
+			return r.fail(ctx, err)
+		}
+		usage, ok := u.Runs[string(run)]
+		if !ok {
+			return fmt.Errorf("%w: sqlstore: a run has lines and no records", storage.ErrInternal)
+		}
+		if usage.MaxSeq == nil {
+			usage.MaxSeq = make(map[uint32]uint64)
+		}
+		usage.MaxSeq[uint32(stream)] = uint64(seq)
+	}
+	if err := rows.Err(); err != nil {
+		return r.fail(ctx, err)
+	}
+	return nil
 }
 
 // AppendLogRecords writes the records, in a write transaction of its own.

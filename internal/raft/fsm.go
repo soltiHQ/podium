@@ -34,8 +34,10 @@ type FSM struct {
 	store  storage.Storage
 	hub    *event.Hub
 	logger zerolog.Logger
-	// onSnapshot runs as each snapshot is taken, nil for nothing; New sets it
-	// before raft runs.
+	// onLogBytes is told the bytes of the task log records (LogRecord.Size) of
+	// each command applied, and onSnapshot runs as the node takes or restores a
+	// snapshot; nil for neither. New sets them before raft runs.
+	onLogBytes func(int64)
 	onSnapshot func()
 }
 
@@ -78,6 +80,9 @@ func (f *FSM) Apply(l *hraft.Log) any {
 		if err != nil {
 			f.logFailure(l.Index, cmd)
 			return err
+		}
+		if n := logBytes(storeOps); n > 0 && f.onLogBytes != nil {
+			f.onLogBytes(n)
 		}
 	}
 
@@ -207,5 +212,8 @@ func (f *FSM) Restore(r io.ReadCloser) error {
 	}
 
 	store.RestoreFromSnapshot(content)
+	if f.onSnapshot != nil {
+		f.onSnapshot()
+	}
 	return nil
 }

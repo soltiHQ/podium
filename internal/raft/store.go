@@ -69,10 +69,6 @@ type Store struct {
 	// onCommit is told how long each proposed write took (WithCommitObserver),
 	// nil for none; New sets it before the store is used.
 	onCommit func(time.Duration)
-	// onLogBytes is told the bytes of the task log records of each write that
-	// committed (Profile.NoteLogBytes), nil for none; New sets it before the
-	// store is used.
-	onLogBytes func(int64)
 
 	txMu sync.Mutex // single in-flight WithTx at a time
 	// readyTerm is the term of the last barrier that succeeded while this node
@@ -435,13 +431,7 @@ func (s *Store) transact(ctx context.Context, fn func(tx storage.Storage) error)
 	if s.raft.CurrentTerm() != term {
 		return 0, false, fmt.Errorf("raft: WithTx: the leadership term changed before the write was proposed: %w", ErrNotLeader)
 	}
-	if err := s.apply(tx.Ops()); err != nil {
-		return 0, false, err
-	}
-	if n := logBytes(tx.Ops()); n > 0 && s.onLogBytes != nil {
-		s.onLogBytes(n)
-	}
-	return 0, false, nil
+	return 0, false, s.apply(tx.Ops())
 }
 
 // answer returns verdict, what fn made of a transaction that skipped the
