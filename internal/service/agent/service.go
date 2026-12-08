@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/service"
 	"github.com/soltiHQ/control-plane/internal/storage"
@@ -62,8 +61,7 @@ var (
 // DerivedCredentialError says that podium cannot use the derived credential of
 // an agent: no enrollment secret is set (NoSecret), or the credential derives
 // from another secret than the current one. It is an ErrUnauthenticated, so
-// discovery refuses the agent's syncs with it. AgentToken returns it too, so
-// podium makes no call to the agent; errkind classifies it as
+// the agent's requests are refused with it; errkind classifies it as
 // FailedPrecondition, not as the caller's own failed authentication. Its text
 // names the agent and every way back, never a token: setting the secret it
 // derives from again; with a secret set, re-provisioning the agent with the
@@ -155,8 +153,8 @@ func WithEnrollSecret(secret string) Option {
 }
 
 // WithAuthDisabled tells the service that agent auth is off
-// (agent_auth.require false): podium checks no token and presents none, so
-// AgentToken looks none up and returns "".
+// (agent_auth.require false): podium checks no token, so there is no
+// credential to reset.
 func WithAuthDisabled() Option {
 	return func(s *Service) { s.authDisabled = true }
 }
@@ -324,39 +322,6 @@ func (s *Service) rederive(ctx context.Context, tx storage.Storage, c *model.Age
 	return tx.UpsertAgentCredential(ctx, cred)
 }
 
-// AgentToken returns the bearer token podium presents to this agent: the token
-// of a stored credential, the token DeriveToken derives for the generation of a
-// derived one, or "" if the agent is not enrolled. A missing credential is not
-// an error. A derived credential with no secret set, or of another secret,
-// returns a DerivedCredentialError, so the caller makes no call. It writes
-// nothing. With agent auth disabled it returns "" at once: podium presents no
-// token.
-func (s *Service) AgentToken(ctx context.Context, agentID string) (string, error) {
-	if agentID == "" {
-		return "", storage.ErrInvalidArgument
-	}
-	if s.authDisabled {
-		return "", nil
-	}
-	c, err := s.store.GetAgentCredential(ctx, agentID)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			return "", nil
-		}
-		return "", err
-	}
-	if !c.Derived() {
-		return c.Token(), nil
-	}
-	if s.enrollSecret == "" {
-		return "", &DerivedCredentialError{AgentID: agentID, Generation: c.Generation(), NoSecret: true}
-	}
-	if !bytes.Equal(c.SecretID(), s.secretID) {
-		return "", &DerivedCredentialError{AgentID: agentID, Generation: c.Generation()}
-	}
-	return DeriveToken(s.enrollSecret, agentID, c.Generation()), nil
-}
-
 // CredentialSweep is what SweepCredentials found.
 type CredentialSweep struct {
 	// Converted is the stored credentials it made derived: their token was the
@@ -430,13 +395,12 @@ func (s *Service) SweepCredentials(ctx context.Context) (CredentialSweep, error)
 	return res, nil
 }
 
-// Upsert an agent. The row keeps its creation time, the labels that the control
-// plane owns and, when the sync reports none, its heartbeat interval.
+// Upsert an agent. The row keeps its creation time and the labels that the
+// control plane owns.
 //
 // The result says what the sync changed in the row: see UpsertResult. It is
 // judged inside the transaction, against the row the sync replaces, and is zero
-// when the sync fails. A reconnected agent also gets its failed rollouts back
-// to pending.
+// when the sync fails.
 func (s *Service) Upsert(ctx context.Context, m *model.Agent) (UpsertResult, error) {
 	if m == nil {
 		return UpsertResult{}, storage.ErrInvalidArgument
@@ -459,44 +423,13 @@ func (s *Service) Upsert(ctx context.Context, m *model.Agent) (UpsertResult, err
 			for k, v := range existing.LabelsAll() {
 				m.LabelAdd(k, v)
 			}
-			if m.HeartbeatInterval() == 0 && existing.HeartbeatInterval() > 0 {
-				m.SetHeartbeatInterval(existing.HeartbeatInterval())
-			}
 			res.Visible = m.ChangedVisiblySince(existing)
 		case errors.Is(err, storage.ErrNotFound):
 			res = UpsertResult{Visible: true, Reconnected: true}
 		default:
 			return err
 		}
-		if hb := m.HeartbeatInterval(); hb > 0 {
-			m.SetStaleAt(m.LastSeenAt().Add(hb))
-		}
-		if err := tx.UpsertAgent(ctx, m); err != nil {
-			return err
-		}
-		if res.Reconnected {
-			rollouts, err := storage.AllRollouts(ctx, tx, tx.BuildRolloutFilter(storage.RolloutQueryCriteria{AgentID: m.ID()}))
-			if err != nil {
-				return err
-			}
-			for _, ro := range rollouts {
-				if ro.Status() != enum.SyncStatusFailed && ro.Status() != enum.SyncStatusUnknown {
-					continue
-				}
-				if ro.Intent() == enum.RolloutIntentNoop {
-					if ro.ActualTaskID() == "" {
-						ro.SetIntent(enum.RolloutIntentInstall)
-					} else {
-						ro.SetIntent(enum.RolloutIntentUpdate)
-					}
-				}
-				ro.MarkPending(ro.DesiredGeneration())
-				if err = tx.UpsertRollout(ctx, ro); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return tx.UpsertAgent(ctx, m)
 	})
 	if err != nil {
 		return UpsertResult{}, err
@@ -507,7 +440,6 @@ func (s *Service) Upsert(ctx context.Context, m *model.Agent) (UpsertResult, err
 		Bool("existed", existed).
 		Bool("visible", res.Visible).
 		Bool("reconnected", res.Reconnected).
-		Str("heartbeat", m.HeartbeatInterval().String()).
 		Msg("agent upserted")
 	return res, nil
 }
@@ -579,9 +511,8 @@ func (s *Service) now() time.Time {
 }
 
 // ResetCredential issues the agent a new credential in place of the one it
-// holds, in one transaction: from its commit discovery refuses the old token,
-// and AgentToken returns the new one, so the old token stops working in both
-// directions at once. The credential keeps its enrollment time.
+// holds, in one transaction: from its commit the old token is refused. The
+// credential keeps its enrollment time.
 //
 // With an enrollment secret set, the new credential is derived, and names the
 // current secret, whatever secret the old one derived from. Its generation is the

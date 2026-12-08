@@ -27,7 +27,6 @@ import (
 	"github.com/soltiHQ/control-plane/internal/server/runner/httpserver"
 	"github.com/soltiHQ/control-plane/internal/server/runner/lifecycle"
 	"github.com/soltiHQ/control-plane/internal/server/runner/ops"
-	syncrunner "github.com/soltiHQ/control-plane/internal/server/runner/sync"
 	"github.com/soltiHQ/control-plane/internal/service/agent"
 	"github.com/soltiHQ/control-plane/internal/service/history"
 	"github.com/soltiHQ/control-plane/internal/transport/clientip"
@@ -63,18 +62,17 @@ var ErrEnrollSecretTooShort = errors.New("enroll secret is shorter than the mini
 // [AgentAuthConfig.Require] is false: it would close nothing.
 var ErrEnrollSecretNeedsRequire = errors.New("enroll secret is set while agent_auth.require is false")
 
-// AgentAuthConfig controls bearer-token authentication between agents and the
-// control plane — one switch for both directions.
+// AgentAuthConfig controls bearer-token authentication of agents to the control
+// plane.
 //
 // When Require is true (the default), enrolled agents are authenticated: the
-// first sync of an unknown agent ID enrolls its token and sets the endpoint
-// podium calls, every later sync must present that token, and outbound proxy
-// calls present it. By itself that does not keep other hosts from enrolling
-// new agent IDs (trust on first use). Set EnrollSecret, or require client
-// certificates (tls.server.client_ca_file), or keep the discovery listeners
-// reachable only from agent networks; startup warns when neither EnrollSecret
-// nor a client CA is set. When false, no token is verified inbound and none is
-// sent outbound, and startup logs a warning. Orthogonal to TLS.
+// first request of an unknown agent ID enrolls its token, and every later
+// request must present that token. By itself that does not keep other hosts
+// from enrolling new agent IDs (trust on first use). Set EnrollSecret, or
+// require client certificates (tls.server.client_ca_file), or keep the agents'
+// gRPC listener reachable only from agent networks; startup warns when neither
+// EnrollSecret nor a client CA is set. When false, no token is verified, and
+// startup logs a warning. Orthogonal to TLS.
 type AgentAuthConfig struct {
 	Require bool `yaml:"require"`
 
@@ -147,23 +145,20 @@ type HistoryConfig struct {
 
 // Config holds the full application configuration.
 type Config struct {
-	History       HistoryConfig            `yaml:"history"`
-	HTTP          httpserver.Config        `yaml:"http"`
-	HTTPDiscovery httpserver.Config        `yaml:"http_discovery"`
-	GRPC          grpcserver.Config        `yaml:"grpc"`
-	Ops           ops.Config               `yaml:"ops"`
-	Sync          syncrunner.Config        `yaml:"sync"`
-	Lifecycle     lifecycle.Config         `yaml:"lifecycle"`
-	Triggers      htmx.Config              `yaml:"triggers"`
-	Server        server.Config            `yaml:"server"`
-	Auth          auth.Config              `yaml:"auth"`
-	CORS          middleware.CORSConfig    `yaml:"cors"`
-	Cluster       cluster.Config           `yaml:"cluster"`
-	Events        event.Config             `yaml:"events"`
-	Streams       middleware.StreamsConfig `yaml:"streams"`
-	TLS           TLSConfig                `yaml:"tls"`
-	AgentAuth     AgentAuthConfig          `yaml:"agent_auth"`
-	Log           LogConfig                `yaml:"log"`
+	History   HistoryConfig         `yaml:"history"`
+	HTTP      httpserver.Config     `yaml:"http"`
+	GRPC      grpcserver.Config     `yaml:"grpc"`
+	Ops       ops.Config            `yaml:"ops"`
+	Lifecycle lifecycle.Config      `yaml:"lifecycle"`
+	Triggers  htmx.Config           `yaml:"triggers"`
+	Server    server.Config         `yaml:"server"`
+	Auth      auth.Config           `yaml:"auth"`
+	CORS      middleware.CORSConfig `yaml:"cors"`
+	Cluster   cluster.Config        `yaml:"cluster"`
+	Events    event.Config          `yaml:"events"`
+	TLS       TLSConfig             `yaml:"tls"`
+	AgentAuth AgentAuthConfig       `yaml:"agent_auth"`
+	Log       LogConfig             `yaml:"log"`
 
 	// TrustedProxies lists the reverse proxies (IP addresses or CIDR prefixes)
 	// whose X-Forwarded-For and X-Forwarded-Proto headers are believed.
@@ -184,18 +179,13 @@ type Config struct {
 // or YAML at load time. [Load] enforces this via [Config.Validate].
 func Default() Config {
 	return Config{
-		HTTP:          httpserver.Config{Name: "http", Addr: ":8080"},
-		HTTPDiscovery: httpserver.Config{Name: "http-discovery", Addr: ":8082"},
-		GRPC:          grpcserver.Config{Name: "grpc-discovery", Addr: ":50051"},
-		Ops:           ops.Config{Name: "ops", Addr: "127.0.0.1:8081"},
-		Auth:          auth.Config{CookieSecure: auth.CookieSecureAuto}, // JWTSecret must be supplied externally
-		Cluster:       cluster.DefaultConfig(),
-		Events:        event.DefaultConfig(),
-		History:       HistoryConfig{Archive: history.DefaultConfig(), Collector: historyrunner.DefaultConfig()},
-		Streams: middleware.StreamsConfig{
-			MaxPerIP:         10,
-			SubscriberBuffer: 64,
-		},
+		HTTP:      httpserver.Config{Name: "http", Addr: ":8080"},
+		GRPC:      grpcserver.Config{Name: "grpc-discovery", Addr: ":50051"},
+		Ops:       ops.Config{Name: "ops", Addr: "127.0.0.1:8081"},
+		Auth:      auth.Config{CookieSecure: auth.CookieSecureAuto}, // JWTSecret must be supplied externally
+		Cluster:   cluster.DefaultConfig(),
+		Events:    event.DefaultConfig(),
+		History:   HistoryConfig{Archive: history.DefaultConfig(), Collector: historyrunner.DefaultConfig()},
 		AgentAuth: AgentAuthConfig{Require: true},
 		Log:       LogConfig{Level: "info", Format: "json"},
 	}
@@ -209,17 +199,11 @@ func (c Config) validate(checkCluster func(cluster.Config) error) error {
 	if err := c.HTTP.Validate(); err != nil {
 		return fmt.Errorf("config.http: %w", err)
 	}
-	if err := c.HTTPDiscovery.Validate(); err != nil {
-		return fmt.Errorf("config.http_discovery: %w", err)
-	}
 	if err := c.GRPC.Validate(); err != nil {
 		return fmt.Errorf("config.grpc: %w", err)
 	}
 	if err := c.Ops.Validate(); err != nil {
 		return fmt.Errorf("config.ops: %w", err)
-	}
-	if err := c.Sync.Validate(); err != nil {
-		return fmt.Errorf("config.sync: %w", err)
 	}
 	if err := c.Lifecycle.Validate(); err != nil {
 		return fmt.Errorf("config.lifecycle: %w", err)
@@ -229,9 +213,6 @@ func (c Config) validate(checkCluster func(cluster.Config) error) error {
 	}
 	if err := c.Server.Validate(); err != nil {
 		return fmt.Errorf("config.server: %w", err)
-	}
-	if err := c.Streams.Validate(); err != nil {
-		return fmt.Errorf("config.streams: %w", err)
 	}
 	if err := c.History.Archive.Validate(); err != nil {
 		return fmt.Errorf("config.history.archive: %w", err)

@@ -49,7 +49,7 @@ func TestBuildMemory(t *testing.T) {
 		t.Fatalf("log = %s, want one WARN that the state is lost on restart", out)
 	}
 	ctx := context.Background()
-	agent, _ := model.NewAgent("a1", "fixture", "http://fixture")
+	agent, _ := model.NewAgent("a1", "fixture")
 	if err := store.UpsertAgent(ctx, agent); err != nil {
 		t.Fatal(err)
 	}

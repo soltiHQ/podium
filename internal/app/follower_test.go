@@ -2,8 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -17,14 +15,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 
-	discoverv1 "github.com/soltiHQ/control-plane/api/gen/solti/discover/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/auth/httpcookie"
@@ -32,11 +23,9 @@ import (
 	"github.com/soltiHQ/control-plane/internal/cluster/memory"
 	"github.com/soltiHQ/control-plane/internal/config"
 	"github.com/soltiHQ/control-plane/internal/event"
-	"github.com/soltiHQ/control-plane/internal/service/agent"
 	"github.com/soltiHQ/control-plane/internal/service/credential"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
-	"github.com/soltiHQ/control-plane/internal/transport/tlsconf"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -177,202 +166,6 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 	}
 }
 
-// nodeDiscovery is the discovery of a raft node, wired from cfg as New wires it:
-// both listeners over the node's store, with the client IP resolver of the
-// node's raft configuration and, on a follower, the forwarder of its gRPC syncs.
-type nodeDiscovery struct {
-	http   http.Handler
-	grpc   *grpc.Server
-	agents *agent.Service
-}
-
-func newNodeDiscovery(t *testing.T, cfg config.Config, n *raftNode) nodeDiscovery {
-	t.Helper()
-	logger := zerolog.Nop()
-	serverTLS, err := cfg.TLS.Server.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, forwardTLS, err := outboundTLS(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resolver, closeHosts, err := clientResolver(cfg, n.leadership)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if closeHosts != nil {
-		t.Cleanup(closeHosts)
-	}
-	forwarder := syncForwarder(cfg, n.leadership, forwardTLS)
-	t.Cleanup(func() { _ = forwarder.Close() })
-	agents := agent.New(n.store, logger)
-	h, srv, err := buildDiscoveryListeners(logger, agents, testCatalog(), n.hub, n.leadership, cfg, resolver, serverTLS, forwardTLS, forwarder, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Before the forwarder closes: cleanups run last in, first out.
-	t.Cleanup(srv.Stop)
-	return nodeDiscovery{http: h, grpc: srv, agents: agents}
-}
-
-// listenLoopback listens on a loopback port the kernel picks.
-func listenLoopback(t *testing.T) net.Listener {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = lis.Close() })
-	return lis
-}
-
-// serveGRPC serves srv on lis and returns the address to dial it at.
-func serveGRPC(srv *grpc.Server, lis net.Listener) string {
-	go func() { _ = srv.Serve(lis) }()
-	return lis.Addr().String()
-}
-
-// fromIP is a listener whose connections come from ip, whatever their real peer:
-// a client at an address the test picks, for the server that serves on it.
-type fromIP struct {
-	net.Listener
-	ip string
-}
-
-func (l fromIP) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	return peerConn{Conn: conn, peer: &net.TCPAddr{IP: net.ParseIP(l.ip), Port: 40000}}, nil
-}
-
-// peerConn is a connection from peer.
-type peerConn struct {
-	net.Conn
-	peer net.Addr
-}
-
-func (c peerConn) RemoteAddr() net.Addr { return c.peer }
-
-// discoveryClient dials the gRPC discovery at addr, over TLS when roots is set:
-// the CA that verifies the server, with clientCert presented when set too.
-func discoveryClient(t *testing.T, addr string, roots *testCA, clientCert *tls.Certificate) discoverv1.DiscoverServiceClient {
-	t.Helper()
-	return discoveryClientOf(t, addr, roots, clientCert, "")
-}
-
-// discoveryClientOf is discoveryClient, which verifies the server's
-// certificate for serverName when it is set, for the host of addr otherwise.
-func discoveryClientOf(t *testing.T, addr string, roots *testCA, clientCert *tls.Certificate, serverName string) discoverv1.DiscoverServiceClient {
-	t.Helper()
-	creds := insecure.NewCredentials()
-	if roots != nil {
-		pool := x509.NewCertPool()
-		pool.AddCert(roots.cert)
-		cfg := &tls.Config{RootCAs: pool, ServerName: serverName}
-		if clientCert != nil {
-			cfg.Certificates = []tls.Certificate{*clientCert}
-		}
-		creds = credentials.NewTLS(cfg)
-	}
-	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(creds))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	return discoverv1.NewDiscoverServiceClient(conn)
-}
-
-// syncRequest is the heartbeat of the agent id.
-func syncRequest(id string) *discoverv1.SyncRequest {
-	return &discoverv1.SyncRequest{Id: id, Endpoint: "10.0.0.5:50051", EndpointType: discoverv1.EndpointType_ENDPOINT_TYPE_GRPC, ApiVersion: 1}
-}
-
-// withToken is ctx with token as the bearer token of a call.
-func withToken(ctx context.Context, token string) context.Context {
-	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
-}
-
-// A follower's gRPC discovery forwards a Sync to the leader's gRPC listener, at
-// the host of the leader's raft address and the follower's own gRPC port, over
-// TLS with tls.client when tls.server is set, presenting tls.client's
-// certificate when the leader wants one, as HTTP forwarding does. With
-// tls.forward it checks the leader's certificate against tls.forward's CA, for
-// tls.forward's server name, which every node's certificate carries in place of
-// the raft host. The agent's sync lands in the leader's store, which replicates
-// it to every node, and the follower answers with the leader's answer. The
-// token goes along unchanged: the leader enrolls the very token the agent sent,
-// and refuses another one.
-func TestFollowerForwardsGRPCSync(t *testing.T) {
-	leader, followers := raftCluster(t, "n1", "n2", "n3")
-	follower := followers[0]
-	ca := newTestCA(t)
-	for _, tc := range []struct {
-		name       string
-		clientCA   bool   // the listeners want a client certificate of ca
-		serverName string // tls.forward's server name and CA, the CA's file, when set
-	}{
-		{"tls", false, ""},
-		{"mutual tls", true, ""},
-		{"a forward server name", false, "podium.test"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// One certificate for every listener and for tls.client: it names the
-			// raft host 127.0.0.1, which the follower dials the leader at, or the
-			// forward server name alone.
-			certFile, keyFile := ca.issue(t, "127.0.0.1")
-			if tc.serverName != "" {
-				certFile, keyFile = ca.issue(t, tc.serverName)
-			}
-			cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg := config.Default()
-			cfg.TLS.Server = tlsconf.ServerConfig{CertFile: certFile, KeyFile: keyFile}
-			cfg.TLS.Client = tlsconf.ClientConfig{CAFile: ca.file}
-			if tc.serverName != "" {
-				cfg.TLS.Client = tlsconf.ClientConfig{}
-				cfg.TLS.Forward = tlsconf.ForwardConfig{CAFile: ca.file, ServerName: tc.serverName}
-			}
-			var agentCert *tls.Certificate
-			if tc.clientCA {
-				cfg.TLS.Server.ClientCAFile = ca.file
-				cfg.TLS.Client.CertFile, cfg.TLS.Client.KeyFile = certFile, keyFile
-				agentCert = &cert
-			}
-			leaderLis := listenLoopback(t)
-			// The leader serves gRPC on this port, and so is every node assumed to.
-			cfg.GRPC.Addr = leaderLis.Addr().String()
-			leaderDiscovery := newNodeDiscovery(t, cfg, leader)
-			serveGRPC(leaderDiscovery.grpc, leaderLis)
-			// The follower serves on a port of its own, which it does not forward to.
-			client := discoveryClientOf(t, serveGRPC(newNodeDiscovery(t, cfg, follower).grpc, listenLoopback(t)), ca, agentCert, tc.serverName)
-
-			ctx := context.Background()
-			id, token := "agent-"+strings.ReplaceAll(tc.name, " ", "-"), "token-of-the-agent"
-			resp, err := client.Sync(withToken(ctx, token), syncRequest(id))
-			if err != nil || !resp.GetSuccess() {
-				t.Fatalf("sync through the follower: %v %v, want the leader's success", resp, err)
-			}
-			if stored, err := leaderDiscovery.agents.AgentToken(ctx, id); err != nil || stored != token {
-				t.Fatalf("the leader enrolled %q (%v), want the token the agent sent", stored, err)
-			}
-			for _, n := range append([]*raftNode{leader}, followers...) {
-				waitFor(t, 5*time.Second, n.id+" holds the agent", func() bool {
-					_, err := n.store.GetAgent(ctx, id)
-					return err == nil
-				})
-			}
-			if _, err := client.Sync(withToken(ctx, "another-token"), syncRequest(id)); status.Code(err) != codes.Unauthenticated {
-				t.Fatalf("sync with another token through the follower: %v, want the leader's Unauthenticated", err)
-			}
-		})
-	}
-}
-
 // handedOutPorts are the ports sharedPorts has returned in this test binary,
 // which it never returns again: two nodes of one test, or of tests that run at
 // once, never get the same port from it.
@@ -447,20 +240,18 @@ func readyNodes(t *testing.T, nodes []*clusterNode) (leader *clusterNode, follow
 }
 
 // Three whole nodes run as main runs them, each on a loopback IP of its own,
-// all serving HTTP, HTTP discovery and gRPC on one port per listener, as the
-// same-port assumption wants. A write sent to a follower reaches the leader,
-// which applies it, and every node then holds it: on the main HTTP listener a
-// login, which creates a session, and the creation of a user with the login's
-// cookies; on the HTTP discovery listener the sync of one agent, and over gRPC
-// the sync of another. The follower forwards each to the leader's raft host at
-// its own port of the listener, and still follows that leader once the write
-// is answered; the leader's access log, not the follower's, holds the creation
-// of the user. A read with the login's cookies is the follower's own: it checks
+// all serving HTTP and gRPC on one port per listener, as the same-port
+// assumption wants. A write sent to a follower reaches the leader, which
+// applies it, and every node then holds it: on the main HTTP listener a login,
+// which creates a session, and the creation of a user with the login's cookies.
+// The follower forwards each to the leader's raft host at its own port of the
+// listener, and still follows that leader once the write is answered; the
+// leader's access log, not the follower's, holds the creation of the user. A read with the login's cookies is the follower's own: it checks
 // the access token against its own store and serves the read itself. The test
 // needs 127.0.0.2 and 127.0.0.3, which Linux gives every host as loopback: it
 // skips on another system, and fails on Linux when either cannot be bound, so
 // that the gate, which runs on Linux, never loses it.
-func TestFollowerHTTPAndGRPCWritesLand(t *testing.T) {
+func TestFollowerHTTPWritesLand(t *testing.T) {
 	nodes := startWholeNodes(t, loopbackIPs(t, 3), 3, nil, "n1", "n2", "n3")
 	leader, followers := readyNodes(t, nodes)
 	ctx := context.Background()
@@ -480,30 +271,8 @@ func TestFollowerHTTPAndGRPCWritesLand(t *testing.T) {
 		}
 	}
 
-	via := followers[0]
-	resp, err := discoveryClient(t, via.cfg.GRPC.Addr, nil, nil).Sync(withToken(ctx, "token-of-agent-grpc"), syncRequest("agent-grpc"))
-	if err != nil || !resp.GetSuccess() {
-		t.Fatalf("sync through %s over gRPC: %v %v, want the leader's success", via.id, resp, err)
-	}
-	follows(via, "the gRPC sync")
-	landed("the agent synced over gRPC", func(s storage.Storage) bool {
-		_, err := s.GetAgent(ctx, "agent-grpc")
-		return err == nil
-	})
-
-	via = followers[1]
+	via := followers[1]
 	client := httpClient()
-
-	httpSync, body := send(t, client, http.MethodPost, "http://"+via.cfg.HTTPDiscovery.Addr+"/api/v1/discovery/sync", jsonType,
-		`{"id":"agent-http","endpoint":"http://10.0.0.5:8085","endpointType":"ENDPOINT_TYPE_HTTP","apiVersion":1}`, "token-of-agent-http", nil)
-	if httpSync.StatusCode != http.StatusOK {
-		t.Fatalf("sync through %s over HTTP: %d %q, want the leader's 200", via.id, httpSync.StatusCode, body)
-	}
-	follows(via, "the HTTP sync")
-	landed("the agent synced over HTTP", func(s storage.Storage) bool {
-		_, err := s.GetAgent(ctx, "agent-http")
-		return err == nil
-	})
 
 	// A user to log in as, with a cheap hash, which the leader checks.
 	writer, err := model.NewUser("user-writer", "writer")
@@ -578,132 +347,13 @@ func TestFollowerHTTPAndGRPCWritesLand(t *testing.T) {
 	})
 }
 
-// syncOutcome is how a discovery sync ended, the same over either transport.
+// syncOutcome is how a login attempt ended.
 type syncOutcome string
 
 const (
-	synced          syncOutcome = "synced"
 	unauthenticated syncOutcome = "unauthenticated"
 	limited         syncOutcome = "limited"
 )
-
-func grpcOutcome(err error) syncOutcome {
-	switch status.Code(err) {
-	case codes.OK:
-		return synced
-	case codes.Unauthenticated:
-		return unauthenticated
-	case codes.ResourceExhausted:
-		return limited
-	}
-	return syncOutcome(err.Error())
-}
-
-func httpOutcome(w *httptest.ResponseRecorder) syncOutcome {
-	switch w.Code {
-	case http.StatusOK:
-		return synced
-	case http.StatusUnauthorized:
-		return unauthenticated
-	case http.StatusTooManyRequests:
-		return limited
-	}
-	return syncOutcome(fmt.Sprintf("HTTP %d %s", w.Code, w.Body.String()))
-}
-
-// httpSyncFrom posts the heartbeat of the agent id with token to the HTTP
-// discovery h, from the peer ip, which names forwardedFor in X-Forwarded-For
-// when set.
-func httpSyncFrom(h http.Handler, ip, forwardedFor, id, token string) *httptest.ResponseRecorder {
-	body := `{"id":"` + id + `","endpoint":"http://10.0.0.5:8085","endpointType":"ENDPOINT_TYPE_HTTP","apiVersion":1}`
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/discovery/sync", strings.NewReader(body))
-	r.RemoteAddr = net.JoinHostPort(ip, "40000")
-	r.Header.Set("Authorization", "Bearer "+token)
-	if forwardedFor != "" {
-		r.Header.Set("X-Forwarded-For", forwardedFor)
-	}
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	return w
-}
-
-// A follower forwards a sync with the agent's address, in x-forwarded-for over
-// gRPC and in X-Forwarded-For over HTTP, and the leader believes it from a host
-// of its raft configuration: its limiter counts the agent's token failures at
-// the agent's own address, not at the follower's. Every attempt also names an
-// address of its own in that header, which counts for nothing: the follower
-// appends the agent's address, where the leader's walk stops, as the agent is no
-// trusted host. After five failures from one address the agent is refused
-// there, its sixth attempt naming yet another address included, and still gets
-// in through the same follower from another address.
-func TestForwardedSyncKeepsClientIPForLimiter(t *testing.T) {
-	leader, followers := raftCluster(t, "n1", "n2", "n3")
-	follower := followers[0]
-	// Two addresses of the agent, as the follower sees them; neither is a host of
-	// the raft configuration.
-	const blocked, other = "203.0.113.9", "198.51.100.7"
-	for _, tc := range []struct {
-		name string
-		// through returns a sync through the follower from an address of the
-		// agent, which names forged in its forwarding header.
-		through func(t *testing.T) func(from, forged, id, token string) syncOutcome
-	}{
-		{"grpc", func(t *testing.T) func(string, string, string, string) syncOutcome {
-			cfg := config.Default()
-			leaderLis := listenLoopback(t)
-			cfg.GRPC.Addr = leaderLis.Addr().String()
-			serveGRPC(newNodeDiscovery(t, cfg, leader).grpc, leaderLis)
-			srv := newNodeDiscovery(t, cfg, follower).grpc
-			clients := map[string]discoverv1.DiscoverServiceClient{}
-			for _, from := range []string{blocked, other} {
-				clients[from] = discoveryClient(t, serveGRPC(srv, fromIP{Listener: listenLoopback(t), ip: from}), nil, nil)
-			}
-			return func(from, forged, id, token string) syncOutcome {
-				ctx := metadata.AppendToOutgoingContext(withToken(context.Background(), token), "x-forwarded-for", forged)
-				_, err := clients[from].Sync(ctx, syncRequest(id))
-				return grpcOutcome(err)
-			}
-		}},
-		{"http", func(t *testing.T) func(string, string, string, string) syncOutcome {
-			cfg := config.Default()
-			leaderSrv := httptest.NewServer(newNodeDiscovery(t, cfg, leader).http)
-			t.Cleanup(leaderSrv.Close)
-			_, port, err := net.SplitHostPort(leaderSrv.Listener.Addr().String())
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg.HTTPDiscovery.Addr = ":" + port
-			h := newNodeDiscovery(t, cfg, follower).http
-			return func(from, forged, id, token string) syncOutcome {
-				return httpOutcome(httpSyncFrom(h, from, forged, id, token))
-			}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			through := tc.through(t)
-			id := "agent-" + tc.name
-			attempt := 0
-			sync := func(from, token string) syncOutcome {
-				attempt++
-				return through(from, fmt.Sprintf("192.0.2.%d", attempt), id, token)
-			}
-			if got := sync(blocked, "token-"+id); got != synced {
-				t.Fatalf("enroll through the follower: %s, want %s", got, synced)
-			}
-			for i := range 5 {
-				if got := sync(blocked, "stale-token"); got != unauthenticated {
-					t.Fatalf("bad token %d through the follower: %s, want %s", i+1, got, unauthenticated)
-				}
-			}
-			if got := sync(blocked, "token-"+id); got != limited {
-				t.Fatalf("the agent after five failures from %s, each naming another address: %s, want %s: a forged header counted", blocked, got, limited)
-			}
-			if got := sync(other, "token-"+id); got != synced {
-				t.Fatalf("the agent from %s through the same follower: %s, want %s: the leader counted the failures at the follower's address", other, got, synced)
-			}
-		})
-	}
-}
 
 // A follower refuses a cross-origin browser mutation itself, with the 403 of the
 // cross-origin check, and logs it, before its Leader middleware forwards
@@ -870,10 +520,9 @@ func TestRaftHostNamesAreTrustedAtTheirAddresses(t *testing.T) {
 
 // In raft mode the leader believes the forwarding headers of the hosts of its
 // raft configuration and of trusted_proxies, no one else's: a client on another
-// host that names other addresses in X-Forwarded-For, or in x-forwarded-for over
-// gRPC, keeps its own address as its client IP. Every attempt here names an
-// address of its own, and the limiter still counts all of them at the client's:
-// the sixth is refused, on both discovery listeners and at login.
+// host that names other addresses in X-Forwarded-For keeps its own address as
+// its client IP. Every attempt here names an address of its own, and the limiter
+// still counts all of them at the client's: the sixth login is refused.
 func TestUntrustedForwardedHeaderIgnored(t *testing.T) {
 	leader, _ := raftCluster(t, "n1") // its configuration lists the host 127.0.0.1
 	const client = "192.0.2.50"       // neither a raft host nor a trusted proxy
@@ -884,24 +533,9 @@ func TestUntrustedForwardedHeaderIgnored(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// attempt returns how attempt ended, with a forged address of its own: a
-		// sync of an agent with token, or a login with a wrong password.
+		// login with a wrong password.
 		attempt func(t *testing.T) func(attempt int, token string) syncOutcome
-		enroll  bool // the first attempt enrolls the agent with its token
 	}{
-		{"grpc discovery", func(t *testing.T) func(int, string) syncOutcome {
-			discovery := discoveryClient(t, serveGRPC(newNodeDiscovery(t, cfg, leader).grpc, fromIP{Listener: listenLoopback(t), ip: client}), nil, nil)
-			return func(attempt int, token string) syncOutcome {
-				ctx := metadata.AppendToOutgoingContext(withToken(context.Background(), token), "x-forwarded-for", forged(attempt))
-				_, err := discovery.Sync(ctx, syncRequest("agent-grpc"))
-				return grpcOutcome(err)
-			}
-		}, true},
-		{"http discovery", func(t *testing.T) func(int, string) syncOutcome {
-			h := newNodeDiscovery(t, cfg, leader).http
-			return func(attempt int, token string) syncOutcome {
-				return httpOutcome(httpSyncFrom(h, client, forged(attempt), "agent-http", token))
-			}
-		}, true},
 		{"login", func(t *testing.T) func(int, string) syncOutcome {
 			// A user of its own per attempt, so that only the client IP key counts,
 			// each with a cheap hash: an unknown user costs a compare at the full cost.
@@ -936,17 +570,11 @@ func TestUntrustedForwardedHeaderIgnored(t *testing.T) {
 				}
 				return syncOutcome(fmt.Sprintf("HTTP %d %s", w.Code, w.Body.String()))
 			}
-		}, false},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attempt := tc.attempt(t)
 			n := 0
-			if tc.enroll {
-				if got := attempt(n, "the-agent-token"); got != synced {
-					t.Fatalf("enroll: %s, want %s", got, synced)
-				}
-				n++
-			}
 			for range 5 {
 				if got := attempt(n, "stale-token"); got != unauthenticated {
 					t.Fatalf("attempt %d, as %s: %s, want %s", n, forged(n), got, unauthenticated)

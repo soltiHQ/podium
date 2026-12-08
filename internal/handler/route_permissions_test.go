@@ -17,7 +17,6 @@ import (
 
 	"github.com/rs/zerolog"
 
-	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/auth"
@@ -25,8 +24,6 @@ import (
 	"github.com/soltiHQ/control-plane/internal/auth/kit"
 	"github.com/soltiHQ/control-plane/internal/auth/rbac"
 	"github.com/soltiHQ/control-plane/internal/event"
-	"github.com/soltiHQ/control-plane/internal/loghub"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	"github.com/soltiHQ/control-plane/internal/service/access"
 	"github.com/soltiHQ/control-plane/internal/service/agent"
 	clustersvc "github.com/soltiHQ/control-plane/internal/service/cluster"
@@ -101,12 +98,6 @@ func newAPIFixtureLogging(t *testing.T, wrap func(storage.Storage) storage.Stora
 	}
 	hub := event.NewHub(logger)
 	t.Cleanup(hub.Close)
-	pool := proxy.NewPool(nil, true)
-	t.Cleanup(func() { _ = pool.Close() })
-	logs := loghub.NewIdentity(func(context.Context, string, string, string) (<-chan *taskv1.StreamTaskLogsResponse, error) {
-		return nil, storage.ErrNotFound
-	}, loghub.Options{})
-	t.Cleanup(logs.Close)
 	streams := middleware.NewStreamLimiter(0, nil)
 	raft := newClusterAdmin()
 	api := NewAPI(logger,
@@ -116,7 +107,7 @@ func newAPIFixtureLogging(t *testing.T, wrap func(storage.Storage) storage.Stora
 		credential.New(st, logger, bcrypt.MinCost),
 		agent.New(st, logger, agentOpts...),
 		spec.New(st, logger),
-		archive, pool, hub, logs, streams, allowAccess,
+		archive, hub, streams,
 		WithCatalog(workload.New(st, logger)),
 		WithCluster(clustersvc.New(raft, logger, clustersvc.WithFingerprint(fixtureFingerprint))),
 	)
@@ -126,6 +117,9 @@ func newAPIFixtureLogging(t *testing.T, wrap func(storage.Storage) storage.Stora
 	route.HandleFunc(mux, routepath.ApiEventStream, hub.SSEHandler(allowAccess), requireIdentity, middleware.StreamLimit(streams))
 	return &apiFixture{store: store, hub: hub, mux: mux, cluster: raft}
 }
+
+// allowAccess is a stream access re-check that always passes.
+func allowAccess(*http.Request) error { return nil }
 
 // requireIdentity stands in for middleware.Auth: a request without an
 // identity is unauthenticated.
@@ -297,9 +291,7 @@ var routePermissionMatrix = []routePermission{
 }
 
 // unlistedRoutes are /api/v1 routes outside the user permission model.
-var unlistedRoutes = map[string]string{
-	"/api/v1/discovery/sync": "discovery listener: agents authenticate with bearer tokens (see discovery tests)",
-}
+var unlistedRoutes = map[string]string{}
 
 func TestRoutePermissionMatrix(t *testing.T) {
 	t.Run("rows match the registered routes", func(t *testing.T) {

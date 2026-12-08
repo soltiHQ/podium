@@ -121,9 +121,9 @@ func TestUnaryLoggerLogsRoutingAnswersAtWarn(t *testing.T) {
 			logs := &logSink{}
 			n := tc.node(t, UnaryLogger(zerolog.New(logs)))
 			var header metadata.MD
-			_, err := n.client(t).Sync(context.Background(), syncRequest(), grpc.Header(&header))
+			_, err := n.client(t).Report(context.Background(), syncRequest(), grpc.Header(&header))
 			if status.Code(err) != tc.code {
-				t.Fatalf("Sync: %v, want %v", err, tc.code)
+				t.Fatalf("Report: %v, want %v", err, tc.code)
 			}
 			if got := header.Get(LeaderKey); (tc.hint == "" && len(got) != 0) || (tc.hint != "" && (len(got) != 1 || got[0] != tc.hint)) {
 				t.Fatalf("x-leader %q, want %q", got, tc.hint)
@@ -176,8 +176,8 @@ func TestUnaryLoggerLogsAThrottleAtDebug(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := &logSink{}
 			n := tc.node(t, UnaryLogger(zerolog.New(logs)))
-			if _, err := n.client(t).Sync(context.Background(), syncRequest()); status.Code(err) != tc.code {
-				t.Fatalf("Sync: %v, want %v", err, tc.code)
+			if _, err := n.client(t).Report(context.Background(), syncRequest()); status.Code(err) != tc.code {
+				t.Fatalf("Report: %v, want %v", err, tc.code)
 			}
 			if got := logs.levels(t, "grpc request"); len(got) != 1 || got[0] != tc.level {
 				t.Fatalf("logged the call at %v, want once at %s", got, tc.level)

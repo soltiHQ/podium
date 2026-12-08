@@ -117,7 +117,7 @@ func TestNewRejectsLegacyLogBeforeTransportAndWritableOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	inner := inmemory.New()
-	a, _ := model.NewAgent("retain", "existing", "http://existing")
+	a, _ := model.NewAgent("retain", "existing")
 	if err := inner.UpsertAgent(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}

@@ -1403,7 +1403,7 @@ func minute(m int) time.Time { return epoch.Add(time.Duration(m) * time.Minute) 
 
 func agent(t *testing.T, id string, created int, env string) *model.Agent {
 	t.Helper()
-	a, err := model.NewAgent(id, "agent "+id, "http://"+id+":8085")
+	a, err := model.NewAgent(id, "agent "+id)
 	if err != nil {
 		t.Fatal(err)
 	}

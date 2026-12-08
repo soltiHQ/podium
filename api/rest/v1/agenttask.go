@@ -1,9 +1,9 @@
-package proxyv1
+package restv1
 
-// TaskCondition preserves one agent controller condition. Status uses the SDK
-// strings True, False and Unknown; it never substitutes for execution phase.
-// LastTransitionTime is Unix milliseconds; nil preserves missing HTTP data.
-type TaskCondition struct {
+// AgentTaskCondition preserves one agent controller condition. Status uses the
+// SDK strings True, False and Unknown; it never substitutes for execution phase.
+// LastTransitionTime is Unix milliseconds; nil preserves missing data.
+type AgentTaskCondition struct {
 	Type               string `json:"type"`
 	Status             string `json:"status"`
 	ObservedGeneration uint64 `json:"observed_generation"`
@@ -12,10 +12,10 @@ type TaskCondition struct {
 	Message            string `json:"message"`
 }
 
-// Task is the current observed state of one task on an agent. Generation is
+// AgentTask is the current observed state of one task on an agent. Generation is
 // desired state; ObservedGeneration is processed state, including failed
 // reconciliation. Conditions retain that outcome independently of execution.
-type Task struct {
+type AgentTask struct {
 	CreatedAt int64 `json:"created_at"`
 	UpdatedAt int64 `json:"updated_at"`
 	Attempt   int   `json:"attempt"`
@@ -28,22 +28,18 @@ type Task struct {
 	Status             string `json:"status"`
 	Error              string `json:"error,omitempty"`
 
-	ResourceVersion string          `json:"resource_version,omitempty"`
-	ExitCode        *int32          `json:"exit_code,omitempty"`
-	Conditions      []TaskCondition `json:"conditions"`
+	ExitCode   *int32               `json:"exit_code,omitempty"`
+	Conditions []AgentTaskCondition `json:"conditions"`
 }
 
-// ListTasksResponse is one cursor snapshot page of observed agent tasks.
-type ListTasksResponse struct {
-	Tasks           []Task  `json:"tasks"`
-	Total           int     `json:"total"`
-	NextCursor      string  `json:"next_cursor,omitempty"`
-	ResourceVersion string  `json:"resource_version,omitempty"`
-	RemainingCount  *uint64 `json:"remaining_count,omitempty"`
+// AgentTaskList is the observed tasks of an agent.
+type AgentTaskList struct {
+	Tasks []AgentTask `json:"tasks"`
+	Total int         `json:"total"`
 }
 
-// TaskRun represents a single execution attempt of a task.
-type TaskRun struct {
+// AgentTaskRun represents a single execution attempt of a task.
+type AgentTaskRun struct {
 	WorkloadAPIVersion string `json:"workload_api_version,omitempty"`
 	WorkloadKind       string `json:"workload_kind,omitempty"`
 	FinishedAtPresent  bool   `json:"-"`
@@ -56,15 +52,4 @@ type TaskRun struct {
 	Error  string `json:"error,omitempty"`
 
 	ExitCode *int32 `json:"exit_code,omitempty"`
-}
-
-// ListTaskRunsResponse is a task's full run-attempt history (bounded; not paginated).
-type ListTaskRunsResponse struct {
-	Runs    []TaskRun `json:"runs"`
-	TaskUID string    `json:"task_uid,omitempty"`
-}
-
-// GetTaskResponse is the response for getting a single task by id.
-type GetTaskResponse struct {
-	Task *Task `json:"task,omitempty"`
 }

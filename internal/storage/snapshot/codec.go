@@ -104,13 +104,18 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 
 // Unmarshal validates the header and every entity before returning any state.
 // Duplicate IDs are rejected rather than silently replacing an earlier record.
+// Snapshots of versions 3 and 4 decode with the fields the schema has since
+// reserved discarded: the agent's endpoint, endpoint type, API version and
+// heartbeat interval, and the rollout's task ID, attempts, intent and last push.
 func Unmarshal(data []byte) (inmemory.SnapshotContent, error) {
 	var content inmemory.SnapshotContent
-	if err := validateHeader(data); err != nil {
+	version, err := validateHeader(data)
+	if err != nil {
 		return content, err
 	}
 	var snap raftv1.Snapshot
-	if err := proto.Unmarshal(data, &snap); err != nil {
+	opts := proto.UnmarshalOptions{DiscardUnknown: version == 3 || version == 4}
+	if err := opts.Unmarshal(data, &snap); err != nil {
 		return content, fmt.Errorf("storage snapshot: unmarshal: %w", err)
 	}
 
@@ -287,45 +292,48 @@ func sortedEntities[T domain.Entity[T]](items []T) []T {
 // Validate the envelope header before parsing entity messages: a legacy agent
 // capabilities payload uses the same field number with an incompatible schema.
 // Skipping entity bytes lets us report version rejection before attempting to
-// interpret that payload. Header duplication is rejected as malformed state.
-func validateHeader(data []byte) error {
+// interpret that payload. Header duplication is rejected as malformed state. It
+// returns the version of the header.
+func validateHeader(data []byte) (uint32, error) {
+	var version uint32
 	found := false
 	for len(data) > 0 {
 		field, kind, n := protowire.ConsumeTag(data)
 		if n < 0 {
-			return fmt.Errorf("storage snapshot: envelope: %w", protowire.ParseError(n))
+			return 0, fmt.Errorf("storage snapshot: envelope: %w", protowire.ParseError(n))
 		}
 		data = data[n:]
 		if field == 1 {
 			if kind != protowire.BytesType || found {
-				return fmt.Errorf("storage snapshot: invalid or duplicate header")
+				return 0, fmt.Errorf("storage snapshot: invalid or duplicate header")
 			}
 			value, n := protowire.ConsumeBytes(data)
 			if n < 0 {
-				return fmt.Errorf("storage snapshot: header: %w", protowire.ParseError(n))
+				return 0, fmt.Errorf("storage snapshot: header: %w", protowire.ParseError(n))
 			}
 			var header raftv1.SnapshotHeader
 			if err := proto.Unmarshal(value, &header); err != nil {
-				return fmt.Errorf("storage snapshot: header: %w", err)
+				return 0, fmt.Errorf("storage snapshot: header: %w", err)
 			}
 			if header.GetMagic() != Magic {
-				return fmt.Errorf("storage snapshot: bad magic %q (want %q)", header.GetMagic(), Magic)
+				return 0, fmt.Errorf("storage snapshot: bad magic %q (want %q)", header.GetMagic(), Magic)
 			}
 			if header.GetVersion() != Version && header.GetVersion() != 3 {
-				return fmt.Errorf("storage snapshot: unsupported version %d (want %d); restore a compatible backup or migrate offline", header.GetVersion(), Version)
+				return 0, fmt.Errorf("storage snapshot: unsupported version %d (want %d); restore a compatible backup or migrate offline", header.GetVersion(), Version)
 			}
+			version = header.GetVersion()
 			found = true
 			data = data[n:]
 			continue
 		}
 		n = protowire.ConsumeFieldValue(field, kind, data)
 		if n < 0 {
-			return fmt.Errorf("storage snapshot: envelope: %w", protowire.ParseError(n))
+			return 0, fmt.Errorf("storage snapshot: envelope: %w", protowire.ParseError(n))
 		}
 		data = data[n:]
 	}
 	if !found {
-		return fmt.Errorf("storage snapshot: missing header")
+		return 0, fmt.Errorf("storage snapshot: missing header")
 	}
-	return nil
+	return version, nil
 }

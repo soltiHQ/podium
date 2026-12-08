@@ -5,7 +5,7 @@ import (
  "encoding/hex"
  "net/url"
 
-	proxyv1 "github.com/soltiHQ/control-plane/api/proxy/v1"
+	restv1 "github.com/soltiHQ/control-plane/api/rest/v1"
 	"github.com/soltiHQ/control-plane/internal/uikit/routepath"
 	"github.com/soltiHQ/control-plane/internal/uikit/htmx"
 	"github.com/soltiHQ/control-plane/ui/templates/component/card"
@@ -17,7 +17,7 @@ import (
 )
 
 // Tasks renders the paginated task table for a specific agent.
-templ Tasks(agentID string, items []proxyv1.Task, total int, q string, nextCursor string) {
+templ Tasks(agentID string, items []restv1.AgentTask, total int, q string, nextCursor string) {
 	@card.Card("") {
 		@card.CardHeader() {
 			<h2 class={ visual.SectionLabel + " select-none" }>
@@ -48,7 +48,7 @@ templ Tasks(agentID string, items []proxyv1.Task, total int, q string, nextCurso
 // TaskResults is the HTMX-swappable wrapper for task rows + pagination.
 // SSE and polling triggers live here (not on the outer panel) so that refreshes
 // replace only the results, leaving the search input untouched.
-templ TaskResults(agentID string, items []proxyv1.Task, total int, q string, nextCursor string) {
+templ TaskResults(agentID string, items []restv1.AgentTask, total int, q string, nextCursor string) {
 	<div
 		id="tasks-results"
 		hx-get={ routepath.ApiAgentTasks(agentID) }
@@ -68,7 +68,7 @@ templ TaskResults(agentID string, items []proxyv1.Task, total int, q string, nex
 }
 
 // TaskRows renders table rows for a slice of tasks.
-templ TaskRows(agentID string, items []proxyv1.Task) {
+templ TaskRows(agentID string, items []restv1.AgentTask) {
 	if len(items) == 0 {
 		@status.NotFound("No tasks found")
 	} else {
@@ -78,7 +78,7 @@ templ TaskRows(agentID string, items []proxyv1.Task) {
 	}
 }
 
-templ taskRow(agentID string, t proxyv1.Task) {
+templ taskRow(agentID string, t restv1.AgentTask) {
 	<div class="px-5 py-3 space-y-1.5">
 		<div class="flex items-center justify-between gap-3">
 			<div class="flex items-center gap-2 min-w-0">

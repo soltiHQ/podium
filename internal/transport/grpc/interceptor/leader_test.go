@@ -19,7 +19,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
-	discoverv1 "github.com/soltiHQ/control-plane/api/gen/solti/discover/v1"
+	agentv1 "github.com/soltiHQ/control-plane/api/gen/solti/agent/v1"
 	"github.com/soltiHQ/control-plane/internal/cluster"
 )
 
@@ -60,23 +60,23 @@ func (l *leaderStub) stepDown(leader string) {
 	l.leading, l.leader = false, leader
 }
 
-// served is a Sync a discovery served: the metadata and the deadline it got.
+// served is a Report a node served: the metadata and the deadline it got.
 type served struct {
 	md          metadata.MD
 	deadline    time.Time
 	hasDeadline bool
 }
 
-// discovery is a DiscoverService that records the syncs it serves and answers
+// agentService is an AgentService that records the reports it serves and answers
 // them with answer, or with success when answer is nil, after during, when set.
-type discovery struct {
-	discoverv1.UnimplementedDiscoverServiceServer
+type agentService struct {
+	agentv1.UnimplementedAgentServiceServer
 	calls  chan served
 	answer error
 	during func(ctx context.Context)
 }
 
-func (d *discovery) Sync(ctx context.Context, _ *discoverv1.SyncRequest) (*discoverv1.SyncResponse, error) {
+func (d *agentService) Report(ctx context.Context, _ *agentv1.ReportRequest) (*agentv1.ReportResponse, error) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	deadline, ok := ctx.Deadline()
 	d.calls <- served{md: md.Copy(), deadline: deadline, hasDeadline: ok}
@@ -86,7 +86,7 @@ func (d *discovery) Sync(ctx context.Context, _ *discoverv1.SyncRequest) (*disco
 	if d.answer != nil {
 		return nil, d.answer
 	}
-	return &discoverv1.SyncResponse{Success: true}, nil
+	return &agentv1.ReportResponse{}, nil
 }
 
 // countingListener counts the connections it accepted and those of them closed
@@ -116,21 +116,21 @@ func (c *countedConn) Close() error {
 	return c.Conn.Close()
 }
 
-// node is a gRPC discovery server on a loopback port.
+// node is a gRPC agent service server on a loopback port.
 type node struct {
-	port      int
-	discovery *discovery
-	listener  *countingListener
+	port     int
+	service  *agentService
+	listener *countingListener
 }
 
-// serve serves a discovery that answers with answer behind the interceptors,
+// serve serves an agent service that answers with answer behind the interceptors,
 // after UnaryRequestID as in the server, and returns its node.
 func serve(t *testing.T, answer error, interceptors ...grpc.UnaryServerInterceptor) *node {
 	t.Helper()
 	return serveDuring(t, nil, answer, interceptors...)
 }
 
-// serveDuring is serve with a discovery that runs during before it answers.
+// serveDuring is serve with an agent service that runs during before it answers.
 func serveDuring(t *testing.T, during func(context.Context), answer error, interceptors ...grpc.UnaryServerInterceptor) *node {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -138,34 +138,34 @@ func serveDuring(t *testing.T, during func(context.Context), answer error, inter
 		t.Fatal(err)
 	}
 	n := &node{
-		port:      lis.Addr().(*net.TCPAddr).Port,
-		discovery: &discovery{calls: make(chan served, 16), answer: answer, during: during},
-		listener:  &countingListener{Listener: lis},
+		port:     lis.Addr().(*net.TCPAddr).Port,
+		service:  &agentService{calls: make(chan served, 16), answer: answer, during: during},
+		listener: &countingListener{Listener: lis},
 	}
 	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(append([]grpc.UnaryServerInterceptor{UnaryRequestID()}, interceptors...)...))
-	discoverv1.RegisterDiscoverServiceServer(srv, n.discovery)
+	agentv1.RegisterAgentServiceServer(srv, n.service)
 	go func() { _ = srv.Serve(n.listener) }()
 	t.Cleanup(srv.Stop)
 	return n
 }
 
 // client dials n.
-func (n *node) client(t *testing.T) discoverv1.DiscoverServiceClient {
+func (n *node) client(t *testing.T) agentv1.AgentServiceClient {
 	t.Helper()
 	conn, err := grpc.NewClient("passthrough:///127.0.0.1:"+strconv.Itoa(n.port), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	return discoverv1.NewDiscoverServiceClient(conn)
+	return agentv1.NewAgentServiceClient(conn)
 }
 
-// syncForwarder forwards Sync, as the composition root does.
+// syncForwarder forwards Report, as the composition root does.
 func syncForwarder(t *testing.T) *Forwarder {
 	t.Helper()
 	f := NewForwarder(false, nil, map[string]ForwardFunc{
-		discoverv1.DiscoverService_Sync_FullMethodName: func(ctx context.Context, conn grpc.ClientConnInterface, req any, opts ...grpc.CallOption) (any, error) {
-			return discoverv1.NewDiscoverServiceClient(conn).Sync(ctx, req.(*discoverv1.SyncRequest), opts...)
+		agentv1.AgentService_Report_FullMethodName: func(ctx context.Context, conn grpc.ClientConnInterface, req any, opts ...grpc.CallOption) (any, error) {
+			return agentv1.NewAgentServiceClient(conn).Report(ctx, req.(*agentv1.ReportRequest), opts...)
 		},
 	})
 	t.Cleanup(func() { _ = f.Close() })
@@ -184,7 +184,7 @@ func followerOf(t *testing.T, leadership *leaderStub, port int, forwarder *Forwa
 	}
 	n := serve(t, nil, UnaryLeader(leadership, opts))
 	t.Cleanup(func() {
-		if len(n.discovery.calls) > 0 && !leadership.AmLeader() {
+		if len(n.service.calls) > 0 && !leadership.AmLeader() {
 			t.Error("the follower served a write itself")
 		}
 	})
@@ -195,7 +195,7 @@ func followerOf(t *testing.T, leadership *leaderStub, port int, forwarder *Forwa
 func (n *node) next(t *testing.T) served {
 	t.Helper()
 	select {
-	case s := <-n.discovery.calls:
+	case s := <-n.service.calls:
 		return s
 	case <-time.After(time.Second):
 		t.Fatal("the node served no call")
@@ -203,8 +203,8 @@ func (n *node) next(t *testing.T) served {
 	}
 }
 
-func syncRequest() *discoverv1.SyncRequest {
-	return &discoverv1.SyncRequest{Id: "agent-1", Endpoint: "10.0.0.5:50051", EndpointType: discoverv1.EndpointType_ENDPOINT_TYPE_GRPC, ApiVersion: 1}
+func syncRequest() *agentv1.ReportRequest {
+	return &agentv1.ReportRequest{AgentId: "agent-1"}
 }
 
 // A follower forwards a write to the leader with authorization unchanged, its
@@ -229,12 +229,12 @@ func TestUnaryLeaderForwardsAWriteWithItsMetadata(t *testing.T) {
 				"x-request-id", "request-1",
 				"x-other", "not forwarded",
 			)
-			resp, err := follower.client(t).Sync(ctx, syncRequest())
-			if tc.answer == nil && (err != nil || !resp.GetSuccess()) {
-				t.Fatalf("Sync through the follower: %v %v, want the leader's success", resp, err)
+			resp, err := follower.client(t).Report(ctx, syncRequest())
+			if tc.answer == nil && (err != nil || resp == nil) {
+				t.Fatalf("Report through the follower: %v %v, want the leader's success", resp, err)
 			}
 			if tc.answer != nil && (status.Code(err) != codes.Unauthenticated || status.Convert(err).Message() != "agent authentication failed") {
-				t.Fatalf("Sync through the follower: %v, want the leader's %v", err, tc.answer)
+				t.Fatalf("Report through the follower: %v, want the leader's %v", err, tc.answer)
 			}
 			md := leader.next(t).md
 			for key, want := range map[string]string{
@@ -273,7 +273,7 @@ func TestForwardedCallKeepsTheCallersDeadline(t *testing.T) {
 				ctx, cancel = context.WithTimeout(ctx, tc.timeout)
 				defer cancel()
 			}
-			if _, err := client.Sync(ctx, syncRequest()); err != nil {
+			if _, err := client.Report(ctx, syncRequest()); err != nil {
 				t.Fatal(err)
 			}
 			got := leader.next(t)
@@ -317,7 +317,7 @@ func TestForwarderKeepsOneConnectionPerLeader(t *testing.T) {
 	client := followerOf(t, leadership, leader.port, forwarder, func() { refused++ }).client(t)
 	ctx := context.Background()
 	sync := func() error {
-		_, err := client.Sync(ctx, syncRequest())
+		_, err := client.Report(ctx, syncRequest())
 		return err
 	}
 	for range 3 {
@@ -343,7 +343,7 @@ func TestForwarderKeepsOneConnectionPerLeader(t *testing.T) {
 		t.Fatalf("Refused called %d times for the forwards the leader answered", refused)
 	}
 	if err := sync(); status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "leader unreachable" {
-		t.Fatalf("Sync after Close: %v, want Unavailable leader unreachable", err)
+		t.Fatalf("Report after Close: %v, want Unavailable leader unreachable", err)
 	}
 	waitConns(t, leader, 2, 2)
 	if refused != 1 {
@@ -369,7 +369,7 @@ func TestUnaryLeaderAnswersWithTheLeadersGRPCAddress(t *testing.T) {
 	}
 	leader := serve(t, nil) // reached by no case: it fails the test if it serves one
 	t.Cleanup(func() {
-		if len(leader.discovery.calls) > 0 {
+		if len(leader.service.calls) > 0 {
 			t.Error("a call reached the leader")
 		}
 	})
@@ -378,7 +378,7 @@ func TestUnaryLeaderAnswersWithTheLeadersGRPCAddress(t *testing.T) {
 		leadership *leaderStub
 		port       int
 		forward    bool        // the follower has a forwarder
-		isWrite    bool        // Sync is a write
+		isWrite    bool        // Report is a write
 		incoming   metadata.MD // the metadata of the call
 		code       codes.Code
 		message    string
@@ -408,14 +408,14 @@ func TestUnaryLeaderAnswersWithTheLeadersGRPCAddress(t *testing.T) {
 				ctx = metadata.NewOutgoingContext(ctx, tc.incoming)
 			}
 			var header metadata.MD
-			_, err := n.client(t).Sync(ctx, syncRequest(), grpc.Header(&header))
+			_, err := n.client(t).Report(ctx, syncRequest(), grpc.Header(&header))
 			if status.Code(err) != tc.code || (err != nil && status.Convert(err).Message() != tc.message) {
-				t.Fatalf("Sync: %v, want %v %q", err, tc.code, tc.message)
+				t.Fatalf("Report: %v, want %v %q", err, tc.code, tc.message)
 			}
 			if got := header.Get(LeaderKey); (tc.hint == "" && len(got) != 0) || (tc.hint != "" && (len(got) != 1 || got[0] != tc.hint)) {
 				t.Fatalf("x-leader %q, want %q", got, tc.hint)
 			}
-			if local := len(n.discovery.calls) == 1; local != (tc.code == codes.OK) {
+			if local := len(n.service.calls) == 1; local != (tc.code == codes.OK) {
 				t.Fatalf("the node served the call itself: %v, want %v", local, tc.code == codes.OK)
 			}
 			// Each answer the node gives for itself is one refusal; a call it serves is none.
@@ -483,7 +483,7 @@ func TestForwarderIgnoresTheProxyOfTheEnvironment(t *testing.T) {
 	if os.Getenv(proxyChild) != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer cancel()
-		_, err := syncForwarder(t).forward(metadata.NewIncomingContext(ctx, metadata.MD{}), "192.0.2.1:50051", discoverv1.DiscoverService_Sync_FullMethodName, syncRequest())
+		_, err := syncForwarder(t).forward(metadata.NewIncomingContext(ctx, metadata.MD{}), "192.0.2.1:50051", agentv1.AgentService_Report_FullMethodName, syncRequest())
 		fmt.Println("forwarded:", status.Code(err))
 		return
 	}
@@ -524,16 +524,16 @@ func TestUnaryLeaderCountsTheWritesItForwards(t *testing.T) {
 	}
 	client := serve(t, nil, UnaryLeader(leadership, opts)).client(t)
 	ctx := context.Background()
-	if _, err := client.Sync(ctx, syncRequest()); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("Sync: %v, want the leader's InvalidArgument", err)
+	if _, err := client.Report(ctx, syncRequest()); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Report: %v, want the leader's InvalidArgument", err)
 	}
 	leader.next(t)
 	if forwarded.Load() != 1 || refused.Load() != 0 {
 		t.Fatalf("a write the leader answered: %d forwards and %d refusals heard, want 1 and 0", forwarded.Load(), refused.Load())
 	}
 	// A call another node forwarded goes no further.
-	if _, err := client.Sync(metadata.NewOutgoingContext(ctx, metadata.Pairs(ForwardedKey, "1")), syncRequest()); status.Code(err) != codes.Unavailable {
-		t.Fatalf("a forwarded Sync: %v, want Unavailable", err)
+	if _, err := client.Report(metadata.NewOutgoingContext(ctx, metadata.Pairs(ForwardedKey, "1")), syncRequest()); status.Code(err) != codes.Unavailable {
+		t.Fatalf("a forwarded Report: %v, want Unavailable", err)
 	}
 	if forwarded.Load() != 1 || refused.Load() != 1 {
 		t.Fatalf("a write forwarded already: %d forwards and %d refusals heard, want 1 and 1", forwarded.Load(), refused.Load())
@@ -541,8 +541,8 @@ func TestUnaryLeaderCountsTheWritesItForwards(t *testing.T) {
 	if err := forwarder.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Sync(ctx, syncRequest()); status.Code(err) != codes.Unavailable {
-		t.Fatalf("Sync with the forwarder closed: %v, want Unavailable", err)
+	if _, err := client.Report(ctx, syncRequest()); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Report with the forwarder closed: %v, want Unavailable", err)
 	}
 	if forwarded.Load() != 2 || refused.Load() != 2 {
 		t.Fatalf("a write that could not reach the leader: %d forwards and %d refusals heard, want 2 and 2", forwarded.Load(), refused.Load())
@@ -556,8 +556,8 @@ func (l *leaderStub) stepUp() {
 	l.leading, l.leader = true, ""
 }
 
-// serveAt is serve on the loopback host, at port: a discovery that answers
-// every Sync with success. It skips the test where host is not a loopback
+// serveAt is serve on the loopback host, at port: an agent service that answers
+// every Report with success. It skips the test where host is not a loopback
 // address of this machine.
 func serveAt(t *testing.T, host string, port int) *node {
 	t.Helper()
@@ -566,24 +566,24 @@ func serveAt(t *testing.T, host string, port int) *node {
 		t.Skipf("cannot listen on %s:%d: %v", host, port, err)
 	}
 	n := &node{
-		port:      lis.Addr().(*net.TCPAddr).Port,
-		discovery: &discovery{calls: make(chan served, 16)},
-		listener:  &countingListener{Listener: lis},
+		port:     lis.Addr().(*net.TCPAddr).Port,
+		service:  &agentService{calls: make(chan served, 16)},
+		listener: &countingListener{Listener: lis},
 	}
 	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(UnaryRequestID()))
-	discoverv1.RegisterDiscoverServiceServer(srv, n.discovery)
+	agentv1.RegisterAgentServiceServer(srv, n.service)
 	go func() { _ = srv.Serve(n.listener) }()
 	t.Cleanup(srv.Stop)
 	return n
 }
 
-// A Sync whose forward the leader never answers, as at a handover, when the
+// A Report whose forward the leader never answers, as at a handover, when the
 // leader that left refuses the connection, waits for the follower's view of
 // the leader to move: it goes to the next leader once, or this node serves it
-// once it leads, a Sync being safe to repeat. A Sync that reaches a follower
+// once it leads, a Report being safe to repeat. A Report that reaches a follower
 // that knows no leader waits for one the same way. The caller gets that answer
 // with no x-leader hint of the leader that left, one forward is counted per
-// Sync sent, and no refusal. A view that does not move within HandoverWait
+// Report sent, and no refusal. A view that does not move within HandoverWait
 // leaves "leader unreachable", with the hint of the leader it tried, or "not
 // the leader" without one when none is known; a caller that gives up first
 // gets its own deadline, which is no refusal.
@@ -643,17 +643,17 @@ func TestUnaryLeaderSendsASyncAgainAfterAHandover(t *testing.T) {
 			}
 			var header metadata.MD
 			start := time.Now()
-			_, err := here.client(t).Sync(ctx, syncRequest(), grpc.Header(&header))
+			_, err := here.client(t).Report(ctx, syncRequest(), grpc.Header(&header))
 			took := time.Since(start)
 			if status.Code(err) != tc.code || (tc.message != "" && status.Convert(err).Message() != tc.message) {
-				t.Fatalf("Sync: %v, want %v %q", err, tc.code, tc.message)
+				t.Fatalf("Report: %v, want %v %q", err, tc.code, tc.message)
 			}
 			// The interceptor of a caller that gave up returns once its context ends, after the caller's.
 			for deadline := time.Now().Add(2 * time.Second); !returned.Load() && time.Now().Before(deadline); {
 				time.Sleep(10 * time.Millisecond)
 			}
-			if len(next.discovery.calls) != tc.next || len(here.discovery.calls) != tc.here {
-				t.Fatalf("the next leader served %d syncs and this node %d, want %d and %d", len(next.discovery.calls), len(here.discovery.calls), tc.next, tc.here)
+			if len(next.service.calls) != tc.next || len(here.service.calls) != tc.here {
+				t.Fatalf("the next leader served %d reports and this node %d, want %d and %d", len(next.service.calls), len(here.service.calls), tc.next, tc.here)
 			}
 			if forwarded.Load() != tc.forwarded || refused.Load() != tc.refused {
 				t.Fatalf("heard %d forwards and %d refusals, want %d and %d", forwarded.Load(), refused.Load(), tc.forwarded, tc.refused)
@@ -705,12 +705,12 @@ func TestForwarderGivesUpOnALeaderThatNeverAnswers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	start := time.Now()
-	_, err = client.Sync(ctx, syncRequest())
+	_, err = client.Report(ctx, syncRequest())
 	took := time.Since(start)
 	if status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "leader unreachable" {
-		t.Fatalf("Sync: %v after %s, want Unavailable leader unreachable", err, took)
+		t.Fatalf("Report: %v after %s, want Unavailable leader unreachable", err, took)
 	}
 	if took > 3*cluster.ForwardDialTimeout {
-		t.Fatalf("Sync failed after %s, want about %s", took, cluster.ForwardDialTimeout)
+		t.Fatalf("Report failed after %s, want about %s", took, cluster.ForwardDialTimeout)
 	}
 }

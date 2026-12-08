@@ -13,25 +13,21 @@ var _ domain.Entity[*Agent] = (*Agent)(nil)
 
 // Agent is a core domain entity that represents an Agent connected to the control-plane.
 type Agent struct {
-	heartbeatInterval time.Duration
-	createdAt         time.Time
-	updatedAt         time.Time
-	lastSeenAt        time.Time
-	staleAt           time.Time
+	createdAt  time.Time
+	updatedAt  time.Time
+	lastSeenAt time.Time
+	staleAt    time.Time
 
 	uptimeSeconds int64
 
-	id       string
-	name     string
-	endpoint string
+	id   string
+	name string
 
 	os       string
 	arch     string
 	platform string
 
-	endpointType enum.EndpointType
-	apiVersion   enum.APIVersion
-	status       enum.AgentStatus
+	status enum.AgentStatus
 
 	metadata     map[string]string
 	labels       map[string]string
@@ -39,7 +35,7 @@ type Agent struct {
 }
 
 // NewAgent creates a new agent domain entity.
-func NewAgent(id, name, endpoint string) (*Agent, error) {
+func NewAgent(id, name string) (*Agent, error) {
 	if id == "" {
 		return nil, domain.ErrEmptyID
 	}
@@ -49,9 +45,8 @@ func NewAgent(id, name, endpoint string) (*Agent, error) {
 		updatedAt:  now,
 		lastSeenAt: now,
 
-		id:       id,
-		name:     name,
-		endpoint: endpoint,
+		id:   id,
+		name: name,
 
 		metadata: make(map[string]string),
 		labels:   make(map[string]string),
@@ -60,17 +55,12 @@ func NewAgent(id, name, endpoint string) (*Agent, error) {
 	}, nil
 }
 
-// AgentParams is set of fields for constructing an Agent from an external discovery payload (HTTP or gRPC).
+// AgentParams is set of fields for constructing an Agent from an agent-supplied payload.
 type AgentParams struct {
-	ID       string
-	Name     string
-	Endpoint string
+	ID   string
+	Name string
 
-	UptimeSeconds      int64
-	HeartbeatIntervalS int
-
-	EndpointType int
-	APIVersion   int
+	UptimeSeconds int64
 
 	OS       string
 	Arch     string
@@ -80,21 +70,15 @@ type AgentParams struct {
 	Capabilities []RunnerCapability
 }
 
-// NewAgentFrom constructs an Agent from AgentParams. The ID, endpoint, name,
-// heartbeat interval, metadata and capabilities must pass the agent validation
-// rules (see ValidateAgentID and ValidateAgentEndpoint). OS, Arch and Platform
-// are not refused when they are long: they are cut to 256 bytes, on a rune
-// boundary.
+// NewAgentFrom constructs an Agent from AgentParams. The ID, name, metadata and
+// capabilities must pass the agent validation rules (see ValidateAgentID). OS,
+// Arch and Platform are not refused when they are long: they are cut to 256
+// bytes, on a rune boundary.
 func NewAgentFrom(p AgentParams) (*Agent, error) {
 	if err := ValidateAgentID(p.ID); err != nil {
 		return nil, err
 	}
-
-	epType, err := enum.EndpointTypeFromInt(p.EndpointType)
-	if err != nil {
-		return nil, err
-	}
-	if err = validateAgentParams(p, epType); err != nil {
+	if err := validateAgentParams(p); err != nil {
 		return nil, err
 	}
 
@@ -115,20 +99,16 @@ func NewAgentFrom(p AgentParams) (*Agent, error) {
 		labels:       make(map[string]string),
 		capabilities: caps,
 
-		id:           p.ID,
-		name:         p.Name,
-		endpoint:     p.Endpoint,
-		endpointType: epType,
-		apiVersion:   enum.APIVersionFromInt(p.APIVersion),
-		os:           cutUTF8(p.OS, agentPlatformMaxBytes),
-		arch:         cutUTF8(p.Arch, agentPlatformMaxBytes),
-		platform:     cutUTF8(p.Platform, agentPlatformMaxBytes),
+		id:       p.ID,
+		name:     p.Name,
+		os:       cutUTF8(p.OS, agentPlatformMaxBytes),
+		arch:     cutUTF8(p.Arch, agentPlatformMaxBytes),
+		platform: cutUTF8(p.Platform, agentPlatformMaxBytes),
 
 		uptimeSeconds: p.UptimeSeconds,
 
-		status:            enum.AgentStatusActive,
-		lastSeenAt:        now,
-		heartbeatInterval: time.Duration(p.HeartbeatIntervalS) * time.Second,
+		status:     enum.AgentStatusActive,
+		lastSeenAt: now,
 	}, nil
 }
 
@@ -137,15 +117,6 @@ func (a *Agent) ID() string { return a.id }
 
 // Name returns the agent's name.
 func (a *Agent) Name() string { return a.name }
-
-// Endpoint returns the agent's network address.
-func (a *Agent) Endpoint() string { return a.endpoint }
-
-// EndpointType returns the agent's transport protocol.
-func (a *Agent) EndpointType() enum.EndpointType { return a.endpointType }
-
-// APIVersion returns the agent's API version.
-func (a *Agent) APIVersion() enum.APIVersion { return a.apiVersion }
 
 // UptimeSeconds returns the agent-reported uptime in seconds.
 func (a *Agent) UptimeSeconds() int64 { return a.uptimeSeconds }
@@ -193,9 +164,6 @@ func (a *Agent) Status() enum.AgentStatus { return a.status }
 // LastSeenAt returns the timestamp of the agent's last successful sync.
 func (a *Agent) LastSeenAt() time.Time { return a.lastSeenAt }
 
-// HeartbeatInterval returns the agent-reported heartbeat interval.
-func (a *Agent) HeartbeatInterval() time.Duration { return a.heartbeatInterval }
-
 // MarkStatus transitions the agent's lifecycle status.
 func (a *Agent) MarkStatus(s enum.AgentStatus) {
 	if a.status == s {
@@ -215,14 +183,12 @@ func (a *Agent) ReconnectedSince(status enum.AgentStatus, uptimeSeconds int64) b
 
 // ChangedVisiblySince reports whether this row of the agent differs from an
 // earlier row in a field operators watch and a sync can change: status, name,
-// endpoint, labels or capabilities. The sync time, the uptime and the heartbeat
-// interval move with every sync, so they are no change. With no earlier row,
-// the agent is new, which is a change.
+// labels or capabilities. The sync time and the uptime move with every sync, so
+// they are no change. With no earlier row, the agent is new, which is a change.
 func (a *Agent) ChangedVisiblySince(earlier *Agent) bool {
 	return earlier == nil ||
 		a.status != earlier.status ||
 		a.name != earlier.name ||
-		a.endpoint != earlier.endpoint ||
 		!maps.Equal(a.labels, earlier.labels) ||
 		!slices.EqualFunc(a.capabilities, earlier.capabilities, RunnerCapability.equal)
 }
@@ -237,9 +203,6 @@ func (c RunnerCapability) equal(o RunnerCapability) bool {
 func (a *Agent) SetStatus(s enum.AgentStatus) {
 	a.status = s
 }
-
-// SetHeartbeatInterval sets the agent's heartbeat interval.
-func (a *Agent) SetHeartbeatInterval(d time.Duration) { a.heartbeatInterval = d }
 
 // StaleAt returns the time by which the next heartbeat is expected.
 func (a *Agent) StaleAt() time.Time { return a.staleAt }
@@ -261,12 +224,6 @@ func (a *Agent) SetUpdatedAt(t time.Time) { a.updatedAt = t }
 
 // SetLastSeenAt restores the last-seen timestamp (persistence hook).
 func (a *Agent) SetLastSeenAt(t time.Time) { a.lastSeenAt = t }
-
-// SetEndpointType restores the transport type (persistence hook).
-func (a *Agent) SetEndpointType(e enum.EndpointType) { a.endpointType = e }
-
-// SetAPIVersion restores the API version (persistence hook).
-func (a *Agent) SetAPIVersion(v enum.APIVersion) { a.apiVersion = v }
 
 // SetOS restores the operating system (persistence hook).
 func (a *Agent) SetOS(s string) { a.os = s }
@@ -373,20 +330,16 @@ func (a *Agent) Clone() *Agent {
 		labels:       labels,
 		capabilities: caps,
 
-		id:           a.id,
-		name:         a.name,
-		endpoint:     a.endpoint,
-		endpointType: a.endpointType,
-		apiVersion:   a.apiVersion,
-		os:           a.os,
-		arch:         a.arch,
-		platform:     a.platform,
+		id:       a.id,
+		name:     a.name,
+		os:       a.os,
+		arch:     a.arch,
+		platform: a.platform,
 
 		uptimeSeconds: a.uptimeSeconds,
 
-		status:            a.status,
-		lastSeenAt:        a.lastSeenAt,
-		heartbeatInterval: a.heartbeatInterval,
-		staleAt:           a.staleAt,
+		status:     a.status,
+		lastSeenAt: a.lastSeenAt,
+		staleAt:    a.staleAt,
 	}
 }

@@ -10,8 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/soltiHQ/control-plane/internal/loghub"
-
 	"github.com/rs/zerolog"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
@@ -23,14 +21,12 @@ import (
 	"github.com/soltiHQ/control-plane/internal/config"
 	"github.com/soltiHQ/control-plane/internal/event"
 	"github.com/soltiHQ/control-plane/internal/metrics"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	"github.com/soltiHQ/control-plane/internal/server"
 	"github.com/soltiHQ/control-plane/internal/server/runner/grpcserver"
 	historyrunner "github.com/soltiHQ/control-plane/internal/server/runner/history"
 	"github.com/soltiHQ/control-plane/internal/server/runner/httpserver"
 	"github.com/soltiHQ/control-plane/internal/server/runner/lifecycle"
 	"github.com/soltiHQ/control-plane/internal/server/runner/ops"
-	syncrunner "github.com/soltiHQ/control-plane/internal/server/runner/sync"
 	clustersvc "github.com/soltiHQ/control-plane/internal/service/cluster"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/transport/http/responder"
@@ -93,13 +89,11 @@ type App struct {
 	eventHub   *event.Hub
 	// raftShutdown releases the cluster's resources: a raft node's, or the
 	// database mode's (buildDatabase), each with the lookups of the members'
-	// host names and the gRPC sync forwarder.
+	// host names.
 	raftShutdown func()
-	proxyPool    *proxy.Pool
 	authModel    *kit.Auth
 
 	server        *server.Server
-	logHub        *loghub.Hub
 	ready         *readiness
 	grpcHealth    *grpcHealth
 	shutdownDelay time.Duration
@@ -125,7 +119,7 @@ type App struct {
 // without the administrator's password stops here. The database mode retries
 // its database here, within the startup retry, bounded by ctx too. Returned
 // [App] is ready to [Run]. Caller must call [Shutdown] to release deferred
-// resources (Raft node or database pools, proxy pool, event hub).
+// resources (Raft node or database pools, event hub).
 func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...Option) (*App, error) {
 	o := defaultOptions()
 	for _, opt := range opts {
@@ -152,8 +146,8 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 	var (
 		digests cluster.Digests
 		// clientCAs is the agents' CA bundle that a raft node or a database
-		// replica reads once, for its digests and for the pool of its discovery
-		// listeners (agentListenerTLS).
+		// replica reads once, for its digests and for the pool of its agents'
+		// listener (agentListenerTLS).
 		clientCAs []*x509.Certificate
 	)
 	if elected {
@@ -223,15 +217,14 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		}
 	}
 
-	// TLS: agent-facing listeners (HTTP-discovery, gRPC) get the full server config,
-	// including mTLS when a client CA is set. The human-facing UI gets the SAME cert
-	// but WITHOUT a client-certificate requirement, so enabling mTLS for agents does
-	// not lock browsers (which have no client cert) out of the dashboard. Two client
-	// configs for outbound calls: tls.client's to agents, and tls.client's with
-	// tls.forward's CA and server name over it from a follower to the leader when it
-	// forwards a write. All opt-in (nil = plaintext). A raft node, or a database
-	// replica, builds the agent-facing listeners' pool from the bundle it read for
-	// its digests.
+	// TLS: the agent-facing gRPC listener gets the full server config, including
+	// mTLS when a client CA is set. The human-facing UI gets the SAME cert but
+	// WITHOUT a client-certificate requirement, so enabling mTLS for agents does
+	// not lock browsers (which have no client cert) out of the dashboard. The
+	// client config for outbound calls is tls.client's with tls.forward's CA and
+	// server name over it, from a follower to the leader when it forwards a write.
+	// All opt-in (nil = plaintext). A raft node, or a database replica, builds the
+	// agent-facing listener's pool from the bundle it read for its digests.
 	serverTLS, err := agentListenerTLS(cfg, elected, clientCAs)
 	if err != nil {
 		closeOnError(raftShutdown, eventHub)
@@ -242,7 +235,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
 	}
-	clientTLS, forwardTLS, err := outboundTLS(cfg)
+	_, forwardTLS, err := outboundTLS(cfg)
 	if err != nil {
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
@@ -259,9 +252,6 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		Str("forward_server_name", cfg.TLS.Forward.ServerName).
 		Msg("tls configuration")
 	warnOpenDiscovery(logger, cfg)
-	if elected {
-		warnForwarding(logger, cfg, cfg.Cluster.Backend)
-	}
 
 	// With an elected leader the resolver trusts the hosts of the members too, the
 	// raft configuration's or the database registry's, so the leader believes the
@@ -273,8 +263,6 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		return nil, err
 	}
 	raftShutdown = before(closeHosts, raftShutdown)
-
-	proxyPool := proxy.NewPool(clientTLS, cfg.AgentAuth.Require)
 
 	htmx.Configure(cfg.Triggers)
 
@@ -293,25 +281,14 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		leaderOnly = watchedLeadership{Leadership: leadership, watch: o.leaderWork}
 	}
 
-	lifecycleRunner, err := lifecycle.New(cfg.Lifecycle, logger, store, proxyPool, eventHub, leaderOnly)
+	lifecycleRunner, err := lifecycle.New(cfg.Lifecycle, logger, store, eventHub, leaderOnly)
 	if err != nil {
-		_ = proxyPool.Close()
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
 	}
 
-	syncRunner, err := syncrunner.New(cfg.Sync, logger, store, proxyPool, svc.agent, svc.workload, eventHub, svc.history, leaderOnly)
+	historyRunner, err := historyrunner.New(cfg.History.Collector, logger, svc.history, leaderOnly)
 	if err != nil {
-		_ = proxyPool.Close()
-		closeOnError(raftShutdown, eventHub)
-		return nil, err
-	}
-
-	syncRunner.ObserveTurns(m.SyncTurn)
-
-	historyRunner, err := historyrunner.New(cfg.History.Collector, logger, store, proxyPool, svc.agent, svc.history, leaderOnly)
-	if err != nil {
-		_ = proxyPool.Close()
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
 	}
@@ -322,7 +299,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 	grpcHealth := newGRPCHealth(ready)
 	m.StoreFailed(func() bool { return ready.failure != nil && ready.failure() != nil })
 
-	mainHandler, logHub := buildMainHandler(cfg, logger, svc, authModel, proxyPool, eventHub, leadership, resolver, forwardTLS, m)
+	mainHandler := buildMainHandler(cfg, logger, svc, authModel, eventHub, leadership, resolver, forwardTLS, m)
 	httpCfg := cfg.HTTP
 	httpCfg.TLSConfig = uiServerTLS
 	// The streams end as the UI listener starts to shut down, so that one that
@@ -332,47 +309,20 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		ready.shuttingDown.Store(true)
 		grpcHealth.sync()
 		eventHub.Close()
-		logHub.Close()
 	}
 	httpRunner, err := httpserver.New(httpCfg, logger, mainHandler)
 	if err != nil {
-		logHub.Close()
-		_ = proxyPool.Close()
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
 	}
 
-	// A follower forwards its gRPC discovery syncs to the leader over one client
-	// connection, which closes with the raft node, after the listeners stopped.
-	forwarder := syncForwarder(cfg, leadership, forwardTLS)
-	if forwarder != nil {
-		raftShutdown = before(func() { _ = forwarder.Close() }, raftShutdown)
-	}
-	discoveryHandler, grpcSrv, err := buildDiscoveryListeners(logger, svc.agent, svc.workload, eventHub, leadership, cfg, resolver, serverTLS, forwardTLS, forwarder, m)
-	if err != nil {
-		logHub.Close()
-		_ = proxyPool.Close()
-		closeOnError(raftShutdown, eventHub)
-		return nil, err
-	}
-	discoveryCfg := cfg.HTTPDiscovery
-	discoveryCfg.TLSConfig = serverTLS
-	httpDiscoveryRunner, err := httpserver.New(discoveryCfg, logger, discoveryHandler)
-	if err != nil {
-		logHub.Close()
-		_ = proxyPool.Close()
-		closeOnError(raftShutdown, eventHub)
-		return nil, err
-	}
-
+	grpcSrv := buildGRPCServer(logger, leadership, serverTLS, addrPort(cfg.GRPC.Addr), m)
 	healthpb.RegisterHealthServer(grpcSrv, grpcHealth)
 
 	grpcCfg := cfg.GRPC
 	grpcCfg.OnShutdown = grpcHealth.end
 	grpcRunner, err := grpcserver.New(grpcCfg, logger, grpcSrv)
 	if err != nil {
-		logHub.Close()
-		_ = proxyPool.Close()
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
 	}
@@ -383,14 +333,12 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		Version: buildinfo.Read(),
 	})
 	opsHandler.Handle("GET /metrics", m.Handler())
-	listeners := []listener{httpRunner, httpDiscoveryRunner, grpcRunner}
-	runners := []server.Runner{httpRunner, httpDiscoveryRunner, grpcRunner, lifecycleRunner, syncRunner, historyRunner}
+	listeners := []listener{httpRunner, grpcRunner}
+	runners := []server.Runner{httpRunner, grpcRunner, lifecycleRunner, historyRunner}
 	var opsRunner *httpserver.Runner
 	if cfg.Ops.Enabled() {
 		opsRunner, err = httpserver.New(cfg.Ops.HTTP(), logger, opsHandler)
 		if err != nil {
-			logHub.Close()
-			_ = proxyPool.Close()
 			closeOnError(raftShutdown, eventHub)
 			return nil, err
 		}
@@ -417,8 +365,6 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 	}
 	srv, err := server.New(cfg.Server, logger, runners...)
 	if err != nil {
-		logHub.Close()
-		_ = proxyPool.Close()
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
 	}
@@ -430,9 +376,8 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		cluster:      svc.cluster,
 		eventHub:     eventHub,
 		raftShutdown: raftShutdown,
-		proxyPool:    proxyPool,
 		authModel:    authModel,
-		server:       srv, logHub: logHub, shutdownDone: make(chan struct{}),
+		server:       srv, shutdownDone: make(chan struct{}),
 
 		ready: ready, grpcHealth: grpcHealth, shutdownDelay: cfg.Server.ShutdownDelay, sleep: sleepCtx,
 		listeners: listeners, ui: httpRunner, grpc: grpcRunner, ops: opsRunner, opsHandler: opsHandler,
@@ -524,14 +469,13 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 	}
 }
 
-// Shutdown releases the resources [New] acquired, in this order: the log hub,
-// the proxy pool, the event hub, then a raft node's or a database replica's
-// gRPC sync forwarder, its lookups of the members' host names and the cluster
-// itself: the raft node, or the database mode's ping, events transport,
-// leadership, whose end releases the lease, and pools. Run, which returns
-// first, stopped the leader-only work. Bounded by ctx — if any step (Raft
-// fsync, hub drain, pool close) hangs past the deadline, Shutdown returns and
-// the process exits dirty. The caller logs that case; subsequent calls are
+// Shutdown releases the resources [New] acquired, in this order: the event hub,
+// then a raft node's or a database replica's lookups of the members' host names
+// and the cluster itself: the raft node, or the database mode's ping, events
+// transport, leadership, whose end releases the lease, and pools. Run, which
+// returns first, stopped the leader-only work. Bounded by ctx — if any step
+// (Raft fsync, hub drain, pool close) hangs past the deadline, Shutdown returns
+// and the process exits dirty. The caller logs that case; subsequent calls are
 // no-ops.
 //
 // Returns an error if the deadline elapses before cleanup completes.
@@ -542,12 +486,6 @@ func (a *App) Shutdown(ctx context.Context) error {
 		}
 		go func() {
 			defer close(a.shutdownDone)
-			if a.logHub != nil {
-				a.logHub.Close()
-			}
-			if a.proxyPool != nil {
-				_ = a.proxyPool.Close()
-			}
 			if a.eventHub != nil {
 				a.eventHub.Close()
 			}

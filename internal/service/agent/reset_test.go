@@ -76,8 +76,7 @@ func putCredential(t *testing.T, store storage.Storage, created time.Time) func(
 // later of the generation after the old one and the time of the reset in Unix
 // seconds: a stored credential, which has no generation, counts as generation 0,
 // and one of another secret moves to the current secret. The old token no longer
-// verifies, the new one does and is the one podium presents, and the enrollment
-// time stays.
+// verifies, the new one does, and the enrollment time stays.
 func TestResetCredentialIssuesTheLaterOfTheNextGenerationAndTheTime(t *testing.T) {
 	ctx := context.Background()
 	created := time.Unix(1700000000, 0)
@@ -130,9 +129,6 @@ func TestResetCredentialIssuesTheLaterOfTheNextGenerationAndTheTime(t *testing.T
 			}
 			if err := svc.VerifyOrEnrollToken(ctx, "agent-1", tc.token); err != nil {
 				t.Fatalf("the new token: %v", err)
-			}
-			if token, err := svc.AgentToken(ctx, "agent-1"); err != nil || token != tc.token {
-				t.Fatalf("AgentToken after the reset: %q %v, want the new token", token, err)
 			}
 		})
 	}
@@ -265,9 +261,6 @@ func TestResetAfterAStoredInterludeRevivesNoGeneration(t *testing.T) {
 	if err := withA.VerifyOrEnrollToken(ctx, "agent-1", issued.Token); err != nil {
 		t.Fatalf("the new token: %v", err)
 	}
-	if token, err := withA.AgentToken(ctx, "agent-1"); err != nil || token != issued.Token {
-		t.Fatalf("AgentToken after the interlude: %q %v, want the new token", token, err)
-	}
 }
 
 // Restoring a backup brings the credential back at the generation g it had when
@@ -343,15 +336,11 @@ func TestResetAfterARestoredBackupExceedsEveryGenerationIssued(t *testing.T) {
 	if err := svc.VerifyOrEnrollToken(ctx, "agent-1", issued.Token); err != nil {
 		t.Errorf("the new token: %v", err)
 	}
-	if token, err := svc.AgentToken(ctx, "agent-1"); err != nil || token != issued.Token {
-		t.Errorf("AgentToken after the reset: %q %v, want the new token", token, err)
-	}
 }
 
 // Without a secret a reset stores a new random token of 32 bytes, as lowercase
 // hex, which nothing derives again: the old token no longer verifies, the new
-// one does and is the one podium presents, a second reset issues another, and
-// the enrollment time stays. This holds for a derived credential whose secret
+// one does, a second reset issues another, and the enrollment time stays. This holds for a derived credential whose secret
 // was removed too: the reset gives its agent a way back.
 func TestResetCredentialWithoutSecretStoresARandomToken(t *testing.T) {
 	ctx := context.Background()
@@ -398,9 +387,6 @@ func TestResetCredentialWithoutSecretStoresARandomToken(t *testing.T) {
 			if err := svc.VerifyOrEnrollToken(ctx, "agent-1", first.Token); err != nil {
 				t.Fatalf("the new token: %v", err)
 			}
-			if token, err := svc.AgentToken(ctx, "agent-1"); err != nil || token != first.Token {
-				t.Fatalf("AgentToken after the reset: %q %v, want the new token", token, err)
-			}
 
 			second, err := svc.ResetCredential(ctx, "agent-1")
 			if err != nil || second.Token == first.Token || !hex32.MatchString(second.Token) {
@@ -415,8 +401,8 @@ func TestResetCredentialWithoutSecretStoresARandomToken(t *testing.T) {
 
 // A reset changes nothing and returns no token when there is nothing to reset: an
 // agent without a credential is not found, an empty ID is invalid, agent
-// authentication is off (podium checks and presents no token, so there is no
-// credential to reset), and a credential at the last generation has no next one
+// authentication is off (podium checks no token, so there is no credential to
+// reset), and a credential at the last generation has no next one
 // that would not repeat a token: the generation does not wrap around to 0, the
 // token the agent ID enrolls with.
 func TestResetCredentialRefusals(t *testing.T) {
@@ -520,7 +506,7 @@ func seedAgentWithRollouts(t *testing.T, store storage.Storage) {
 	t.Helper()
 	ctx := context.Background()
 	for _, id := range []string{"agent-1", "agent-2"} {
-		a, err := model.NewAgent(id, "name of "+id, "http://10.0.0.5:8085")
+		a, err := model.NewAgent(id, "name of "+id)
 		if err != nil {
 			t.Fatal(err)
 		}

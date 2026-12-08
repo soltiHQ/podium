@@ -71,7 +71,7 @@ func TestThreeNodesWithNamedIDsElectLeader(t *testing.T) {
 	c.leader(t, 5*time.Second)
 
 	ctx := context.Background()
-	agent, err := model.NewAgent("named-agent", "replicated", "http://agent")
+	agent, err := model.NewAgent("named-agent", "replicated")
 	if err != nil {
 		t.Fatal(err)
 	}

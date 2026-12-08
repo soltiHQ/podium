@@ -3,8 +3,6 @@ package domain
 import "errors"
 
 var (
-	// ErrUnknownEndpointType indicates an unrecognized endpoint type value.
-	ErrUnknownEndpointType = errors.New("unknown endpoint type")
 	// ErrInvalidSubject indicates that a subject is invalid or empty.
 	ErrInvalidSubject = errors.New("subject cannot be empty")
 	// ErrEmptyUserID indicates that user ID is empty.

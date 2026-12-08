@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -17,12 +16,9 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 
-	discoverv1 "github.com/soltiHQ/control-plane/api/gen/solti/discover/v1"
-	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/internal/auth"
 	"github.com/soltiHQ/control-plane/internal/auth/kit"
-	"github.com/soltiHQ/control-plane/internal/auth/ratelimit"
 	"github.com/soltiHQ/control-plane/internal/bootstrap"
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/cluster/database"
@@ -31,9 +27,7 @@ import (
 	"github.com/soltiHQ/control-plane/internal/config"
 	"github.com/soltiHQ/control-plane/internal/event"
 	"github.com/soltiHQ/control-plane/internal/handler"
-	"github.com/soltiHQ/control-plane/internal/loghub"
 	"github.com/soltiHQ/control-plane/internal/metrics"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	raftpkg "github.com/soltiHQ/control-plane/internal/raft"
 	"github.com/soltiHQ/control-plane/internal/server"
 	"github.com/soltiHQ/control-plane/internal/server/runner/base"
@@ -74,7 +68,7 @@ type services struct {
 
 // initServices constructs the domain services. passwordCost is the bcrypt cost
 // of the passwords the credential service stores. agentAuth gives the agent
-// service the enrollment secret that closes discovery to unknown agent IDs and
+// service the enrollment secret that closes enrollment to unknown agent IDs and
 // that derived credentials derive from, and tells it when agent auth is off.
 func initServices(store storage.Storage, authModel *kit.Auth, historyCfg history.Config, agentAuth config.AgentAuthConfig, logger zerolog.Logger, passwordCost int) (services, error) {
 	historySVC, err := history.New(store, historyCfg)
@@ -451,24 +445,23 @@ func logCredentialSweep(logger zerolog.Logger, res agent.CredentialSweep, secret
 // only with a cluster service, which a raft node alone has. m counts and times
 // every request the listener answers, outside the other middleware, and counts
 // the logins and the writes a follower forwards; nil records nothing.
-func buildMainHandler(cfg config.Config, logger zerolog.Logger, svc services, authModel *kit.Auth, proxyPool *proxy.Pool, eventHub *event.Hub, leadership cluster.Leadership, resolver *clientip.Resolver, forwardTLS *tls.Config, m *metrics.Metrics) (http.Handler, *loghub.Hub) {
+func buildMainHandler(cfg config.Config, logger zerolog.Logger, svc services, authModel *kit.Auth, eventHub *event.Hub, leadership cluster.Leadership, resolver *clientip.Resolver, forwardTLS *tls.Config, m *metrics.Metrics) http.Handler {
 	apiOpts := []handler.APIOption{handler.WithCatalog(svc.workload)}
 	if svc.cluster != nil {
 		apiOpts = append(apiOpts, handler.WithCluster(svc.cluster))
 	}
 	var (
-		secure                 = cookieSecure(cfg.Auth.CookieSecure, resolver)
-		logHub                 = buildLogHub(logger, svc.agent, proxyPool, cfg.Streams)
-		streamLimit            = middleware.NewStreamLimiter(cfg.Streams.MaxPerIP, resolver)
-		logAccess, eventAccess = streamChecks(authModel, logger)
-		apiHandler             = handler.NewAPI(logger, svc.user, svc.access, svc.session, svc.credential, svc.agent, svc.spec, svc.history, proxyPool, eventHub, logHub, streamLimit, logAccess, apiOpts...)
-		authMW                 = middleware.Auth(authModel.Verifier, authModel.Session, secure, logger)
-		optAuthMW              = middleware.OptionalAuth(authModel.Verifier, authModel.Session, secure, logger)
-		uiHandler              = handler.NewUI(logger, svc.access, svc.spec, eventHub, resolver, secure)
-		staticHandler          = handler.NewStatic(logger)
-		logMW                  = middleware.Logger(logger)
-		ridMW                  = middleware.RequestID()
-		mux                    = http.NewServeMux()
+		secure        = cookieSecure(cfg.Auth.CookieSecure, resolver)
+		streamLimit   = middleware.NewStreamLimiter(streamsPerIP, resolver)
+		eventAccess   = eventStreamCheck(authModel, logger)
+		apiHandler    = handler.NewAPI(logger, svc.user, svc.access, svc.session, svc.credential, svc.agent, svc.spec, svc.history, eventHub, streamLimit, apiOpts...)
+		authMW        = middleware.Auth(authModel.Verifier, authModel.Session, secure, logger)
+		optAuthMW     = middleware.OptionalAuth(authModel.Verifier, authModel.Session, secure, logger)
+		uiHandler     = handler.NewUI(logger, svc.access, svc.spec, eventHub, resolver, secure)
+		staticHandler = handler.NewStatic(logger)
+		logMW         = middleware.Logger(logger)
+		ridMW         = middleware.RequestID()
+		mux           = http.NewServeMux()
 
 		permMW = route.PermMW(func(p enum.Permission) route.BaseMW {
 			return middleware.RequirePermission(p)
@@ -498,15 +491,18 @@ func buildMainHandler(cfg config.Config, logger zerolog.Logger, svc services, au
 	h = middleware.CORS(cfg.CORS)(h)
 	h = middleware.Recovery(logger)(h)
 	h = m.HTTP("ui")(h)
-	return h, logHub
+	return h
 }
 
-// streamChecks returns the access re-checks of the two long-lived streams, built
-// on the session service Auth uses: the task log stream needs AgentsGet, like
-// its route; the event stream needs authentication only, like its route. Each
+// streamsPerIP caps the concurrent long-lived streams of one client IP: the
+// event stream and the task log streams.
+const streamsPerIP = 10
+
+// eventStreamCheck returns the access re-check of the event stream, built on the
+// session service Auth uses: it needs authentication only, like its route. The
 // stream runs its check every keepalive interval and ends when it fails.
-func streamChecks(authModel *kit.Auth, logger zerolog.Logger) (logs, events func(*http.Request) error) {
-	return middleware.Recheck(authModel.Session, enum.AgentsGet, logger), middleware.Recheck(authModel.Session, "", logger)
+func eventStreamCheck(authModel *kit.Auth, logger zerolog.Logger) func(*http.Request) error {
+	return middleware.Recheck(authModel.Session, "", logger)
 }
 
 // cookieSecure decides whether the auth and device cookies of a response carry
@@ -519,111 +515,20 @@ func cookieSecure(mode string, resolver *clientip.Resolver) func(*http.Request) 
 	}
 }
 
-// warnOpenDiscovery logs who can register agents through the discovery
-// listeners. agent_auth.require authenticates enrolled agents only: the first
-// sync of an unknown agent ID enrolls its token and sets the endpoint podium
-// calls. Besides the network, only an enrollment secret
-// (SOLTI_AGENT_AUTH_ENROLL_SECRET) or client certificates
+// warnOpenDiscovery logs who can register agents through the agents' gRPC
+// listener. agent_auth.require authenticates enrolled agents only: the first
+// request of an unknown agent ID enrolls its token. Besides the network, only an
+// enrollment secret (SOLTI_AGENT_AUTH_ENROLL_SECRET) or client certificates
 // (tls.server.client_ca_file) keep other hosts out of enrollment.
 func warnOpenDiscovery(logger zerolog.Logger, cfg config.Config) {
 	switch {
 	case !cfg.AgentAuth.Require:
-		logger.Warn().Msg("agent authentication disabled: any host that reaches the discovery listeners can register agents")
+		logger.Warn().Msg("agent authentication disabled: any host that reaches the agents' gRPC listener can register agents")
 	case cfg.AgentAuth.EnrollSecret == "" && cfg.TLS.Server.ClientCAFile == "":
 		logger.Warn().
-			Str("http_discovery_addr", cfg.HTTPDiscovery.Addr).
 			Str("grpc_addr", cfg.GRPC.Addr).
-			Msg("agent authentication covers enrolled agents only: the first sync of an unknown agent ID enrolls it and sets the endpoint podium calls, so set SOLTI_AGENT_AUTH_ENROLL_SECRET or tls.server.client_ca_file, or keep the discovery listeners reachable only from agent networks")
+			Msg("agent authentication covers enrolled agents only: the first request of an unknown agent ID enrolls it, so set SOLTI_AGENT_AUTH_ENROLL_SECRET or tls.server.client_ca_file, or keep the agents' gRPC listener reachable only from agent networks")
 	}
-}
-
-// warnForwarding logs, once at the start of a raft node or of a replica of the
-// database mode, backend, what its forwards to the leader lack, one WARN per
-// case; memory forwards nothing and New calls it with an elected leader only. A
-// follower forwards the writes it gets, logins, cookies and tokens included,
-// and the agents' syncs to the leader:
-//   - without tls.server, in plaintext, over HTTP and gRPC alike;
-//   - with agent mTLS on (tls.server.client_ca_file) and no tls.client.cert_file,
-//     without a client certificate, which the leader's discovery listeners
-//     require, so every sync that reaches a follower fails, 502 over HTTP and
-//     "leader unreachable" over gRPC.
-func warnForwarding(logger zerolog.Logger, cfg config.Config, backend cluster.Backend) {
-	if !cfg.TLS.Server.Enabled() {
-		logger.Warn().
-			Msg(string(backend) + " forwarding runs plaintext: without tls.server a follower forwards the writes it gets, logins, cookies and tokens included, and the agents' syncs to the leader over plain HTTP and gRPC; set tls.server on every node, tls.forward.ca_file to the CA of the nodes' server certificates, and tls.forward.server_name to a name every one of them carries when the nodes' addresses change")
-		return
-	}
-	if cfg.TLS.Server.ClientCAFile != "" && cfg.TLS.Client.CertFile == "" {
-		logger.Warn().
-			Msg("agent mTLS is on (tls.server.client_ca_file) and tls.client.cert_file is unset: a follower presents no client certificate when it forwards an agent's sync to the leader, whose discovery listeners require one, so every sync that reaches a follower fails; set tls.client.cert_file and key_file to a certificate the agents' CA signed")
-	}
-}
-
-// buildDiscoveryListeners wires the HTTP and gRPC discovery listeners around one
-// failure limiter and one set of sync buckets: both count agent token failures
-// per (client IP, agent ID) and charge each sync to the bucket of its agent ID,
-// so an agent has one budget of each whichever transport it uses. resolver gives
-// both the client IP; gRPC discovery reads it from x-forwarded-for only with an
-// elected leader, in raft mode and in the database mode, whose leaderships are
-// cluster.Membership and where a follower forwards its syncs to the leader with
-// forwarder, while memory keeps the peer address, as before. m counts and times
-// the calls of both listeners and the outcome of each sync; nil records nothing.
-func buildDiscoveryListeners(logger zerolog.Logger, agentSVC *agent.Service, catalog *workload.Service, eventHub *event.Hub, leadership cluster.Leadership, cfg config.Config, resolver *clientip.Resolver, serverTLS, forwardTLS *tls.Config, forwarder *interceptor.Forwarder, m *metrics.Metrics) (http.Handler, *grpc.Server, error) {
-	if catalog == nil {
-		return nil, nil, errNilCatalog
-	}
-	limiter := kit.NewLimiter(cfg.Auth)
-	syncs := handler.NewSyncBuckets()
-	var grpcClients *clientip.Resolver
-	if _, raft := leadership.(cluster.Membership); raft {
-		grpcClients = resolver
-	}
-	httpHandler, err := buildDiscoveryHandler(logger, agentSVC, catalog, eventHub, leadership, addrPort(cfg.HTTPDiscovery.Addr), limiter, syncs, resolver, cfg.AgentAuth.Require, cfg.TLS.Server.Enabled(), forwardTLS, m)
-	if err != nil {
-		return nil, nil, err
-	}
-	grpcSrv, err := buildGRPCServer(logger, agentSVC, catalog, eventHub, leadership, limiter, syncs, grpcClients, serverTLS, cfg.AgentAuth.Require, addrPort(cfg.GRPC.Addr), forwarder, m)
-	if err != nil {
-		return nil, nil, err
-	}
-	return httpHandler, grpcSrv, nil
-}
-
-// errNilCatalog is a discovery build without the workload catalog: without it
-// the listeners would neither store nor want any schema, quietly, so the build
-// refuses.
-var errNilCatalog = errors.New("app: discovery needs the workload catalog")
-
-// buildDiscoveryHandler wires the HTTP discovery listener. It has no per-IP
-// limit: the handler counts authentication failures per (client IP, agent ID)
-// in limiter, so agents behind one egress IP never block each other, and charges
-// each sync to the bucket of its agent ID in syncs. A follower forwards syncs to
-// the leader with forwardTLS, see [leaderOptions]. m counts and times every
-// request, outside the other middleware, the outcome of every sync, among them
-// the writes that a follower cannot send to a leader and refuses itself, and
-// the syncs a follower forwards.
-func buildDiscoveryHandler(logger zerolog.Logger, agentSVC *agent.Service, catalog *workload.Service, eventHub *event.Hub, leadership cluster.Leadership, httpPort int, limiter *ratelimit.Limiter, syncs *ratelimit.Buckets, resolver *clientip.Resolver, requireAuth bool, targetTLS bool, forwardTLS *tls.Config, m *metrics.Metrics) (http.Handler, error) {
-	if catalog == nil {
-		return nil, errNilCatalog
-	}
-	var (
-		httpDiscovery = handler.NewHTTPDiscovery(logger, agentSVC, eventHub, limiter, syncs, resolver, requireAuth)
-		mux           = http.NewServeMux()
-	)
-	httpDiscovery.UseCatalog(catalog)
-	httpDiscovery.Observe(func(outcome string) { m.Sync(metrics.TransportHTTP, outcome) })
-	mux.HandleFunc("/api/v1/discovery/sync", httpDiscovery.Sync)
-
-	leaderOpts := leaderOptions(httpPort, targetTLS, forwardTLS)
-	leaderOpts.Refused = func() { m.Sync(metrics.TransportHTTP, metrics.SyncUnavailable) }
-	leaderOpts.Forwarded = func() { m.Forwarded(metrics.ServerDiscovery) }
-	h := metrics.Route(mux)
-	h = middleware.Leader(leadership, leaderOpts)(h)
-	h = middleware.Recovery(logger)(h)
-	h = middleware.Logger(logger)(h)
-	h = middleware.RequestID()(h)
-	h = m.HTTP("discovery")(h)
-	return h, nil
 }
 
 // outboundTLS builds the client sides of podium's outbound TLS from cfg: client,
@@ -652,38 +557,6 @@ func leaderOptions(port int, targetTLS bool, forwardTLS *tls.Config) middleware.
 	return middleware.LeaderOptions{ForwardPort: port, TargetTLS: targetTLS, TLSClientConfig: forwardTLS}
 }
 
-// buildLogHub wires the (agent, task) log fanout hub. The OpenFunc resolves
-// the agent, gets its proxy, and opens the underlying StreamTaskLogs — all
-// inside a closure so the hub itself stays decoupled from agent/proxy.
-func buildLogHub(logger zerolog.Logger, agentSVC *agent.Service, proxyPool *proxy.Pool, cfg middleware.StreamsConfig) *loghub.Hub {
-	open := func(ctx context.Context, agentID, taskID, taskUID string) (<-chan *taskv1.StreamTaskLogsResponse, error) {
-		ag, err := agentSVC.Get(ctx, agentID)
-		if err != nil {
-			return nil, err
-		}
-		if ag.Endpoint() == "" {
-			return nil, fmt.Errorf("agent %q has no endpoint", agentID)
-		}
-		token, err := agentSVC.AgentToken(ctx, agentID)
-		if err != nil {
-			return nil, err
-		}
-		p, err := proxyPool.Get(ag.ID(), ag.Endpoint(), ag.EndpointType(), ag.APIVersion(), token)
-		if err != nil {
-			return nil, err
-		}
-		if taskUID != "" {
-			pinned, ok := p.(proxy.TaskLogStreamer)
-			if !ok {
-				return nil, fmt.Errorf("agent proxy cannot pin task UID")
-			}
-			return pinned.StreamTaskLogsForUID(ctx, taskID, taskUID)
-		}
-		return p.StreamTaskLogs(ctx, taskID)
-	}
-	return loghub.NewIdentity(open, loghub.Options{SubscriberBuffer: cfg.SubscriberBuffer, Logger: logger})
-}
-
 // addrPort extracts the port number from a listen address like ":8080" or
 // "0.0.0.0:8080". Returns 0 if the address is malformed.
 func addrPort(addr string) int {
@@ -698,35 +571,23 @@ func addrPort(addr string) int {
 	return n
 }
 
-// buildGRPCServer wires the gRPC discovery listener, which serves on port. Like
-// HTTP discovery, it has no per-IP limit: the Sync handler counts authentication
-// failures per (client IP, agent ID) in limiter, with the client IP that
-// resolver gives (nil: the peer), and charges each sync to the bucket of its
-// agent ID in syncs. On a follower, forwarder sends a Sync to the leader's gRPC
-// listener, at the host of the leader's raft address and port, which every
-// replica is assumed to serve it on; a write it does not forward answers
-// Unavailable with that address in the x-leader hint. m counts and times the
-// calls, first in the chain, and counts the outcome of each sync, and each sync
-// a follower forwards.
-func buildGRPCServer(logger zerolog.Logger, agentSVC *agent.Service, catalog *workload.Service, eventHub *event.Hub, leadership cluster.Leadership, limiter *ratelimit.Limiter, syncs *ratelimit.Buckets, resolver *clientip.Resolver, serverTLS *tls.Config, requireAuth bool, port int, forwarder *interceptor.Forwarder, m *metrics.Metrics) (*grpc.Server, error) {
-	if catalog == nil {
-		return nil, errNilCatalog
-	}
-	// Write methods (must run on leader). Sync is the only agent-facing
-	// mutation; everything else is pure read.
-	writeMethods := map[string]struct{}{
-		discoverv1.DiscoverService_Sync_FullMethodName: {},
-	}
+// buildGRPCServer wires the agents' gRPC listener, which serves on port. It
+// registers no agent service yet; on a follower, a write the leader interceptor
+// does not forward answers Unavailable with the leader's address in the
+// x-leader hint, at the host of the leader's raft address and port, which every
+// replica is assumed to serve it on. m counts and times the calls, first in the
+// chain.
+func buildGRPCServer(logger zerolog.Logger, leadership cluster.Leadership, serverTLS *tls.Config, port int, m *metrics.Metrics) *grpc.Server {
+	// Write methods (must run on leader): none yet, so every call is a read.
+	writeMethods := map[string]struct{}{}
 	isWrite := func(full string) bool { _, ok := writeMethods[full]; return ok }
 	leaderOpts := interceptor.LeaderOptions{
-		IsWrite: isWrite, Port: port, Forwarder: forwarder,
-		Refused:   func() { m.Sync(metrics.TransportGRPC, metrics.SyncUnavailable) },
+		IsWrite: isWrite, Port: port,
 		Forwarded: func() { m.Forwarded(metrics.ServerGRPC) },
 	}
 
 	opts := []grpc.ServerOption{
-		// Same message and header caps as the HTTP sync; bounded streams, pings and idle connections.
-		grpc.MaxRecvMsgSize(handler.MaxSyncBytes),
+		// Bounded headers, streams, pings and idle connections.
 		grpc.MaxHeaderListSize(16 << 10),
 		grpc.MaxConcurrentStreams(256),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second}),
@@ -749,38 +610,7 @@ func buildGRPCServer(logger zerolog.Logger, agentSVC *agent.Service, catalog *wo
 	if serverTLS != nil {
 		opts = append(opts, grpc.Creds(credentials.NewTLS(serverTLS)))
 	}
-
-	var (
-		srv           = grpc.NewServer(opts...)
-		grpcDiscovery = handler.NewGRPCDiscovery(logger, agentSVC, eventHub, limiter, syncs, resolver, requireAuth)
-	)
-	grpcDiscovery.UseCatalog(catalog)
-	grpcDiscovery.Observe(func(outcome string) { m.Sync(metrics.TransportGRPC, outcome) })
-	discoverv1.RegisterDiscoverServiceServer(srv, grpcDiscovery)
-	return srv, nil
-}
-
-// syncForwarder returns the forwarder of a follower's gRPC discovery syncs with
-// an elected leader, in raft mode and in the database mode, nil in memory. It
-// sends a Sync through the generated client, over TLS with forwardTLS, the
-// forward configuration of outboundTLS, when the gRPC listener serves TLS
-// (tls.server), as the HTTP listeners forward their writes. The caller closes it.
-func syncForwarder(cfg config.Config, leadership cluster.Leadership, forwardTLS *tls.Config) *interceptor.Forwarder {
-	if _, raft := leadership.(cluster.Membership); !raft {
-		return nil
-	}
-	return interceptor.NewForwarder(cfg.TLS.Server.Enabled(), forwardTLS, map[string]interceptor.ForwardFunc{
-		discoverv1.DiscoverService_Sync_FullMethodName: forwardSync,
-	})
-}
-
-// forwardSync forwards a Sync with the generated client.
-func forwardSync(ctx context.Context, conn grpc.ClientConnInterface, req any, opts ...grpc.CallOption) (any, error) {
-	in, ok := req.(*discoverv1.SyncRequest)
-	if !ok {
-		return nil, fmt.Errorf("forward sync: the request is a %T", req)
-	}
-	return discoverv1.NewDiscoverServiceClient(conn).Sync(ctx, in, opts...)
+	return grpc.NewServer(opts...)
 }
 
 // clientResolver returns the client IP resolver of cfg, which trusts the

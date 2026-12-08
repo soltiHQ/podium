@@ -21,8 +21,7 @@ func agents5000(b *testing.B) *inmemory.Store {
 	statuses := []enum.AgentStatus{enum.AgentStatusActive, enum.AgentStatusInactive, enum.AgentStatusDisconnected}
 	for i := range 5000 {
 		a, err := model.NewAgentFrom(model.AgentParams{
-			ID: fmt.Sprintf("agent-%05d", i), Name: "agent", Endpoint: "http://10.0.0.1:8085",
-			EndpointType: 2, APIVersion: 1, OS: "linux", Arch: "amd64", Platform: "x86_64-linux",
+			ID: fmt.Sprintf("agent-%05d", i), Name: "agent", OS: "linux", Arch: "amd64", Platform: "x86_64-linux",
 			Metadata: map[string]string{"zone": "a", "rack": "12"},
 		})
 		if err != nil {

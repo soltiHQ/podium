@@ -55,9 +55,6 @@ const (
 	// dbAdminPassword is the administrator password of the tests' replicas,
 	// SOLTI_BOOTSTRAP_ADMIN_PASSWORD.
 	dbAdminPassword = "database-admin-password"
-	// databaseForwardingWarning is the WARN of a replica of the database mode
-	// that forwards in plaintext.
-	databaseForwardingWarning = "database forwarding runs plaintext: without tls.server a follower forwards the writes it gets, logins, cookies and tokens included, and the agents' syncs to the leader over plain HTTP and gRPC; set tls.server on every node, tls.forward.ca_file to the CA of the nodes' server certificates, and tls.forward.server_name to a name every one of them carries when the nodes' addresses change"
 )
 
 // databaseNodes returns one replica of the database mode per host, none
@@ -67,9 +64,9 @@ const (
 // for one, and advertises hosts[i]:0.
 func databaseNodes(t *testing.T, databaseURL string, hosts ...string) []*clusterNode {
 	t.Helper()
-	ports := []string{"0", "0", "0", "0"}
+	ports := []string{"0", "0", "0"}
 	if len(hosts) > 1 {
-		ports = sharedPorts(t, hosts, 4) // HTTP, HTTP discovery, gRPC and ops
+		ports = sharedPorts(t, hosts, 3) // HTTP, gRPC and ops
 	}
 	nodes := make([]*clusterNode, 0, len(hosts))
 	for i, host := range hosts {
@@ -82,9 +79,8 @@ func databaseNodes(t *testing.T, databaseURL string, hosts ...string) []*cluster
 		cfg.Cluster.Database.Lease = dbLease
 		cfg.BootstrapAdminPassword = dbAdminPassword
 		cfg.HTTP.Addr = net.JoinHostPort(host, ports[0])
-		cfg.HTTPDiscovery.Addr = net.JoinHostPort(host, ports[1])
-		cfg.GRPC.Addr = net.JoinHostPort(host, ports[2])
-		cfg.Ops.Addr = net.JoinHostPort(host, ports[3])
+		cfg.GRPC.Addr = net.JoinHostPort(host, ports[1])
+		cfg.Ops.Addr = net.JoinHostPort(host, ports[2])
 		nodes = append(nodes, &clusterNode{id: fmt.Sprintf("db%d", i+1), cfg: cfg, logs: &syncBuffer{}, opts: []Option{withDatabaseTimings(dbTimings)}})
 	}
 	return nodes
@@ -305,9 +301,7 @@ func TestDatabaseModeServes(t *testing.T) {
 // ports: one leads, and a write sent to the other, the creation of a user,
 // lands through the leader, whose access log serves it; the follower counts the
 // forward, and its UI sees the change event, which the database carried: the
-// record of the creation in its hub, and the refresh pulse to its streams. Both
-// replicas, which run without tls.server, warn at start of their plaintext
-// forwarding.
+// record of the creation in its hub, and the refresh pulse to its streams.
 func TestTwoReplicasForwardWrites(t *testing.T) {
 	databaseURL := pgtest.NewDatabase(t)
 	nodes := databaseNodes(t, databaseURL, loopbackIPs(t, 2)...)
@@ -317,11 +311,6 @@ func TestTwoReplicasForwardWrites(t *testing.T) {
 	serving(t, nodes...)
 	leader, followers := databaseLeader(t, nodes)
 	follower := followers[0]
-	for _, n := range nodes {
-		if got := n.logged(t, map[string]any{"level": "warn", "message": databaseForwardingWarning}); len(got) != 1 {
-			t.Fatalf("%s logged the WARN of plaintext forwarding %d times, want once", n.id, len(got))
-		}
-	}
 
 	pulses := follower.app.eventHub.Subscribe(t.Context())
 	token := bearerFor(t, leader.app, leader.cfg, "operator", enum.UsersGet, enum.UsersAdd)
@@ -366,8 +355,7 @@ func TestTwoReplicasForwardWrites(t *testing.T) {
 // podium.test and no IP, as a Deployment's replicas share the Secret of a
 // certificate for their Service: with tls.forward's CA and server name, a write
 // sent to the follower over TLS reaches the leader at its loopback IP, whose
-// certificate the follower checks for podium.test, and lands. Neither replica
-// warns of plaintext forwarding.
+// certificate the follower checks for podium.test, and lands.
 func TestDatabaseReplicasForwardOverTLSByServerName(t *testing.T) {
 	databaseURL := pgtest.NewDatabase(t)
 	ca := newTestCA(t)
@@ -381,11 +369,6 @@ func TestDatabaseReplicasForwardOverTLSByServerName(t *testing.T) {
 	serving(t, nodes...)
 	leader, followers := databaseLeader(t, nodes)
 	follower := followers[0]
-	for _, n := range nodes {
-		if got := n.logged(t, map[string]any{"level": "warn", "message": databaseForwardingWarning}); len(got) != 0 {
-			t.Fatalf("%s warned of plaintext forwarding %d times with tls.server set", n.id, len(got))
-		}
-	}
 
 	pool := x509.NewCertPool()
 	pool.AddCert(ca.cert)

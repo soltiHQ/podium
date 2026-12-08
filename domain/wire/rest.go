@@ -7,7 +7,6 @@ import (
 	restv1 "github.com/soltiHQ/control-plane/api/rest/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 )
 
 // AgentToREST maps a domain Agent to its REST DTO.
@@ -36,13 +35,8 @@ func AgentToREST(a *model.Agent) restv1.Agent {
 		Metadata: a.MetadataAll(),
 		Labels:   a.LabelsAll(),
 
-		Endpoint:     a.Endpoint(),
-		EndpointType: string(a.EndpointType()),
-		APIVersion:   a.APIVersion().String(),
-
-		Status:            a.Status().String(),
-		LastSeenAt:        a.LastSeenAt().Format(time.RFC3339),
-		HeartbeatInterval: int(a.HeartbeatInterval().Seconds()),
+		Status:     a.Status().String(),
+		LastSeenAt: a.LastSeenAt().Format(time.RFC3339),
 	}
 }
 
@@ -115,9 +109,9 @@ func SessionToREST(s *model.Session) restv1.Session {
 	}
 }
 
-// SpecToREST maps a domain Spec to its REST DTO. Attaches the canonical
-// proto-JSON preview via proxy.SpecToProto — used by the UI to show what
-// the agent will actually receive.
+// SpecToREST maps a domain Spec to its REST DTO. Attaches the manifest
+// preview via SpecManifest — used by the UI to show what the agent will
+// actually receive.
 func SpecToREST(ts *model.Spec) restv1.Spec {
 	if ts == nil {
 		return restv1.Spec{}
@@ -149,8 +143,8 @@ func SpecToREST(ts *model.Spec) restv1.Spec {
 	if w := ts.Workload(); !w.IsZero() {
 		out.Workload = &restv1.Workload{APIVersion: w.APIVersion, Kind: w.Kind, SchemaFingerprint: w.SchemaFingerprint, Body: w.Body}
 	}
-	if p, err := proxy.SpecToProto(ts); err == nil {
-		if preview, perr := proxy.CreateSpecWirePreview(p); perr == nil && len(preview) > 0 {
+	if p, err := SpecManifest(ts); err == nil {
+		if preview, perr := CreateSpecWirePreview(p); perr == nil && len(preview) > 0 {
 			out.CreateSpec = json.RawMessage(preview)
 		}
 	}
@@ -186,15 +180,9 @@ func RolloutEntryToREST(ss *model.Rollout) restv1.RolloutEntry {
 	}
 	out := restv1.RolloutEntry{
 		Status:             ss.Status().String(),
-		Intent:             ss.Intent().String(),
 		DesiredGeneration:  ss.DesiredGeneration(),
 		ObservedGeneration: ss.ObservedGeneration(),
-		Attempts:           ss.Attempts(),
 		AgentID:            ss.AgentID(),
-		ActualTaskID:       ss.ActualTaskID(),
-	}
-	if !ss.LastPushedAt().IsZero() {
-		out.LastPushedAt = ss.LastPushedAt().Format(time.RFC3339)
 	}
 	if !ss.LastSyncedAt().IsZero() {
 		out.LastSyncedAt = ss.LastSyncedAt().Format(time.RFC3339)

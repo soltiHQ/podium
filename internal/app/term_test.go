@@ -22,7 +22,6 @@ import (
 	"github.com/soltiHQ/control-plane/internal/bootstrap"
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/config"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	"github.com/soltiHQ/control-plane/internal/server/runner/lifecycle"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"golang.org/x/crypto/bcrypt"
@@ -88,7 +87,7 @@ func clusterNodesOf(t *testing.T, raft []cluster.Config) []*clusterNode {
 			t.Fatal(err)
 		}
 		listen := net.JoinHostPort(host, "0")
-		cfg.HTTP.Addr, cfg.HTTPDiscovery.Addr, cfg.GRPC.Addr, cfg.Ops.Addr = listen, listen, listen, listen
+		cfg.HTTP.Addr, cfg.GRPC.Addr, cfg.Ops.Addr = listen, listen, listen
 		nodes = append(nodes, &clusterNode{id: r.Raft.NodeID, cfg: cfg, logs: &syncBuffer{}})
 	}
 	return nodes
@@ -474,12 +473,11 @@ func TestNewLeaderGivesAgentsAGrace(t *testing.T) {
 	leader, followers := readyLeader(t, nodes)
 
 	ctx := context.Background()
-	agent, err := model.NewAgentFrom(model.AgentParams{ID: "agent-silent", Endpoint: "http://127.0.0.1:1", EndpointType: 2, APIVersion: 1})
+	agent, err := model.NewAgentFrom(model.AgentParams{ID: "agent-silent"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	lastSeen := time.Now().Add(-time.Hour)
-	agent.SetHeartbeatInterval(heartbeat)
 	agent.SetLastSeenAt(lastSeen)
 	agent.SetStaleAt(lastSeen.Add(heartbeat))
 	agent.SetStatus(enum.AgentStatusActive)
@@ -494,12 +492,10 @@ func TestNewLeaderGivesAgentsAGrace(t *testing.T) {
 		waitFor(t, 5*time.Second, n.id+" holds the agent", func() bool { return stored(n) })
 	}
 
-	cfg := lifecycle.Config{TickInterval: 20 * time.Millisecond, DeleteAfter: deleteAfter}
+	cfg := lifecycle.Config{TickInterval: 20 * time.Millisecond, DefaultHeartbeat: heartbeat, DeleteAfter: deleteAfter}
 	runners := map[*raftNode]*lifecycle.Runner{}
 	for _, n := range nodes {
-		pool := proxy.NewPool(nil, false)
-		t.Cleanup(func() { _ = pool.Close() })
-		r, err := lifecycle.New(cfg, zerolog.Nop(), n.store, pool, n.hub, n.leadership)
+		r, err := lifecycle.New(cfg, zerolog.Nop(), n.store, n.hub, n.leadership)
 		if err != nil {
 			t.Fatal(err)
 		}

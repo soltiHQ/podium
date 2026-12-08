@@ -22,12 +22,10 @@ func nowTruncated() time.Time {
 }
 
 func TestAgent_ProtoRoundtrip(t *testing.T) {
-	a, err := model.NewAgent("a1", "agent", "http://a:1")
+	a, err := model.NewAgent("a1", "agent")
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.SetEndpointType(enum.EndpointHTTP)
-	a.SetAPIVersion(enum.APIVersion(1))
 	a.SetOS("linux")
 	a.SetArch("amd64")
 	a.SetStatus(enum.AgentStatusActive)
@@ -49,8 +47,8 @@ func TestAgent_ProtoRoundtrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if back.ID() != a.ID() || back.Name() != a.Name() || back.Endpoint() != a.Endpoint() {
-		t.Fatalf("id/name/endpoint mismatch: %+v", back)
+	if back.ID() != a.ID() || back.Name() != a.Name() {
+		t.Fatalf("id/name mismatch: %+v", back)
 	}
 	if back.OS() != "linux" || back.Arch() != "amd64" {
 		t.Fatalf("os/arch: %s / %s", back.OS(), back.Arch())
@@ -117,16 +115,11 @@ func TestSpec_ProtoRoundtrip(t *testing.T) {
 
 func TestRollout_ProtoRoundtrip(t *testing.T) {
 	r, _ := model.NewRollout("s1", "a1", 5)
-	r.SetIntent(enum.RolloutIntentUpdate)
-	r.SetActualTaskID("task-xyz")
 	r.MarkSynced(5)
 
 	back, err := wire.RolloutFromProto(wire.RolloutToProto(r))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if back.ActualTaskID() != "task-xyz" {
-		t.Fatalf("task id: %s", back.ActualTaskID())
 	}
 	if back.Status() != enum.SyncStatusSynced {
 		t.Fatalf("status: %v", back.Status())
@@ -214,7 +207,7 @@ func TestAgentCredentialFromProtoRefusesMixedKinds(t *testing.T) {
 // TestCommand_ProtoRoundtrip — a multi-op Command marshals + unmarshals
 // without losing op semantics. Belt-and-braces check on the oneof wiring.
 func TestCommand_ProtoRoundtrip(t *testing.T) {
-	a, _ := model.NewAgent("a1", "agent", "http://a")
+	a, _ := model.NewAgent("a1", "agent")
 	cmd := &raftv1.Command{
 		Ops: []*raftv1.Op{
 			{Op: &raftv1.Op_AgentUpsert{AgentUpsert: wire.AgentToProto(a)}},

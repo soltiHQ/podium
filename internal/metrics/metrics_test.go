@@ -191,12 +191,11 @@ func TestMetricsExposition(t *testing.T) {
 
 	m.Sync(TransportHTTP, SyncOK)
 	m.Login(LoginOK)
-	m.SyncTurn(TurnAnswered, 20*time.Millisecond)
 	m.StoreCommit("raft")(2 * time.Millisecond)
 	m.Forwarded(ServerUI)
 
 	store := inmemory.New()
-	a, err := model.NewAgent("agent-1", "agent-1", "http://10.0.0.1:8085")
+	a, err := model.NewAgent("agent-1", "agent-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,8 +215,6 @@ func TestMetricsExposition(t *testing.T) {
 		"podium_logins_total":                  {"counter", "outcome"},
 		"podium_agents":                        {"gauge", "status"},
 		"podium_rollouts":                      {"gauge", "status"},
-		"podium_sync_turns_total":              {"counter", "outcome"},
-		"podium_sync_turn_duration_seconds":    {"histogram", ""},
 		"podium_store_commit_duration_seconds": {"histogram", "backend"},
 		"podium_forwarded_writes_total":        {"counter", "server"},
 	}
@@ -349,7 +346,7 @@ func TestInventoryIsReadAtScrape(t *testing.T) {
 		t.Fatalf("an empty store: active agents %v, %v; want a zero series", v, ok)
 	}
 	for i, st := range []enum.AgentStatus{enum.AgentStatusActive, enum.AgentStatusActive, enum.AgentStatusInactive, enum.AgentStatusDisconnected} {
-		a, err := model.NewAgent(fmt.Sprintf("agent-%d", i), "n", "http://10.0.0.1:8085")
+		a, err := model.NewAgent(fmt.Sprintf("agent-%d", i), "n")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -419,7 +416,6 @@ func TestNilMetricsIsInert(t *testing.T) {
 	var m *Metrics
 	m.Sync(TransportHTTP, SyncOK)
 	m.Login(LoginOK)
-	m.SyncTurn(TurnAnswered, time.Second)
 	m.StoreCommit("raft")(time.Second)
 	m.Inventory(inmemory.New())
 	m.Forwarded(ServerGRPC)

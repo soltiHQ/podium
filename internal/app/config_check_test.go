@@ -168,14 +168,14 @@ func TestMismatchedReplicaLogsError(t *testing.T) {
 }
 
 // Memory digests nothing and checks nothing: New gives the app no cluster
-// service, whose status would give a fingerprint, and Run starts the seven
+// service, whose status would give a fingerprint, and Run starts the five
 // runners of memory, the configuration check not among them.
 func TestMemoryRunsNoConfigCheck(t *testing.T) {
 	logs := &syncBuffer{}
 	cfg := config.Default()
 	cfg.Auth.JWTSecret = strings.Repeat("memory-config-check-secret", 2)
-	cfg.HTTP.Addr, cfg.HTTPDiscovery.Addr, cfg.GRPC.Addr = "127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0"
-	cfg.Ops.Addr = "" // the ops listener is an eighth runner, which this test does not count
+	cfg.HTTP.Addr, cfg.GRPC.Addr = "127.0.0.1:0", "127.0.0.1:0"
+	cfg.Ops.Addr = "" // the ops listener is a sixth runner, which this test does not count
 	a, err := New(context.Background(), cfg, zerolog.New(logs), WithPasswordCost(bcrypt.MinCost))
 	if err != nil {
 		t.Fatal(err)
@@ -197,15 +197,15 @@ func TestMemoryRunsNoConfigCheck(t *testing.T) {
 	})
 	node := &clusterNode{id: "memory", logs: logs}
 	starting := map[string]any{"message": "runner starting"}
-	waitFor(t, 10*time.Second, "the runners of memory start", func() bool { return len(node.logged(t, starting)) >= 7 })
+	waitFor(t, 10*time.Second, "the runners of memory start", func() bool { return len(node.logged(t, starting)) >= 5 })
 	// A deliberate delay, not a wait for a condition: the server starts every
-	// runner at once, so an eighth would log its start within it.
+	// runner at once, so a sixth would log its start within it.
 	time.Sleep(100 * time.Millisecond)
 	var names []string
 	for _, line := range node.logged(t, starting) {
 		names = append(names, fmt.Sprint(line.fields["runner"]))
 	}
-	if len(names) != 7 || slices.Contains(names, configCheck) {
-		t.Fatalf("memory started the runners %v, want seven without %s", names, configCheck)
+	if len(names) != 5 || slices.Contains(names, configCheck) {
+		t.Fatalf("memory started the runners %v, want five without %s", names, configCheck)
 	}
 }

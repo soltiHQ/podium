@@ -28,7 +28,7 @@ func requireNotNil[T any](t *testing.T, v *T) {
 
 func mkAgent(t *testing.T, id string) *model.Agent {
 	t.Helper()
-	a, err := model.NewAgent(id, "agent-"+id, "http://"+id)
+	a, err := model.NewAgent(id, "agent-"+id)
 	requireNoErr(t, err)
 	requireNotNil(t, a)
 	return a

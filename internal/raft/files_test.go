@@ -70,7 +70,7 @@ func TestRaftFilesArePrivate(t *testing.T) {
 		t.Fatalf("open to the group or others after the first start: %v", open)
 	}
 
-	agent, err := model.NewAgent("snapshotted", "kept private", "http://agent")
+	agent, err := model.NewAgent("snapshotted", "kept private")
 	if err != nil {
 		t.Fatal(err)
 	}

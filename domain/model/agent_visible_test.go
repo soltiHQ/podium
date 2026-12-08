@@ -7,10 +7,10 @@ import (
 	"github.com/soltiHQ/control-plane/domain/enum"
 )
 
-// A later row of an agent shows a visible change when its status, name,
-// endpoint, labels or capabilities differ from the earlier row. What a sync
-// moves each time, the time of the sync, the uptime and the heartbeat interval,
-// is no change, and neither are the fields no operator watches a sync change.
+// A later row of an agent shows a visible change when its status, name, labels
+// or capabilities differ from the earlier row. What a sync moves each time, the
+// time of the sync and the uptime, is no change, and neither are the fields no
+// operator watches a sync change.
 func TestAgentChangedVisiblySince(t *testing.T) {
 	runner := func(name, zone string, kinds ...string) RunnerCapability {
 		r := RunnerCapability{Name: name, Labels: map[string]string{"zone": zone}}
@@ -20,7 +20,7 @@ func TestAgentChangedVisiblySince(t *testing.T) {
 		return r
 	}
 	base := func() *Agent {
-		a, err := NewAgent("agent-a", "Agent A", "10.0.0.5:50051")
+		a, err := NewAgent("agent-a", "Agent A")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -37,11 +37,9 @@ func TestAgentChangedVisiblySince(t *testing.T) {
 		{"last seen", func(a *Agent) { a.SetLastSeenAt(a.LastSeenAt().Add(time.Minute)) }, false},
 		{"updated at", func(a *Agent) { a.SetUpdatedAt(a.UpdatedAt().Add(time.Minute)) }, false},
 		{"uptime", func(a *Agent) { a.SetUptimeSeconds(a.UptimeSeconds() + 30) }, false},
-		{"heartbeat interval", func(a *Agent) { a.SetHeartbeatInterval(time.Minute) }, false},
 		{"stale at", func(a *Agent) { a.SetStaleAt(time.Now().Add(time.Hour)) }, false},
 		{"status", func(a *Agent) { a.SetStatus(enum.AgentStatusInactive) }, true},
 		{"name", func(a *Agent) { a.name = "Renamed" }, true},
-		{"endpoint", func(a *Agent) { a.endpoint = "10.0.0.6:50051" }, true},
 		{"label added", func(a *Agent) { a.LabelAdd("zone", "eu") }, true},
 		{"label changed", func(a *Agent) { a.LabelAdd("env", "dev") }, true},
 		{"label deleted", func(a *Agent) { a.LabelDelete("env") }, true},

@@ -232,17 +232,17 @@ func TestBuildAgentFilterMatchesBuilders(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	mk := func(id, name, endpoint string, staleAt time.Time) *model.Agent {
-		a, err := model.NewAgent(id, name, endpoint)
+	mk := func(id, name string, staleAt time.Time) *model.Agent {
+		a, err := model.NewAgent(id, name)
 		requireNoErr(t, err)
 		a.SetStaleAt(staleAt)
 		return a
 	}
 	agents := []*model.Agent{
-		mk("alpha-id", "one", "http://h1", now.Add(-time.Hour)), // matches on ID, stale
-		mk("a2", "Beta-Name", "http://h2", now.Add(time.Hour)),  // matches on name (mixed case), fresh
-		mk("a3", "three", "http://gamma-host", time.Time{}),     // matches on endpoint, zero StaleAt
-		mk("a4", "four", "http://h4", now.Add(-2*time.Hour)),    // matches no query, stale
+		mk("alpha-id", "one", now.Add(-time.Hour)), // matches on ID, stale
+		mk("a2", "Beta-Name", now.Add(time.Hour)),  // matches on name (mixed case), fresh
+		mk("a3", "three", time.Time{}),             // zero StaleAt
+		mk("a4", "four", now.Add(-2*time.Hour)),    // matches no query, stale
 	}
 
 	cases := []struct {
@@ -254,7 +254,6 @@ func TestBuildAgentFilterMatchesBuilders(t *testing.T) {
 		{"empty", storage.AgentQueryCriteria{}, func() *AgentFilter { return NewAgentFilter() }, []string{"alpha-id", "a2", "a3", "a4"}},
 		{"query id", storage.AgentQueryCriteria{Query: "alpha"}, func() *AgentFilter { return NewAgentFilter().Query("alpha") }, []string{"alpha-id"}},
 		{"query name case-insensitive", storage.AgentQueryCriteria{Query: "bETa-nAmE"}, func() *AgentFilter { return NewAgentFilter().Query("bETa-nAmE") }, []string{"a2"}},
-		{"query endpoint", storage.AgentQueryCriteria{Query: "gamma"}, func() *AgentFilter { return NewAgentFilter().Query("gamma") }, []string{"a3"}},
 		{"query no match", storage.AgentQueryCriteria{Query: "zzz"}, func() *AgentFilter { return NewAgentFilter().Query("zzz") }, nil},
 		{"stale bound", storage.AgentQueryCriteria{StaleAtBefore: now}, func() *AgentFilter { return NewAgentFilter().StaleAtBefore(now) }, []string{"alpha-id", "a3", "a4"}},
 		// "e" is in the names of alpha-id, a2 and a3 only: the stale bound drops a2

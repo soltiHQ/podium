@@ -14,8 +14,6 @@ import (
 	"github.com/soltiHQ/control-plane/internal/auth/identity"
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/event"
-	"github.com/soltiHQ/control-plane/internal/loghub"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	"github.com/soltiHQ/control-plane/internal/service"
 	"github.com/soltiHQ/control-plane/internal/service/access"
 	"github.com/soltiHQ/control-plane/internal/service/agent"
@@ -55,11 +53,8 @@ type API struct {
 	specSVC       *spec.Service
 	historySVC    *history.Service
 	userSVC       *user.Service
-	proxyPool     *proxy.Pool
 	hub           *event.Hub
-	logHub        *loghub.Hub
 	streamLimit   *middleware.StreamLimiter
-	logAccess     func(*http.Request) error
 	// clusterSVC serves the cluster routes; nil, as in memory, registers none.
 	clusterSVC *clustersvc.Service
 	// catalogSVC serves the workload type routes; nil registers none.
@@ -85,8 +80,7 @@ func WithCatalog(svc *workload.Service) APIOption {
 	return func(a *API) { a.catalogSVC = svc }
 }
 
-// NewAPI creates a new API handler. logAccess re-checks, for a task log stream
-// that is still open, the access its route required (see AgentTaskLogsStream).
+// NewAPI creates a new API handler.
 func NewAPI(
 	logger zerolog.Logger,
 	userSVC *user.Service,
@@ -96,11 +90,8 @@ func NewAPI(
 	agentSVC *agent.Service,
 	specSVC *spec.Service,
 	historySVC *history.Service,
-	proxyPool *proxy.Pool,
 	hub *event.Hub,
-	logHub *loghub.Hub,
 	streamLimit *middleware.StreamLimiter,
-	logAccess func(*http.Request) error,
 	opts ...APIOption,
 ) *API {
 	if accessSVC == nil {
@@ -124,20 +115,11 @@ func NewAPI(
 	if historySVC == nil {
 		panic(service.ErrNilService)
 	}
-	if proxyPool == nil {
-		panic(proxy.ErrNilPool)
-	}
 	if hub == nil {
 		panic(event.ErrNilHub)
 	}
-	if logHub == nil {
-		panic("handler.NewAPI: nil log hub")
-	}
 	if streamLimit == nil {
 		panic("handler.NewAPI: nil stream limiter")
-	}
-	if logAccess == nil {
-		panic("handler.NewAPI: nil log stream access check")
 	}
 	a := &API{
 		logger: logger.With().Str("handler", "api").Logger(),
@@ -149,11 +131,8 @@ func NewAPI(
 		specSVC:       specSVC,
 		historySVC:    historySVC,
 		userSVC:       userSVC,
-		proxyPool:     proxyPool,
 		hub:           hub,
-		logHub:        logHub,
 		streamLimit:   streamLimit,
-		logAccess:     logAccess,
 	}
 	for _, opt := range opts {
 		opt(a)

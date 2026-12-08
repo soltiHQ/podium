@@ -26,8 +26,6 @@ import (
 
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/config"
-	"github.com/soltiHQ/control-plane/internal/event"
-	"github.com/soltiHQ/control-plane/internal/service/agent"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 	"github.com/soltiHQ/control-plane/internal/transport/tlsconf"
 )
@@ -231,8 +229,7 @@ func TestLeaderForwardingToALeaderNamedByHost(t *testing.T) {
 // certificate when the leader asks for one. So a write reaches a leader whose
 // certificate the cluster CA signed, while a leader with a certificate of
 // another CA, or one that wants a client certificate the follower lacks, gets
-// nothing and the follower answers 502. The main and the discovery listener
-// forward alike.
+// nothing and the follower answers 502.
 func TestLeaderForwardingTrustsClusterCA(t *testing.T) {
 	clusterCA, otherCA := newTestCA(t), newTestCA(t)
 	pool := x509.NewCertPool()
@@ -245,16 +242,6 @@ func TestLeaderForwardingTrustsClusterCA(t *testing.T) {
 	}{
 		{"main", "/api/v1/users", func(c *config.Config) *string { return &c.HTTP.Addr }, func(t *testing.T, cfg config.Config, forwardTLS *tls.Config) http.Handler {
 			return mainHandlerOf(t, cfg, inmemory.New(), zerolog.Nop(), follower{leader: "127.0.0.1:7000"}, forwardTLS)
-		}},
-		{"discovery", "/api/v1/discovery/sync", func(c *config.Config) *string { return &c.HTTPDiscovery.Addr }, func(t *testing.T, cfg config.Config, forwardTLS *tls.Config) http.Handler {
-			hub := event.NewHub(zerolog.Nop())
-			t.Cleanup(hub.Close)
-			h, srv, err := buildDiscoveryListeners(zerolog.Nop(), agent.New(inmemory.New(), zerolog.Nop()), testCatalog(), hub, follower{leader: "127.0.0.1:7000"}, cfg, nil, nil, forwardTLS, nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(srv.Stop)
-			return h
 		}},
 	} {
 		for _, tc := range []struct {
@@ -337,8 +324,7 @@ func TestLeaderForwardingTrustsClusterCA(t *testing.T) {
 // a leader at a pod IP, while the follower answers 502 to a write for a leader
 // whose certificate names another host, for a leader checked for its IP, which
 // such a certificate does not name, and for a leader whose CA only tls.forward
-// holds when tls.forward has no CA. The main and the discovery listener forward
-// alike.
+// holds when tls.forward has no CA.
 func TestLeaderForwardingChecksTLSForward(t *testing.T) {
 	clusterCA, agentsCA := newTestCA(t), newTestCA(t)
 	followerCert, followerKey := clusterCA.issue(t, "podium.test")
@@ -349,16 +335,6 @@ func TestLeaderForwardingChecksTLSForward(t *testing.T) {
 	}{
 		{"main", "/api/v1/users", func(c *config.Config) *string { return &c.HTTP.Addr }, func(t *testing.T, cfg config.Config, forwardTLS *tls.Config) http.Handler {
 			return mainHandlerOf(t, cfg, inmemory.New(), zerolog.Nop(), follower{leader: "127.0.0.1:7000"}, forwardTLS)
-		}},
-		{"discovery", "/api/v1/discovery/sync", func(c *config.Config) *string { return &c.HTTPDiscovery.Addr }, func(t *testing.T, cfg config.Config, forwardTLS *tls.Config) http.Handler {
-			hub := event.NewHub(zerolog.Nop())
-			t.Cleanup(hub.Close)
-			h, srv, err := buildDiscoveryListeners(zerolog.Nop(), agent.New(inmemory.New(), zerolog.Nop()), testCatalog(), hub, follower{leader: "127.0.0.1:7000"}, cfg, nil, nil, forwardTLS, nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(srv.Stop)
-			return h
 		}},
 	} {
 		for _, tc := range []struct {

@@ -43,7 +43,7 @@ func TestBlockedDeployReportsSafePlacementReasonWithoutSuccess(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.advertiseAgent {
-				agent, err := model.NewAgentFrom(model.AgentParams{ID: "private-agent", Name: "Private agent", Endpoint: "http://private-endpoint", EndpointType: 2, APIVersion: 1})
+				agent, err := model.NewAgentFrom(model.AgentParams{ID: "private-agent", Name: "Private agent"})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -75,7 +75,7 @@ func TestBlockedDeployReportsSafePlacementReasonWithoutSuccess(t *testing.T) {
 			if body.Code != 400 || body.Message != tc.message {
 				t.Fatalf("unsafe or generic blocked reason: %+v", body)
 			}
-			for _, private := range []string{"private-agent", "private-wasm-runner", "private-endpoint", "deploy rejected:"} {
+			for _, private := range []string{"private-agent", "private-wasm-runner", "deploy rejected:"} {
 				if strings.Contains(w.Body.String(), private) {
 					t.Fatalf("raw details exposed: %s", w.Body.String())
 				}
@@ -126,7 +126,7 @@ func newDeployFixture(t *testing.T) *deployFixture {
 // agent stores an agent that matches the spec's selector.
 func (f *deployFixture) agent(t *testing.T, id string) {
 	t.Helper()
-	a, err := model.NewAgent(id, id, "http://"+id)
+	a, err := model.NewAgent(id, id)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,12 +1,12 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -17,10 +17,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/metadata"
 
-	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	restv1 "github.com/soltiHQ/control-plane/api/rest/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
@@ -33,6 +30,18 @@ import (
 // resetSecret is the enrollment secret of the tests that reset a credential.
 const resetSecret = "0123456789abcdef0123456789abcdef"
 
+// lockedLogs is a log writer that tests read while the handler writes to it.
+type lockedLogs struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLogs) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
 // text returns what the logger wrote.
 func (l *lockedLogs) text() string {
 	l.mu.Lock()
@@ -40,96 +49,32 @@ func (l *lockedLogs) text() string {
 	return l.buf.String()
 }
 
-// fakeAgent is an agent that podium calls: it answers an empty task listing and
-// keeps the Authorization of every call it gets, and the number of connections
-// it accepted (gRPC).
-type fakeAgent struct {
-	endpoint     string // what it advertises at discovery
-	endpointType string // ENDPOINT_TYPE_HTTP or ENDPOINT_TYPE_GRPC
-
-	mu          sync.Mutex
-	authorized  []string
-	connections int
-}
-
-func (a *fakeAgent) record(authorization string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.authorized = append(a.authorized, authorization)
-}
-
-// calls returns the Authorization of every call so far, in order.
-func (a *fakeAgent) calls() []string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return slices.Clone(a.authorized)
-}
-
-// dials returns how many connections the agent accepted.
-func (a *fakeAgent) dials() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.connections
-}
-
-// syncBody is the heartbeat the agent id sends to the HTTP discovery.
-func (a *fakeAgent) syncBody(id string) string {
-	return `{"id":"` + id + `","endpoint":"` + a.endpoint + `","endpointType":"` + a.endpointType + `","apiVersion":1}`
-}
-
-func newHTTPAgent(t *testing.T) *fakeAgent {
+// responseMessage returns the message of a JSON error response.
+func responseMessage(t *testing.T, res *httptest.ResponseRecorder) string {
 	t.Helper()
-	a := &fakeAgent{endpointType: "ENDPOINT_TYPE_HTTP"}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a.record(r.Header.Get("Authorization"))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, listingJSON(0, 0, ""))
-	}))
-	t.Cleanup(srv.Close)
-	a.endpoint = srv.URL
-	return a
-}
-
-// taskLister answers every ListTasks with an empty page.
-type taskLister struct {
-	taskv1.UnimplementedTaskServiceServer
-	agent *fakeAgent
-}
-
-func (s taskLister) ListTasks(ctx context.Context, _ *taskv1.ListTasksRequest) (*taskv1.ListTasksResponse, error) {
-	md, _ := metadata.FromIncomingContext(ctx)
-	s.agent.record(strings.Join(md.Get("authorization"), ","))
-	return &taskv1.ListTasksResponse{}, nil
-}
-
-// countingListener counts the connections it accepts in the agent.
-type countingListener struct {
-	net.Listener
-	agent *fakeAgent
-}
-
-func (l countingListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err == nil {
-		l.agent.mu.Lock()
-		l.agent.connections++
-		l.agent.mu.Unlock()
+	var body struct {
+		Message string `json:"message"`
 	}
-	return conn, err
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatalf("error response %q is not JSON: %v", res.Body.String(), err)
+	}
+	return body.Message
 }
 
-func newGRPCAgent(t *testing.T) *fakeAgent {
+// enrolled stores agent-1 and enrolls its token with agents, as the agent's first
+// request does.
+func enrolled(t *testing.T, f *apiFixture, agents *agent.Service, token string) {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	ag, err := model.NewAgent("agent-1", "agent-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &fakeAgent{endpointType: "ENDPOINT_TYPE_GRPC", endpoint: lis.Addr().String()}
-	srv := grpc.NewServer()
-	taskv1.RegisterTaskServiceServer(srv, taskLister{agent: a})
-	go func() { _ = srv.Serve(countingListener{Listener: lis, agent: a}) }()
-	t.Cleanup(srv.Stop)
-	return a
+	if err = f.store.UpsertAgent(context.Background(), ag); err != nil {
+		t.Fatal(err)
+	}
+	if err = agents.VerifyOrEnrollToken(context.Background(), "agent-1", token); err != nil {
+		t.Fatalf("enroll agent-1: %v", err)
+	}
 }
 
 // issuedBy sends the reset of agent id and decodes the credential it answers.
@@ -174,99 +119,67 @@ func holdsNoneOf(t *testing.T, what, text string, secrets ...string) {
 	}
 }
 
-// A reset ends the old token in both directions at once: discovery refuses a
-// sync with it, and podium's next call to the agent presents the new token. The
-// token travels in the answer to the reset, and in no event and no log line. The
-// reset closes the pooled gRPC connection too, so the call after it dials afresh.
-func TestResetCredentialRevokesBothDirections(t *testing.T) {
-	for _, transport := range []struct {
-		name  string
-		agent func(*testing.T) *fakeAgent
-	}{{"http", newHTTPAgent}, {"grpc", newGRPCAgent}} {
-		t.Run(transport.name, func(t *testing.T) {
-			var logs lockedLogs
-			logger := zerolog.New(&logs)
-			f := newAPIFixtureLogging(t, nil, logger, agent.WithEnrollSecret(resetSecret))
-			admin := f.user(t, "admin", enum.RoleAdminID)
-			fake := transport.agent(t)
-			discovery := NewHTTPDiscovery(logger, agent.New(f.store, logger, agent.WithEnrollSecret(resetSecret)), f.hub, discoveryLimiter(), NewSyncBuckets(), nil, true)
-			syncWith := func(token string) int { return syncHTTP(discovery, fake.syncBody("agent-1"), token).Code }
-			oldToken := agent.DeriveToken(resetSecret, "agent-1", 0)
+// A reset ends the old token at once: it is refused from then on, and the new
+// one accepted. The token travels in the answer to the reset, and in no event
+// and no log line.
+func TestResetCredentialRevokesTheOldToken(t *testing.T) {
+	var logs lockedLogs
+	logger := zerolog.New(&logs)
+	f := newAPIFixtureLogging(t, nil, logger, agent.WithEnrollSecret(resetSecret))
+	admin := f.user(t, "admin", enum.RoleAdminID)
+	agents := agent.New(f.store, logger, agent.WithEnrollSecret(resetSecret))
+	verify := func(token string) error { return agents.VerifyOrEnrollToken(context.Background(), "agent-1", token) }
+	oldToken := agent.DeriveToken(resetSecret, "agent-1", 0)
+	enrolled(t, f, agents, oldToken)
 
-			if got := syncWith(oldToken); got != http.StatusOK {
-				t.Fatalf("sync with the token the agent enrolled with: %d, want 200", got)
-			}
-			if w := f.do(http.MethodGet, "/api/v1/agents/agent-1/tasks", "", admin); w.Code != http.StatusOK {
-				t.Fatalf("task listing before the reset: %d %s", w.Code, w.Body.String())
-			}
-			if got := fake.calls(); !slices.Equal(got, []string{"Bearer " + oldToken}) {
-				t.Fatalf("the agent saw %q before the reset, want its token", got)
-			}
-			dialed := fake.dials()
-
-			before := time.Now().Unix()
-			issued, raw := issuedBy(t, f, "agent-1", admin)
-			after := time.Now().Unix()
-			if issued.Generation == nil {
-				t.Fatalf("answer %+v, want a generation", issued)
-			}
-			// The agent holds generation 0, so the reset issues the time of the reset in Unix seconds.
-			generation := *issued.Generation
-			if int64(generation) < before || int64(generation) > after {
-				t.Fatalf("generation %d, want the time of the reset, from %d to %d", generation, before, after)
-			}
-			if issued.AgentID != "agent-1" || issued.Token != agent.DeriveToken(resetSecret, "agent-1", generation) {
-				t.Fatalf("answer %+v, want agent-1 and its token at generation %d", issued, generation)
-			}
-			if len(raw) != 3 {
-				t.Fatalf("answer %v, want exactly agent_id, token and generation", raw)
-			}
-
-			if got := syncWith(oldToken); got != http.StatusUnauthorized {
-				t.Fatalf("sync with the old token after the reset: %d, want 401", got)
-			}
-			if got := syncWith(issued.Token); got != http.StatusOK {
-				t.Fatalf("sync with the new token: %d, want 200", got)
-			}
-			if w := f.do(http.MethodGet, "/api/v1/agents/agent-1/tasks", "", admin); w.Code != http.StatusOK {
-				t.Fatalf("task listing after the reset: %d %s", w.Code, w.Body.String())
-			}
-			if got := fake.calls(); !slices.Equal(got, []string{"Bearer " + oldToken, "Bearer " + issued.Token}) {
-				t.Fatalf("the agent saw %q, want the old token, then the new one", got)
-			}
-			if transport.name == "grpc" && fake.dials() != dialed+1 {
-				t.Fatalf("the agent accepted %d connections after the reset, want %d: the pooled one was not closed", fake.dials(), dialed+1)
-			}
-
-			events := recorded(f, event.AgentCredentialReset)
-			if len(events) != 1 || events[0].Payload.ID != "agent-1" || events[0].Payload.By != "admin" {
-				t.Fatalf("events %+v, want one agent_credential_reset of agent-1 by admin", events)
-			}
-			everything := fmt.Sprintf("%+v %+v", f.hub.RecentEvents(event.RingSize), f.hub.RecentIssues(event.RingSize))
-			holdsNoneOf(t, "the events", everything, oldToken, issued.Token, resetSecret)
-			holdsNoneOf(t, "the logs", logs.text(), oldToken, issued.Token, resetSecret)
-		})
+	before := time.Now().Unix()
+	issued, raw := issuedBy(t, f, "agent-1", admin)
+	after := time.Now().Unix()
+	if issued.Generation == nil {
+		t.Fatalf("answer %+v, want a generation", issued)
 	}
+	// The agent holds generation 0, so the reset issues the time of the reset in Unix seconds.
+	generation := *issued.Generation
+	if int64(generation) < before || int64(generation) > after {
+		t.Fatalf("generation %d, want the time of the reset, from %d to %d", generation, before, after)
+	}
+	if issued.AgentID != "agent-1" || issued.Token != agent.DeriveToken(resetSecret, "agent-1", generation) {
+		t.Fatalf("answer %+v, want agent-1 and its token at generation %d", issued, generation)
+	}
+	if len(raw) != 3 {
+		t.Fatalf("answer %v, want exactly agent_id, token and generation", raw)
+	}
+
+	if err := verify(oldToken); !errors.Is(err, agent.ErrUnauthenticated) {
+		t.Fatalf("the old token after the reset: %v, want ErrUnauthenticated", err)
+	}
+	if err := verify(issued.Token); err != nil {
+		t.Fatalf("the new token: %v", err)
+	}
+
+	events := recorded(f, event.AgentCredentialReset)
+	if len(events) != 1 || events[0].Payload.ID != "agent-1" || events[0].Payload.By != "admin" {
+		t.Fatalf("events %+v, want one agent_credential_reset of agent-1 by admin", events)
+	}
+	everything := fmt.Sprintf("%+v %+v", f.hub.RecentEvents(event.RingSize), f.hub.RecentIssues(event.RingSize))
+	holdsNoneOf(t, "the events", everything, oldToken, issued.Token, resetSecret)
+	holdsNoneOf(t, "the logs", logs.text(), oldToken, issued.Token, resetSecret)
 }
 
 // Without an enrollment secret a reset issues a new random token of 32 bytes, as
 // 64 lowercase hex digits, and stores it, because trust on first use stores
-// tokens. The answer has no generation. The old token is refused at the next
-// sync, the new one is accepted and is the one podium presents, and a second
-// reset issues another.
+// tokens. The answer has no generation. The old token is refused from then on,
+// the new one is accepted, and a second reset issues another.
 func TestResetWithoutSecretIssuesRandomToken(t *testing.T) {
 	var logs lockedLogs
 	logger := zerolog.New(&logs)
 	f := newAPIFixtureLogging(t, nil, logger)
 	admin := f.user(t, "admin", enum.RoleAdminID)
-	fake := newHTTPAgent(t)
-	discovery := NewHTTPDiscovery(logger, agent.New(f.store, logger), f.hub, discoveryLimiter(), NewSyncBuckets(), nil, true)
-	syncWith := func(token string) int { return syncHTTP(discovery, fake.syncBody("agent-1"), token).Code }
+	agents := agent.New(f.store, logger)
+	verify := func(token string) error { return agents.VerifyOrEnrollToken(context.Background(), "agent-1", token) }
 
 	const chosen = "token-the-agent-chose"
-	if got := syncWith(chosen); got != http.StatusOK {
-		t.Fatalf("first sync: %d, want 200", got)
-	}
+	enrolled(t, f, agents, chosen)
 	first, raw := issuedBy(t, f, "agent-1", admin)
 	if _, has := raw["generation"]; has || first.Generation != nil {
 		t.Fatalf("answer %v, want no generation for a stored credential", raw)
@@ -279,25 +192,19 @@ func TestResetWithoutSecretIssuesRandomToken(t *testing.T) {
 		t.Fatalf("credential after the reset: %v, want a stored one with the new token", err)
 	}
 
-	if got := syncWith(chosen); got != http.StatusUnauthorized {
-		t.Fatalf("sync with the old token: %d, want 401", got)
+	if err := verify(chosen); !errors.Is(err, agent.ErrUnauthenticated) {
+		t.Fatalf("the old token: %v, want ErrUnauthenticated", err)
 	}
-	if got := syncWith(first.Token); got != http.StatusOK {
-		t.Fatalf("sync with the new token: %d, want 200", got)
-	}
-	if w := f.do(http.MethodGet, "/api/v1/agents/agent-1/tasks", "", admin); w.Code != http.StatusOK {
-		t.Fatalf("task listing: %d %s", w.Code, w.Body.String())
-	}
-	if got := fake.calls(); !slices.Equal(got, []string{"Bearer " + first.Token}) {
-		t.Fatalf("the agent saw %q, want the new token", got)
+	if err := verify(first.Token); err != nil {
+		t.Fatalf("the new token: %v", err)
 	}
 
 	second, _ := issuedBy(t, f, "agent-1", admin)
 	if second.Token == first.Token || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(second.Token) {
 		t.Fatalf("second reset issued %q after %q, want another random token", second.Token, first.Token)
 	}
-	if got := syncWith(first.Token); got != http.StatusUnauthorized {
-		t.Fatalf("sync with the token of the first reset: %d, want 401", got)
+	if err := verify(first.Token); !errors.Is(err, agent.ErrUnauthenticated) {
+		t.Fatalf("the token of the first reset: %v, want ErrUnauthenticated", err)
 	}
 	holdsNoneOf(t, "the logs", logs.text(), chosen, first.Token, second.Token)
 	holdsNoneOf(t, "the events", fmt.Sprintf("%+v", f.hub.RecentEvents(event.RingSize)), chosen, first.Token, second.Token)
@@ -360,7 +267,7 @@ func TestResetRefusals(t *testing.T) {
 	}
 
 	// Agent authentication does not matter to a delete.
-	ag, err := model.NewAgent("agent-1", "agent-1", "http://10.0.0.5:8085")
+	ag, err := model.NewAgent("agent-1", "agent-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,12 +280,12 @@ func TestResetRefusals(t *testing.T) {
 }
 
 // seedDeletable stores agent-2, with a rollout of spec-a, next to the agent-1
-// that discovery registered, with a rollout of spec-a and one of spec-b, a
-// terminal run of each, and the label env=prod on agent-1.
+// that enrolled, with a rollout of spec-a and one of spec-b, a terminal run of
+// each, and the label env=prod on agent-1.
 func seedDeletable(t *testing.T, f *apiFixture) {
 	t.Helper()
 	ctx := context.Background()
-	other, err := model.NewAgent("agent-2", "agent-2", "http://10.0.0.6:8085")
+	other, err := model.NewAgent("agent-2", "agent-2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,29 +339,19 @@ func rolloutsOf(t *testing.T, f *apiFixture, agentID string) []string {
 
 // Deleting an agent removes its row and every rollout of the agent, answers 204
 // with a redirect to the agents page, records agent_removed with the actor, which
-// is no issue, closes the agent's open agent_inactive and agent_disconnected
-// issues as a reconnect does, and closes the pooled connection. The rollouts and
-// the issues of other agents, the credential and the execution history stay. A
-// delete that finds neither a row nor a rollout of the ID is 404, and nothing is
-// recorded for it.
+// is no issue, and closes the agent's open agent_inactive and agent_disconnected
+// issues as a reconnect does. The rollouts and the issues of other agents, the
+// credential and the execution history stay. A delete that finds neither a row
+// nor a rollout of the ID is 404, and nothing is recorded for it.
 func TestDeleteAgentRemovesRowAndRollouts(t *testing.T) {
 	ctx := context.Background()
 	var logs lockedLogs
 	logger := zerolog.New(&logs)
 	f := newAPIFixtureLogging(t, nil, logger, agent.WithEnrollSecret(resetSecret))
 	admin := f.user(t, "admin", enum.RoleAdminID)
-	fake := newGRPCAgent(t)
-	discovery := NewHTTPDiscovery(logger, agent.New(f.store, logger, agent.WithEnrollSecret(resetSecret)), f.hub, discoveryLimiter(), NewSyncBuckets(), nil, true)
-	syncWith := func(token string) int { return syncHTTP(discovery, fake.syncBody("agent-1"), token).Code }
 	token := agent.DeriveToken(resetSecret, "agent-1", 0)
-	if got := syncWith(token); got != http.StatusOK {
-		t.Fatalf("sync: %d, want 200", got)
-	}
+	enrolled(t, f, agent.New(f.store, logger, agent.WithEnrollSecret(resetSecret)), token)
 	seedDeletable(t, f)
-	if w := f.do(http.MethodGet, "/api/v1/agents/agent-1/tasks", "", admin); w.Code != http.StatusOK {
-		t.Fatalf("task listing: %d %s", w.Code, w.Body.String())
-	}
-	dialed := fake.dials()
 	f.hub.Record(event.AgentInactive, event.Payload{ID: "agent-1", Name: "agent-1", By: "lifecycle"})
 	f.hub.Record(event.AgentDisconnected, event.Payload{ID: "agent-1", Name: "agent-1", By: "lifecycle"})
 	f.hub.Record(event.AgentInactive, event.Payload{ID: "agent-2", Name: "agent-2", By: "lifecycle"})
@@ -502,29 +399,14 @@ func TestDeleteAgentRemovesRowAndRollouts(t *testing.T) {
 	}
 	holdsNoneOf(t, "the logs", logs.text(), token, resetSecret)
 
-	// The agent runs on: its next sync registers it again, and the call that
-	// follows dials afresh, as the delete closed the pooled connection.
-	if got := syncWith(token); got != http.StatusOK {
-		t.Fatalf("sync after the delete: %d, want 200", got)
-	}
-	if w = f.do(http.MethodGet, "/api/v1/agents/agent-1/tasks", "", admin); w.Code != http.StatusOK {
-		t.Fatalf("task listing after the delete: %d %s", w.Code, w.Body.String())
-	}
-	if fake.dials() != dialed+1 {
-		t.Fatalf("the agent accepted %d connections after the delete, want %d: the pooled one was not closed", fake.dials(), dialed+1)
-	}
-
 	if w = f.do(http.MethodDelete, "/api/v1/agents/nobody", "", admin); w.Code != http.StatusNotFound {
 		t.Fatalf("delete of an unknown agent: %d %s, want 404", w.Code, w.Body.String())
-	}
-	if w = f.do(http.MethodDelete, "/api/v1/agents/agent-1", "", admin); w.Code != http.StatusNoContent {
-		t.Fatalf("delete of the agent that came back: %d %s, want 204", w.Code, w.Body.String())
 	}
 	if w = f.do(http.MethodDelete, "/api/v1/agents/agent-1", "", admin); w.Code != http.StatusNotFound {
 		t.Fatalf("second delete: %d %s, want 404", w.Code, w.Body.String())
 	}
-	if got := recorded(f, event.AgentRemoved); len(got) != 2 {
-		t.Fatalf("events %+v, want one agent_removed for each of the two deletes that took place", got)
+	if got := recorded(f, event.AgentRemoved); len(got) != 1 {
+		t.Fatalf("events %+v, want one agent_removed for the delete that took place", got)
 	}
 }
 
@@ -575,76 +457,6 @@ func TestDeleteDropsTheRolloutsOfAnAgentWithoutARow(t *testing.T) {
 	}
 }
 
-// An agent that still runs registers again on its next sync with its credential,
-// derived or stored, which the delete kept as it was: it has no labels and no
-// rollouts. Resetting the credential first keeps it out, since its old token is
-// refused: only the new token brings it back.
-func TestDeletedAgentReturnsWithoutRollouts(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		opts  []agent.Option
-		token string
-	}{
-		{"derived credential", []agent.Option{agent.WithEnrollSecret(resetSecret)}, agent.DeriveToken(resetSecret, "agent-1", 0)},
-		{"stored credential", nil, "token-the-agent-chose"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			logger := zerolog.Nop()
-			f := newAPIFixtureLogging(t, nil, logger, tc.opts...)
-			admin := f.user(t, "admin", enum.RoleAdminID)
-			fake := newHTTPAgent(t)
-			discovery := NewHTTPDiscovery(logger, agent.New(f.store, logger, tc.opts...), f.hub, discoveryLimiter(), NewSyncBuckets(), nil, true)
-			syncWith := func(token string) int { return syncHTTP(discovery, fake.syncBody("agent-1"), token).Code }
-			if got := syncWith(tc.token); got != http.StatusOK {
-				t.Fatalf("first sync: %d, want 200", got)
-			}
-			seedDeletable(t, f)
-			before, err := f.store.GetAgentCredential(ctx, "agent-1")
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if w := f.do(http.MethodDelete, "/api/v1/agents/agent-1", "", admin); w.Code != http.StatusNoContent {
-				t.Fatalf("delete: %d %s", w.Code, w.Body.String())
-			}
-			if got := syncWith(tc.token); got != http.StatusOK {
-				t.Fatalf("sync of the deleted agent with its credential: %d, want 200", got)
-			}
-
-			back, err := f.store.GetAgent(ctx, "agent-1")
-			if err != nil {
-				t.Fatalf("agent-1 did not come back: %v", err)
-			}
-			if labels := back.LabelsAll(); len(labels) != 0 {
-				t.Fatalf("the agent that came back has the labels %v, want none", labels)
-			}
-			if got := rolloutsOf(t, f, "agent-1"); len(got) != 0 {
-				t.Fatalf("the agent that came back has the rollouts %v, want none", got)
-			}
-			after, err := f.store.GetAgentCredential(ctx, "agent-1")
-			if err != nil || after.Derived() != before.Derived() || after.Generation() != before.Generation() || after.Token() != before.Token() || !after.UpdatedAt().Equal(before.UpdatedAt()) {
-				t.Fatalf("credential after the agent came back: %v, want it as it was", err)
-			}
-
-			// To keep the agent out: reset its credential first, then delete it.
-			issued, _ := issuedBy(t, f, "agent-1", admin)
-			if w := f.do(http.MethodDelete, "/api/v1/agents/agent-1", "", admin); w.Code != http.StatusNoContent {
-				t.Fatalf("second delete: %d %s", w.Code, w.Body.String())
-			}
-			if got := syncWith(tc.token); got != http.StatusUnauthorized {
-				t.Fatalf("sync with the old token after reset and delete: %d, want 401", got)
-			}
-			if _, err := f.store.GetAgent(ctx, "agent-1"); !errors.Is(err, storage.ErrNotFound) {
-				t.Fatalf("agent-1 came back with its old token: %v", err)
-			}
-			if got := syncWith(issued.Token); got != http.StatusOK {
-				t.Fatalf("sync with the new token: %d, want 200", got)
-			}
-		})
-	}
-}
-
 // Of the built-in roles only Admin may reset a credential or delete an agent,
 // and each of the two permissions opens its own route: agents:reset the reset,
 // agents:delete the delete, and agents:edit neither.
@@ -662,7 +474,7 @@ func TestOnlyAdminMayResetOrDeleteAnAgent(t *testing.T) {
 	seeded := func(t *testing.T) *apiFixture {
 		t.Helper()
 		f := newAPIFixture(t)
-		ag, err := model.NewAgent("agent-1", "agent-1", "http://10.0.0.5:8085")
+		ag, err := model.NewAgent("agent-1", "agent-1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -728,7 +540,7 @@ func TestEventsNameTheActorWithoutADisplayName(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			f := newAPIFixture(t)
-			ag, err := model.NewAgent("agent-1", "agent-1", "http://10.0.0.5:8085")
+			ag, err := model.NewAgent("agent-1", "agent-1")
 			if err != nil {
 				t.Fatal(err)
 			}

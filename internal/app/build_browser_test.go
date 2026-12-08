@@ -268,9 +268,7 @@ func TestSameOriginMutationsAllowed(t *testing.T) {
 	if err := f.store.CreateSession(ctx, bobSession); err != nil {
 		t.Fatal(err)
 	}
-	agentHTTP := httptest.NewServer(http.NotFoundHandler())
-	defer agentHTTP.Close()
-	ag, err := model.NewAgentFrom(model.AgentParams{ID: "agent-1", Name: "agent-1", Endpoint: agentHTTP.URL, EndpointType: 2, APIVersion: 1})
+	ag, err := model.NewAgentFrom(model.AgentParams{ID: "agent-1", Name: "agent-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +313,7 @@ func TestSameOriginMutationsAllowed(t *testing.T) {
 		{"user password", http.MethodPost, "/api/v1/users/user-bob/password", "json", `{"password":"bob-new-password"}`, http.StatusNoContent},
 		{"user delete", http.MethodDelete, "/api/v1/users/user-bob", "htmx", "", http.StatusNoContent},
 		{"agent labels", http.MethodPut, "/api/v1/agents/agent-1/labels", "json", `{"env":"prod"}`, http.StatusNoContent},
-		// The request reaches the agent, which knows no such task.
+		// No task of an agent is known until agents report them.
 		{"task cancel", http.MethodPost, "/api/v1/agents/agent-1/tasks/task-1/cancel", "htmx", "", http.StatusNotFound},
 		{"spec create", http.MethodPost, "/api/v1/specs", "json", `{"name":"New spec","slot":"new-slot","workload":{"api_version":"solti.io/v1","kind":"Container","schema_fingerprint":"` + fp + `","body":{"image":"busybox"}}}`, http.StatusNoContent},
 		{"spec save", http.MethodPut, "/api/v1/specs/spec-1", "json", `{"version":1,"name":"Renamed"}`, http.StatusNoContent},

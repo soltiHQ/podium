@@ -632,7 +632,7 @@ func TestMigrateCommand(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMigrateCommand$")
-	child.Env = append(os.Environ(), childEnv+"="+path, "SOLTI_HTTP_ADDR=127.0.0.1:0", "SOLTI_HTTP_DISCOVERY_ADDR=127.0.0.1:0", "SOLTI_GRPC_ADDR=127.0.0.1:0", "SOLTI_OPS_ADDR=")
+	child.Env = append(os.Environ(), childEnv+"="+path, "SOLTI_HTTP_ADDR=127.0.0.1:0", "SOLTI_GRPC_ADDR=127.0.0.1:0", "SOLTI_OPS_ADDR=")
 	var childOut, childErr bytes.Buffer
 	child.Stdout, child.Stderr = &childOut, &childErr
 	err = child.Run()

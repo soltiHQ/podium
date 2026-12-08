@@ -10,7 +10,7 @@ import (
 
 func TestRunnerCapabilitiesSurviveWireRoundTripAndClone(t *testing.T) {
 	want := []model.RunnerCapability{{Name: "subprocess", Labels: map[string]string{"zone": "eu"}, Workloads: []model.GroupVersionKind{{Group: "solti.io", Version: "v1", Kind: "Subprocess"}, {Group: "chain.solti.io", Version: "v1alpha1", Kind: "Chain"}}}}
-	agent, _ := model.NewAgent("agent", "Agent", "http://127.0.0.1:1234")
+	agent, _ := model.NewAgent("agent", "Agent")
 	agent.SetCapabilities(want)
 	back, err := wire.AgentFromProto(wire.AgentToProto(agent))
 	if err != nil {

@@ -32,12 +32,6 @@ func timeFromUnixNano(ns int64) time.Time {
 	return time.Unix(0, ns)
 }
 
-// timeDurationFromNs is shorthand for time.Duration(int64) used by callers
-// that receive a duration as nanoseconds over the wire.
-func timeDurationFromNs(ns int64) time.Duration {
-	return time.Duration(ns)
-}
-
 // File implements the canonical wire mapping used by Raft replication:
 // model.X  ↔  raftv1.XMsg.
 //
@@ -62,24 +56,20 @@ func AgentToProto(a *model.Agent) *raftv1.AgentMsg {
 		lbl[k] = v
 	}
 	return &raftv1.AgentMsg{
-		Id:                  a.ID(),
-		Name:                a.Name(),
-		Endpoint:            a.Endpoint(),
-		EndpointType:        string(a.EndpointType()),
-		ApiVersion:          uint32(a.APIVersion()),
-		Os:                  a.OS(),
-		Arch:                a.Arch(),
-		Platform:            a.Platform(),
-		UptimeSeconds:       a.UptimeSeconds(),
-		HeartbeatIntervalNs: int64(a.HeartbeatInterval()),
-		Status:              uint32(a.Status()),
-		CreatedAtNs:         timeToUnixNano(a.CreatedAt()),
-		UpdatedAtNs:         timeToUnixNano(a.UpdatedAt()),
-		LastSeenAtNs:        timeToUnixNano(a.LastSeenAt()),
-		StaleAtNs:           timeToUnixNano(a.StaleAt()),
-		Metadata:            md,
-		Labels:              lbl,
-		Capabilities:        CapabilitiesToProto(a.Capabilities()),
+		Id:            a.ID(),
+		Name:          a.Name(),
+		Os:            a.OS(),
+		Arch:          a.Arch(),
+		Platform:      a.Platform(),
+		UptimeSeconds: a.UptimeSeconds(),
+		Status:        uint32(a.Status()),
+		CreatedAtNs:   timeToUnixNano(a.CreatedAt()),
+		UpdatedAtNs:   timeToUnixNano(a.UpdatedAt()),
+		LastSeenAtNs:  timeToUnixNano(a.LastSeenAt()),
+		StaleAtNs:     timeToUnixNano(a.StaleAt()),
+		Metadata:      md,
+		Labels:        lbl,
+		Capabilities:  CapabilitiesToProto(a.Capabilities()),
 	}
 }
 
@@ -88,17 +78,14 @@ func AgentFromProto(p *raftv1.AgentMsg) (*model.Agent, error) {
 	if p == nil {
 		return nil, nil
 	}
-	a, err := model.NewAgent(p.GetId(), p.GetName(), p.GetEndpoint())
+	a, err := model.NewAgent(p.GetId(), p.GetName())
 	if err != nil {
 		return nil, err
 	}
-	a.SetEndpointType(enum.EndpointType(p.GetEndpointType()))
-	a.SetAPIVersion(enum.APIVersion(p.GetApiVersion()))
 	a.SetOS(p.GetOs())
 	a.SetArch(p.GetArch())
 	a.SetPlatform(p.GetPlatform())
 	a.SetUptimeSeconds(p.GetUptimeSeconds())
-	a.SetHeartbeatInterval(timeDurationFromNs(p.GetHeartbeatIntervalNs()))
 	a.SetStatus(enum.AgentStatus(p.GetStatus()))
 	a.SetCreatedAt(timeFromUnixNano(p.GetCreatedAtNs()))
 	a.SetUpdatedAt(timeFromUnixNano(p.GetUpdatedAtNs()))
@@ -516,16 +503,12 @@ func RolloutToProto(r *model.Rollout) *raftv1.RolloutMsg {
 		Id:                 r.ID(),
 		SpecId:             r.SpecID(),
 		AgentId:            r.AgentID(),
-		ActualTaskId:       r.ActualTaskID(),
 		ErrMsg:             r.Error(),
 		DesiredGeneration:  int32(r.DesiredGeneration()),
 		ObservedGeneration: int32(r.ObservedGeneration()),
-		Attempts:           int32(r.Attempts()),
 		Status:             uint32(r.Status()),
-		Intent:             uint32(r.Intent()),
 		CreatedAtNs:        timeToUnixNano(r.CreatedAt()),
 		UpdatedAtNs:        timeToUnixNano(r.UpdatedAt()),
-		LastPushedAtNs:     timeToUnixNano(r.LastPushedAt()),
 		LastSyncedAtNs:     timeToUnixNano(r.LastSyncedAt()),
 	}
 }
@@ -539,10 +522,8 @@ func RolloutFromProto(p *raftv1.RolloutMsg) (*model.Rollout, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.SetActualTaskID(p.GetActualTaskId())
-	r.RestoreState(enum.SyncStatus(p.GetStatus()), enum.RolloutIntent(p.GetIntent()),
-		int(p.GetObservedGeneration()), int(p.GetAttempts()), p.GetErrMsg(),
-		timeFromUnixNano(p.GetLastPushedAtNs()), timeFromUnixNano(p.GetLastSyncedAtNs()))
+	r.RestoreState(enum.SyncStatus(p.GetStatus()), int(p.GetObservedGeneration()), p.GetErrMsg(),
+		timeFromUnixNano(p.GetLastSyncedAtNs()))
 	r.SetCreatedAt(timeFromUnixNano(p.GetCreatedAtNs()))
 	r.SetUpdatedAt(timeFromUnixNano(p.GetUpdatedAtNs()))
 	return r, nil

@@ -26,7 +26,7 @@ func TestRaft_AgentUpsertFlowsThroughFSM(t *testing.T) {
 	p := newSingleNode(t)
 	ctx := context.Background()
 
-	a, err := model.NewAgent("a1", "agent-1", "http://a")
+	a, err := model.NewAgent("a1", "agent-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,8 +46,8 @@ func TestRaft_WithTxBatchFlowsThroughFSM(t *testing.T) {
 	p := newSingleNode(t)
 	ctx := context.Background()
 
-	a1, _ := model.NewAgent("a1", "agent-1", "http://a1")
-	a2, _ := model.NewAgent("a2", "agent-2", "http://a2")
+	a1, _ := model.NewAgent("a1", "agent-1")
+	a2, _ := model.NewAgent("a2", "agent-2")
 
 	err := p.Store().WithTx(ctx, func(tx storage.Storage) error {
 		if err := tx.UpsertAgent(ctx, a1); err != nil {
@@ -70,7 +70,7 @@ func TestRaft_WithTxReadsOwnWrites(t *testing.T) {
 	p := newSingleNode(t)
 	ctx := context.Background()
 
-	a, _ := model.NewAgent("a1", "agent-1", "http://a")
+	a, _ := model.NewAgent("a1", "agent-1")
 	err := p.Store().WithTx(ctx, func(tx storage.Storage) error {
 		if err := tx.UpsertAgent(ctx, a); err != nil {
 			return err
@@ -93,7 +93,7 @@ func TestRaft_WithTxReadsOwnWrites(t *testing.T) {
 func TestRaft_DeleteAgent(t *testing.T) {
 	p := newSingleNode(t)
 	ctx := context.Background()
-	a, _ := model.NewAgent("a1", "agent", "http://a")
+	a, _ := model.NewAgent("a1", "agent")
 	if err := p.Store().UpsertAgent(ctx, a); err != nil {
 		t.Fatal(err)
 	}

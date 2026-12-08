@@ -64,7 +64,7 @@ func agentQuery(filter storage.AgentFilter) (pageQuery[*model.Agent], error) {
 	}
 	q := pageQuery[*model.Agent]{kind: agentKind, where: w}
 	if !f.query.Empty() {
-		q.match = func(a *model.Agent) bool { return f.query.Matches(a.ID(), a.Name(), a.Endpoint()) }
+		q.match = func(a *model.Agent) bool { return f.query.Matches(a.ID(), a.Name()) }
 	}
 	return q, nil
 }

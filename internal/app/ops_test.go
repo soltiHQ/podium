@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -21,7 +20,6 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
-	discoverv1 "github.com/soltiHQ/control-plane/api/gen/solti/discover/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/auth/identity"
@@ -49,7 +47,7 @@ func newApp(t *testing.T, configure func(*config.Config)) (*App, config.Config, 
 	cfg := config.Default()
 	cfg.Auth.JWTSecret = strings.Repeat("ops-listener-test-secret", 2)
 	cfg.Auth = cfg.Auth.WithDefaults()
-	cfg.HTTP.Addr, cfg.HTTPDiscovery.Addr, cfg.GRPC.Addr, cfg.Ops.Addr = "127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0"
+	cfg.HTTP.Addr, cfg.GRPC.Addr, cfg.Ops.Addr = "127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0"
 	if configure != nil {
 		configure(&cfg)
 	}
@@ -350,9 +348,9 @@ func TestOpsListenerDisabledWhenAddrEmpty(t *testing.T) {
 	}
 }
 
-// The gRPC health service reports the overall service and the discovery service
-// as SERVING while the node is ready, and NOT_SERVING when it is not, without
-// authentication: the shutdown, which holds for the delay.
+// The gRPC health service reports the overall service as SERVING while the
+// node is ready, and NOT_SERVING when it is not, without authentication: the
+// shutdown, which holds for the delay.
 func TestGRPCHealthFollowsReadiness(t *testing.T) {
 	var release func()
 	r := startApp(t, func(c *config.Config) { c.Server.ShutdownDelay = time.Hour }, func(a *App) {
@@ -365,7 +363,7 @@ func TestGRPCHealthFollowsReadiness(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 	client := healthpb.NewHealthClient(conn)
-	services := []string{"", discoverv1.DiscoverService_ServiceDesc.ServiceName}
+	services := []string{""}
 	expect := func(want healthpb.HealthCheckResponse_ServingStatus) {
 		t.Helper()
 		for _, service := range services {
@@ -407,46 +405,17 @@ func TestShutdownDelayIsWaitedOut(t *testing.T) {
 }
 
 // A request in flight when the shutdown starts finishes with its answer, while
-// the event stream and a task log stream end as the listeners stop accepting. The
-// slow request is a task listing, which waits on a fake agent.
+// the event stream ends as the listeners stop accepting. The slow request is the
+// creation of a user, which sends its body only once the handler reads it
+// (Expect: 100-continue), and the rest of it after the shutdown started.
 func TestInFlightRequestFinishesAtShutdown(t *testing.T) {
-	var (
-		slowEntered = make(chan struct{})
-		release     = make(chan struct{})
-		slowOnce    sync.Once
-	)
-	agentHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if strings.HasSuffix(req.URL.Path, "/logs") {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			w.(http.Flusher).Flush()
-			<-req.Context().Done()
-			return
-		}
-		slowOnce.Do(func() { close(slowEntered) })
-		select {
-		case <-release:
-		case <-req.Context().Done():
-			return
-		}
-		_, _ = io.WriteString(w, `{"metadata":{"continue":""},"items":[]}`)
-	}))
-	defer agentHTTP.Close()
 	r := startApp(t, nil, nil)
-	ag, err := model.NewAgentFrom(model.AgentParams{ID: "agent-1", Name: "agent-1", Endpoint: agentHTTP.URL, EndpointType: 2, APIVersion: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = r.app.store.UpsertAgent(context.Background(), ag); err != nil {
-		t.Fatal(err)
-	}
-	token := bearerFor(t, r.app, r.cfg, "viewer", enum.AgentsGet)
+	token := bearerFor(t, r.app, r.cfg, "creator", enum.UsersAdd)
 	ui := r.app.ui.Addr
 	waitFor(t, 10*time.Second, "the UI listener binds", func() bool { return ui() != "" })
 	header := http.Header{"Authorization": {"Bearer " + token}, "Accept": {"application/json"}}
 
-	// ends reports when the response of path ends, after its headers arrived.
+	// open reports when the response of path ends, after its headers arrived.
 	open := func(path string) (ended <-chan error) {
 		req, err := http.NewRequest(http.MethodGet, "http://"+ui()+path, nil)
 		if err != nil {
@@ -470,33 +439,55 @@ func TestInFlightRequestFinishesAtShutdown(t *testing.T) {
 		return done
 	}
 	events := open("/api/v1/events/stream")
-	logs := open("/api/v1/agents/agent-1/tasks/task/logs/stream?task_uid=u1")
 
 	type answer struct {
 		status int
 		err    error
 	}
+	body, sent := io.Pipe()
+	req, err := http.NewRequest(http.MethodPost, "http://"+ui()+"/api/v1/users", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = header.Clone()
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Expect", "100-continue")
+	client := &http.Client{Transport: &http.Transport{ExpectContinueTimeout: time.Minute}}
+	defer client.CloseIdleConnections()
 	slow := make(chan answer, 1)
 	go func() {
-		status, _, err := get(ui(), "/api/v1/agents/agent-1/tasks?limit=2", header)
-		slow <- answer{status, err}
+		resp, err := client.Do(req)
+		if err != nil {
+			slow <- answer{0, err}
+			return
+		}
+		_ = resp.Body.Close()
+		slow <- answer{resp.StatusCode, nil}
+	}()
+	// The client reads the body from the pipe only once the server asked for it,
+	// which the server does as the handler reads it.
+	entered := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(sent, `{"subject":`)
+		entered <- err
 	}()
 	select {
-	case <-slowEntered:
+	case err := <-entered:
+		if err != nil {
+			t.Fatal(err)
+		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("the slow request did not reach the agent within 10s")
+		t.Fatal("the slow request did not reach its handler within 10s")
 	}
 
 	r.cancel()
-	for name, ended := range map[string]<-chan error{"event stream": events, "log stream": logs} {
-		select {
-		case err := <-ended:
-			if err != nil {
-				t.Fatalf("the %s ended with %v, want a clean end", name, err)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatalf("the %s did not end within 10s of the shutdown", name)
+	select {
+	case err := <-events:
+		if err != nil {
+			t.Fatalf("the event stream ended with %v, want a clean end", err)
 		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the event stream did not end within 10s of the shutdown")
 	}
 	select {
 	case <-r.done:
@@ -505,11 +496,14 @@ func TestInFlightRequestFinishesAtShutdown(t *testing.T) {
 		t.Fatalf("the slow request ended (%d, %v) before it was released", a.status, a.err)
 	default:
 	}
-	close(release)
+	if _, err := io.WriteString(sent, `"in-flight"}`); err != nil {
+		t.Fatal(err)
+	}
+	_ = sent.Close()
 	select {
 	case a := <-slow:
-		if a.err != nil || a.status != http.StatusOK {
-			t.Fatalf("the request in flight: %d, %v; want 200", a.status, a.err)
+		if a.err != nil || a.status != http.StatusNoContent {
+			t.Fatalf("the request in flight: %d, %v; want 204", a.status, a.err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the request in flight did not finish within 10s of its release")

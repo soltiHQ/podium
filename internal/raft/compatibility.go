@@ -19,7 +19,9 @@ import (
 // writable log handle is rechecked after acquiring its exclusive lock. The checks
 // read what the codecs read, commands and snapshots of versions 3 and 4
 // (overlay.DecodeCommand, snapshot.Unmarshal): a version-2 entry or one of a
-// later version stops the start with the codec's version error.
+// later version stops the start with the codec's version error. The fields of
+// versions 3 and 4 that the schema has since reserved, an agent's endpoint and a
+// rollout's intent among them, are discarded, not refused.
 func preflightLogFile(path string) error {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {

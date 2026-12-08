@@ -109,17 +109,14 @@ var (
 // each string, and reads it back.
 func TestEntityJSONRoundTrip(t *testing.T) {
 	t.Run("agent", func(t *testing.T) {
-		a, err := model.NewAgent("agent"+nul+"a", "edge"+nul+"name", "https://edge"+nul+".example.net:8443")
+		a, err := model.NewAgent("agent"+nul+"a", "edge"+nul+"name")
 		if err != nil {
 			t.Fatal(err)
 		}
-		a.SetEndpointType(enum.EndpointHTTP)
-		a.SetAPIVersion(1)
 		a.SetOS("linux" + nul)
 		a.SetArch("arm64" + nul)
 		a.SetPlatform("ubuntu" + nul)
 		a.SetUptimeSeconds(3600)
-		a.SetHeartbeatInterval(15 * time.Second)
 		a.SetStatus(enum.AgentStatusDisconnected)
 		a.SetMetadata(map[string]string{"host" + nul: "edge" + nul + ".dc1"})
 		a.SetLabels(map[string]string{"env" + nul: "prod" + nul})
@@ -265,9 +262,7 @@ func TestEntityJSONRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.SetActualTaskID("task" + nul)
-		r.RestoreState(enum.SyncStatusFailed, enum.RolloutIntentUpdate, 4, 2, "apply failed"+nul,
-			created.Add(time.Minute), created.Add(2*time.Minute))
+		r.RestoreState(enum.SyncStatusFailed, 4, "apply failed"+nul, created.Add(2*time.Minute))
 		r.SetCreatedAt(created)
 		r.SetUpdatedAt(created.Add(3 * time.Minute))
 		roundTrip(t, rolloutCodec, r)
@@ -295,7 +290,7 @@ func TestEntityJSONRoundTrip(t *testing.T) {
 // config the message cannot represent.
 func TestEntityJSONRefusesWhatItCannotCarry(t *testing.T) {
 	agent := func(t *testing.T, change func(*model.Agent)) *model.Agent {
-		a, err := model.NewAgent("agent-a", "edge", "https://edge.example.net")
+		a, err := model.NewAgent("agent-a", "edge")
 		if err != nil {
 			t.Fatal(err)
 		}

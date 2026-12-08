@@ -11,7 +11,7 @@ import (
 
 func TestRolloutRecoveryPreservesEveryObservedField(t *testing.T) {
 	for _, status := range []enum.SyncStatus{enum.SyncStatusPending, enum.SyncStatusSynced, enum.SyncStatusDrift, enum.SyncStatusFailed, enum.SyncStatusUnknown} {
-		original := &raftv1.RolloutMsg{Id: "rid-spec-agent", SpecId: "spec", AgentId: "agent", ActualTaskId: "resource", DesiredGeneration: 8, ObservedGeneration: 6, Attempts: 4, Status: uint32(status), Intent: uint32(enum.RolloutIntentUninstall), ErrMsg: "last failure", CreatedAtNs: 123456789, UpdatedAtNs: 234567891, LastPushedAtNs: 345678912, LastSyncedAtNs: 456789123}
+		original := &raftv1.RolloutMsg{Id: "rid-spec-agent", SpecId: "spec", AgentId: "agent", DesiredGeneration: 8, ObservedGeneration: 6, Status: uint32(status), ErrMsg: "last failure", CreatedAtNs: 123456789, UpdatedAtNs: 234567891, LastSyncedAtNs: 456789123}
 		restored, err := wire.RolloutFromProto(original)
 		if err != nil {
 			t.Fatal(err)

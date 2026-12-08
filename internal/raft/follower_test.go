@@ -62,7 +62,7 @@ func TestFollowerWriteIsUnavailableWithLeaderHint(t *testing.T) {
 	store := follower.profile.Store()
 	wantLeader := net.JoinHostPort("127.0.0.1", strconv.Itoa(httpPort))
 
-	agent, err := model.NewAgent("a1", "agent-1", "http://a1")
+	agent, err := model.NewAgent("a1", "agent-1")
 	if err != nil {
 		t.Fatal(err)
 	}

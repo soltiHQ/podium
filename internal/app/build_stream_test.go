@@ -20,14 +20,15 @@ import (
 	"github.com/soltiHQ/control-plane/internal/cluster/memory"
 	"github.com/soltiHQ/control-plane/internal/config"
 	"github.com/soltiHQ/control-plane/internal/event"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 	"github.com/soltiHQ/control-plane/internal/transportctx"
 	"golang.org/x/crypto/bcrypt"
 )
 
 // Exercise the composition root, including persisted-session authorization and
-// real HTTP cancellation. Events and task logs must share the same IP budget.
+// real HTTP cancellation. Events and task logs must share the same IP budget,
+// streamsPerIP streams. The task log route answers 404 until agents report
+// tasks, after it took a slot, which it gives back.
 func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -36,8 +37,6 @@ func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 	cfg.Auth.JWTSecret = strings.Repeat("stream-test-only-secret", 2)
 	cfg.Auth.RateAttempts = 1000 // Separate admission pressure from login failures.
 	cfg.Auth = cfg.Auth.WithDefaults()
-	cfg.Streams.MaxPerIP = 2
-	cfg.Streams.SubscriberBuffer = 4
 	store := inmemory.New()
 	authModel := kit.New(store, cfg.Auth, bcrypt.MinCost)
 	svc, err := initServices(store, authModel, cfg.History.Archive, cfg.AgentAuth, logger, bcrypt.MinCost)
@@ -74,32 +73,9 @@ func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 	}
 	allowed := tokenFor("allowed", []string{string(enum.AgentsGet)})
 	noPermission := tokenFor("no-permission", []string{string(enum.SpecsGet)})
-	sourceCanceled := make(chan struct{}, 1)
-	agentHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/apis/solti.io/v1/tasks/task/logs" || r.URL.Query().Get("taskUid") != "original-uid" {
-			http.Error(w, "unexpected task identity", http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-		sourceCanceled <- struct{}{}
-	}))
-	defer agentHTTP.Close()
-	ag, err := model.NewAgentFrom(model.AgentParams{ID: "fixture-agent", Name: "fixture", Endpoint: agentHTTP.URL, EndpointType: 2, APIVersion: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UpsertAgent(ctx, ag); err != nil {
-		t.Fatal(err)
-	}
-	pool := proxy.NewPool(nil, cfg.AgentAuth.Require)
-	defer func() { _ = pool.Close() }()
 	events := event.NewHub(logger)
 	defer events.Close()
-	handler, logs := buildMainHandler(cfg, logger, svc, authModel, pool, events, memory.NewLeadership(), nil, nil, nil)
-	defer logs.Close()
+	handler := buildMainHandler(cfg, logger, svc, authModel, events, memory.NewLeadership(), nil, nil, nil)
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: time.Second}}
@@ -154,57 +130,50 @@ func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 		}
 		return stream
 	}
-	reopen := func(path string) *held {
+	// reopen opens path until its slot is free: it answers status, not 429.
+	reopen := func(path string, status int) *held {
 		t.Helper()
 		deadline := time.Now().Add(time.Second)
 		for {
 			stream := open(path, allowed)
-			if stream.response.StatusCode == http.StatusOK {
+			if stream.response.StatusCode == status {
 				return stream
 			}
 			if stream.response.StatusCode != http.StatusTooManyRequests || time.Now().After(deadline) {
-				t.Fatalf("slot not released: HTTP%d", stream.response.StatusCode)
+				t.Fatalf("slot not released: HTTP%d, want %d", stream.response.StatusCode, status)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	first := expect(eventPath, allowed, 200)
-	second := expect(eventPath, allowed, 200)
+	occupying := make([]*held, 0, streamsPerIP)
+	for range streamsPerIP {
+		occupying = append(occupying, expect(eventPath, allowed, 200))
+	}
 	expect(eventPath, allowed, 429)
 	expect(logPath, allowed, 429)
 	expect(eventPath, "", 401)         // Authentication precedes slot admission.
 	expect(logPath, noPermission, 403) // Log permission precedes slot admission.
+	first := occupying[0]
 	first.cancel()
 	_ = first.response.Body.Close()
-	logStream := reopen(logPath) // One event + one task log now occupy both slots.
+	reopen(logPath, http.StatusNotFound) // The task log stream takes the free slot and gives it back.
+	refilled := reopen(eventPath, http.StatusOK)
 	expect(eventPath, allowed, 429)
 	expect(logPath, allowed, 429)
-	logStream.cancel()
-	_ = logStream.response.Body.Close()
-	select {
-	case <-sourceCanceled:
-	case <-ctx.Done():
-		t.Fatal("last log viewer did not cancel the backing agent stream")
+	refilled.cancel()
+	_ = refilled.response.Body.Close()
+	for _, stream := range occupying[1:] {
+		stream.cancel()
+		_ = stream.response.Body.Close()
 	}
-	third := reopen(eventPath)
-	expect(logPath, allowed, 429)
-	second.cancel()
-	_ = second.response.Body.Close()
-	third.cancel()
-	_ = third.response.Body.Close()
-	fourth := reopen(eventPath)
-	fifth := reopen(eventPath)
-	expect(eventPath, allowed, 429)
-	fourth.cancel()
-	_ = fourth.response.Body.Close()
-	fifth.cancel()
-	_ = fifth.response.Body.Close()
-	t.Log("shared cap2, authenticated/permission ordering, mixed events+logs, backing cancellation, and release/reopen verified")
+	again := reopen(eventPath, http.StatusOK)
+	again.cancel()
+	_ = again.response.Body.Close()
+	t.Log("shared cap, authenticated/permission ordering, mixed events+logs, and release/reopen verified")
 }
 
-// The task log stream re-checks AgentsGet, like its route; the event stream
-// re-checks authentication only, like its route.
-func TestStreamChecksMatchTheirRoutes(t *testing.T) {
+// The event stream re-checks authentication only, like its route.
+func TestEventStreamCheckMatchesItsRoute(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.Default()
 	cfg.Auth.JWTSecret = strings.Repeat("stream-test-only-secret", 2)
@@ -229,18 +198,11 @@ func TestStreamChecksMatchTheirRoutes(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	r = r.WithContext(transportctx.WithIdentity(r.Context(), &identity.Identity{UserID: "viewer", SessionID: "viewer-session"}))
 
-	logs, events := streamChecks(authModel, zerolog.Nop())
+	events := eventStreamCheck(authModel, zerolog.Nop())
 	if err = events(r); err != nil {
 		t.Fatalf("event stream re-check without AgentsGet: %v, want access", err)
 	}
-	if err = logs(r); !errors.Is(err, auth.ErrUnauthorized) {
-		t.Fatalf("log stream re-check without AgentsGet: %v, want %v", err, auth.ErrUnauthorized)
-	}
-	viewer.SetPermissions([]string{string(enum.SpecsGet), string(enum.AgentsGet)})
-	if err = store.UpsertUser(ctx, viewer); err != nil {
-		t.Fatal(err)
-	}
-	if err = logs(r); err != nil {
-		t.Fatalf("log stream re-check with AgentsGet: %v, want access", err)
+	if err = events(httptest.NewRequest(http.MethodGet, "/", nil)); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("event stream re-check without an identity: %v, want %v", err, auth.ErrUnauthorized)
 	}
 }

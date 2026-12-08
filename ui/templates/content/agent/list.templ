@@ -88,12 +88,6 @@ templ Cards(items []*model.Agent) {
 						</div>
 					}
 
-					if a.Endpoint() != "" {
-						<div class="text-xs text-muted-strong">
-							{ a.Endpoint() }
-						</div>
-					}
-
 					<div class="flex items-center gap-1.5 flex-wrap">
 						if a.Platform() != "" {
 							@visual.Badge(a.Platform(), visual.VariantPrimary)

@@ -97,20 +97,20 @@ func agents(t *testing.T, newStore storeFunc) {
 		s, ctx := newStore(t), t.Context()
 		bound := minute(10)
 		for _, r := range []struct {
-			id, name, endpoint string
-			staleAt            time.Time
+			id, name string
+			staleAt  time.Time
 		}{
-			{"agent-kilo", "Lima", "https://mike.zone1.example.net:8443", bound.Add(-time.Nanosecond)},
-			{"agent-oscar", "papa_quebec", "https://romeo.zone1.example.net:8443", bound},
-			{"agent-sierra", "tango 100%", "https://uniform.zone2.example.net:8443", time.Time{}},
-			{"agent-victor", "papaxquebec", "https://whiskey.zone2.example.net:8443", bound.Add(time.Minute)},
-			{"agent-xray", "Ärzte", "https://yankee.zone3.example.net:8443", bound.Add(time.Minute)},
-			{"agent-zulu", `share a\b`, "https://alfa.zone3.example.net:8443", bound.Add(time.Minute)},
+			{"agent-kilo", "Lima zone1", bound.Add(-time.Nanosecond)},
+			{"agent-oscar", "papa_quebec zone1", bound},
+			{"agent-sierra", "tango 100%", time.Time{}},
+			{"agent-victor", "papaxquebec", bound.Add(time.Minute)},
+			{"agent-xray", "Ärzte", bound.Add(time.Minute)},
+			{"agent-zulu", `share a\b`, bound.Add(time.Minute)},
 			// Its name holds a\b without the backslash.
-			{"agent-bravo", "slab", "https://charlie.zone3.example.net:8443", bound.Add(time.Minute)},
+			{"agent-bravo", "slab", bound.Add(time.Minute)},
 		} {
 			p := agentParams(r.id, 0)
-			p.Name, p.Endpoint = r.name, r.endpoint
+			p.Name = r.name
 			a := newAgent(t, p, 0, minute(0))
 			a.SetStaleAt(r.staleAt)
 			must(t, s.UpsertAgent(ctx, a))
@@ -126,7 +126,6 @@ func agents(t *testing.T, newStore storeFunc) {
 			{"empty criteria", storage.AgentQueryCriteria{}, every},
 			{"query on the ID, in another case", storage.AgentQueryCriteria{Query: "KILO"}, []string{"agent-kilo"}},
 			{"query on the name, in another case", storage.AgentQueryCriteria{Query: "lIMA"}, []string{"agent-kilo"}},
-			{"query on the endpoint, in another case", storage.AgentQueryCriteria{Query: "MIKE"}, []string{"agent-kilo"}},
 			{"query matching two rows", storage.AgentQueryCriteria{Query: "zone1"}, []string{"agent-kilo", "agent-oscar"}},
 			// The spec is silent on spaces around a query: the in-memory store trims
 			// them, so a query of spaces alone is no query.
@@ -168,20 +167,17 @@ func listedAgents(ctx context.Context, s storage.Storage, filter storage.AgentFi
 	})
 }
 
-// agentParams is the discovery payload of agent id. Its every field is set from
-// v, so that payloads of two values of v differ in every field; an even v gives
-// an HTTP endpoint, an odd one a gRPC endpoint.
+// agentParams is the agent-supplied payload of agent id. Its every field is set
+// from v, so that payloads of two values of v differ in every field.
 func agentParams(id string, v int) model.AgentParams {
-	p := model.AgentParams{
-		ID:                 id,
-		Name:               fmt.Sprintf("edge %s v%d", id, v),
-		UptimeSeconds:      int64(3600 * (v + 1)),
-		HeartbeatIntervalS: 15 * (v + 1),
-		APIVersion:         1 - v%2, // v1, or unspecified: the only other value
-		OS:                 fmt.Sprintf("linux-%d", v),
-		Arch:               []string{"arm64", "amd64"}[v%2],
-		Platform:           fmt.Sprintf("ubuntu-24.0%d", v),
-		Metadata:           map[string]string{"hostname": fmt.Sprintf("%s.dc%d.example.net", id, v), "kernel": fmt.Sprintf("6.8.%d", v)},
+	return model.AgentParams{
+		ID:            id,
+		Name:          fmt.Sprintf("edge %s v%d", id, v),
+		UptimeSeconds: int64(3600 * (v + 1)),
+		OS:            fmt.Sprintf("linux-%d", v),
+		Arch:          []string{"arm64", "amd64"}[v%2],
+		Platform:      fmt.Sprintf("ubuntu-24.0%d", v),
+		Metadata:      map[string]string{"hostname": fmt.Sprintf("%s.dc%d.example.net", id, v), "kernel": fmt.Sprintf("6.8.%d", v)},
 		Capabilities: []model.RunnerCapability{
 			{
 				Name:      fmt.Sprintf("subprocess-%d", v),
@@ -198,12 +194,6 @@ func agentParams(id string, v int) model.AgentParams {
 			},
 		},
 	}
-	if v%2 == 0 {
-		p.EndpointType, p.Endpoint = 2, fmt.Sprintf("https://%s.example.net:%d/v%d", id, 8443+v, v)
-	} else {
-		p.EndpointType, p.Endpoint = 1, fmt.Sprintf("%s.example.net:%d", id, 9443+v)
-	}
-	return p
 }
 
 // newAgent builds the agent of p and sets the fields discovery does not carry
@@ -238,7 +228,7 @@ func fullAgent(t *testing.T, id string, v int, created time.Time) *model.Agent {
 // minimal rows in contract.go.
 func minimalAgent(t *testing.T, id string, created time.Time) *model.Agent {
 	t.Helper()
-	a, err := model.NewAgent(id, "", "")
+	a, err := model.NewAgent(id, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,16 +249,12 @@ func equalAgent(t *testing.T, what string, got, want *model.Agent) {
 	f := fields{t, what}
 	f.same("ID", got.ID(), want.ID())
 	f.same("Name", got.Name(), want.Name())
-	f.same("Endpoint", got.Endpoint(), want.Endpoint())
-	f.same("EndpointType", got.EndpointType(), want.EndpointType())
-	f.same("APIVersion", got.APIVersion(), want.APIVersion())
 	f.same("UptimeSeconds", got.UptimeSeconds(), want.UptimeSeconds())
 	f.same("OS", got.OS(), want.OS())
 	f.same("Arch", got.Arch(), want.Arch())
 	f.same("Platform", got.Platform(), want.Platform())
 	f.same("Capabilities", got.Capabilities(), want.Capabilities())
 	f.same("Status", got.Status(), want.Status())
-	f.same("HeartbeatInterval", got.HeartbeatInterval(), want.HeartbeatInterval())
 	f.same("MetadataAll", got.MetadataAll(), want.MetadataAll())
 	f.same("LabelsAll", got.LabelsAll(), want.LabelsAll())
 	f.instant("LastSeenAt", got.LastSeenAt(), want.LastSeenAt())

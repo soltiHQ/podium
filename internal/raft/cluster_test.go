@@ -25,7 +25,7 @@ import (
 // testAgent returns an agent whose ID and name are id.
 func testAgent(t *testing.T, id string) *model.Agent {
 	t.Helper()
-	agent, err := model.NewAgent(id, id, "http://agent")
+	agent, err := model.NewAgent(id, id)
 	if err != nil {
 		t.Fatal(err)
 	}

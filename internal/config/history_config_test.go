@@ -10,15 +10,14 @@ import (
 
 func TestLoadHistoryConfigurationAndEnvironmentPrecedence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	body := "history:\n  archive:\n    retention: 48h\n    max_records: 23\n    max_bytes: 4096\n  collector:\n    tick_interval: 2s\n    cycle_timeout: 3s\n    max_concurrency: 1\n    max_agents_per_cycle: 7\n    page_size: 8\n    max_pages: 2\n    max_run_continuations: 11\n"
+	body := "history:\n  archive:\n    retention: 48h\n    max_records: 23\n    max_bytes: 4096\n  collector:\n    tick_interval: 2s\n"
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("CONFIG_PATH", path)
 	t.Setenv("SOLTI_AUTH_JWT_SECRET", strings.Repeat("x", 32))
 	t.Setenv("SOLTI_HISTORY_ARCHIVE_MAX_RECORDS", "31")
-	t.Setenv("SOLTI_HISTORY_COLLECTOR_PAGE_SIZE", "9")
-	t.Setenv("SOLTI_HISTORY_COLLECTOR_MAX_RUN_CONTINUATIONS", "13")
+	t.Setenv("SOLTI_HISTORY_COLLECTOR_TICK_INTERVAL", "3s")
 	cfg, err := load("")
 	if err != nil {
 		t.Fatal(err)
@@ -27,7 +26,7 @@ func TestLoadHistoryConfigurationAndEnvironmentPrecedence(t *testing.T) {
 		t.Fatalf("archive configuration did not preserve YAML and ENV priority: %+v", cfg.History.Archive)
 	}
 	collector := cfg.History.Collector
-	if collector.TickInterval != 2*time.Second || collector.CycleTimeout != 3*time.Second || collector.MaxConcurrency != 1 || collector.MaxAgentsPerCycle != 7 || collector.PageSize != 9 || collector.MaxPages != 2 || collector.MaxRunContinuations != 13 {
+	if collector.TickInterval != 3*time.Second {
 		t.Fatalf("collector configuration did not preserve YAML and ENV priority: %+v", collector)
 	}
 }
@@ -37,9 +36,7 @@ func TestLoadRejectsInvalidArchiveAndCollectorBudgets(t *testing.T) {
 		{"retention", "SOLTI_HISTORY_ARCHIVE_RETENTION", "-1s", "config.history.archive"},
 		{"record budget", "SOLTI_HISTORY_ARCHIVE_MAX_RECORDS", "-1", "config.history.archive"},
 		{"payload budget", "SOLTI_HISTORY_ARCHIVE_MAX_BYTES", "-1", "config.history.archive"},
-		{"concurrency", "SOLTI_HISTORY_COLLECTOR_MAX_CONCURRENCY", "33", "config.history.collector"},
-		{"page budget", "SOLTI_HISTORY_COLLECTOR_MAX_PAGES", "65", "config.history.collector"},
-		{"continuation budget", "SOLTI_HISTORY_COLLECTOR_MAX_RUN_CONTINUATIONS", "10001", "config.history.collector"},
+		{"tick interval", "SOLTI_HISTORY_COLLECTOR_TICK_INTERVAL", "-1s", "config.history.collector"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CONFIG_PATH", "")

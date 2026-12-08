@@ -258,7 +258,7 @@ func TestRaftLogsGoThroughTheNodeLogger(t *testing.T) {
 		n.start(t, c.discovery(t))
 	}
 	leader := c.leader(t, 10*time.Second)
-	agent, err := model.NewAgent("a1", "agent", "http://agent")
+	agent, err := model.NewAgent("a1", "agent")
 	if err != nil {
 		t.Fatal(err)
 	}

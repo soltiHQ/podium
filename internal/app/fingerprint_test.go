@@ -258,7 +258,7 @@ func TestUnreadableAgentCABundleFailsTheStart(t *testing.T) {
 			node.Cluster = raft
 			node.Auth.JWTSecret = cfg.Auth.JWTSecret
 			node.TLS.Server = cfg.TLS.Server
-			node.HTTP.Addr, node.HTTPDiscovery.Addr, node.GRPC.Addr = "127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0"
+			node.HTTP.Addr, node.GRPC.Addr = "127.0.0.1:0", "127.0.0.1:0"
 			if _, err := New(t.Context(), node, zerolog.Nop()); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("New() of a raft node = %v, want an error saying %q", err, tc.want)
 			}

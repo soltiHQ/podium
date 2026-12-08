@@ -23,7 +23,7 @@ func TestPlacementMatchesDeployBeyond500AndUsesAllLabelUnion(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 503; i++ {
-		a, _ := model.NewAgent(fmt.Sprintf("match-%04d", i), "matching", "http://matching")
+		a, _ := model.NewAgent(fmt.Sprintf("match-%04d", i), "matching")
 		a.LabelAdd("env", "prod")
 		a.LabelAdd("team", "ops")
 		a.SetCapabilities([]model.RunnerCapability{containerRunner("runner", testFingerprint(t))})
@@ -31,7 +31,7 @@ func TestPlacementMatchesDeployBeyond500AndUsesAllLabelUnion(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	partial, _ := model.NewAgent("partial", "partial", "http://partial")
+	partial, _ := model.NewAgent("partial", "partial")
 	partial.LabelAdd("env", "prod")
 	partial.SetCapabilities([]model.RunnerCapability{containerRunner("runner", testFingerprint(t))})
 	if err := store.UpsertAgent(ctx, partial); err != nil {
@@ -75,7 +75,7 @@ func TestPlacementPreservesRunnerRegistrationOrderAndObservedLiveness(t *testing
 	ts.SetTargets([]string{"agent", "agent"})
 	ts.SetTargetLabels(map[string]string{"env": "prod"})
 	ts.SetRunnerLabels(map[string]string{"zone": "a"})
-	a, _ := model.NewAgent("agent", "agent name", "http://agent")
+	a, _ := model.NewAgent("agent", "agent name")
 	a.LabelAdd("env", "prod")
 	a.SetStatus(enum.AgentStatusInactive)
 	a.SetLastSeenAt(now.Add(-time.Minute))
@@ -119,7 +119,7 @@ func TestPlacementReevaluatesMetadataAndEmptyTargetsDrain(t *testing.T) {
 	if _, err := svc.Upsert(ctx, ts, ts.Version()); err != nil {
 		t.Fatal(err)
 	}
-	a, _ := model.NewAgent("changing", "changing", "http://changing")
+	a, _ := model.NewAgent("changing", "changing")
 	a.LabelAdd("env", "prod")
 	a.SetCapabilities([]model.RunnerCapability{containerRunner("runner", testFingerprint(t))})
 	if err := store.UpsertAgent(ctx, a); err != nil {
@@ -144,7 +144,7 @@ func TestPlacementReevaluatesMetadataAndEmptyTargetsDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	rollouts, _ := svc.RolloutsBySpec(ctx, ts.ID())
-	if len(rollouts) != 1 || rollouts[0].Intent() != enum.RolloutIntentUninstall {
+	if len(rollouts) != 0 {
 		t.Fatal("empty placement/deployment policy drifted")
 	}
 }

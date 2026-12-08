@@ -54,24 +54,9 @@ const (
 	LoginLimited = "limited"
 )
 
-// The values of the outcome label of podium_sync_turns_total: how an agent's turn
-// of the sync runner ended.
-const (
-	// TurnAnswered is a turn in which the agent answered a call.
-	TurnAnswered = "answered"
-	// TurnUnanswered is a turn in which a call got no answer.
-	TurnUnanswered = "unanswered"
-	// TurnLocal is a turn that needed no call to the agent.
-	TurnLocal = "local"
-)
-
 // commitBuckets are the buckets of podium_store_commit_duration_seconds, from
 // 0.5 ms to 1 s: a commit syncs a disk, or a quorum.
 var commitBuckets = []float64{.0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1}
-
-// turnBuckets are the buckets of podium_sync_turn_duration_seconds: a turn makes
-// calls to an agent, each within the push timeout.
-var turnBuckets = []float64{.01, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60}
 
 // Metrics is the registry of podium and the instruments that record into it.
 type Metrics struct {
@@ -83,8 +68,6 @@ type Metrics struct {
 	grpcDuration *prometheus.HistogramVec
 	syncs        *prometheus.CounterVec
 	logins       *prometheus.CounterVec
-	turns        *prometheus.CounterVec
-	turnDuration prometheus.Histogram
 	storeCommit  *prometheus.HistogramVec
 	forwarded    *prometheus.CounterVec
 	// renewals and losses are the database mode's, registered by Database.
@@ -122,15 +105,6 @@ func New(info buildinfo.Info) *Metrics {
 			Name: "podium_logins_total",
 			Help: "UI login attempts by outcome.",
 		}, []string{"outcome"}),
-		turns: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "podium_sync_turns_total",
-			Help: "Agent turns of the rollout sync runner, on the leader, by outcome.",
-		}, []string{"outcome"}),
-		turnDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
-			Name:    "podium_sync_turn_duration_seconds",
-			Help:    "Duration of an agent turn of the rollout sync runner, on the leader.",
-			Buckets: turnBuckets,
-		}),
 		storeCommit: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "podium_store_commit_duration_seconds",
 			Help:    "Duration of a store commit by backend: the raft apply on the leader.",
@@ -164,7 +138,7 @@ func New(info buildinfo.Info) *Metrics {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		build,
 		m.httpRequests, m.httpDuration, m.grpcRequests, m.grpcDuration,
-		m.syncs, m.logins, m.turns, m.turnDuration, m.storeCommit, m.forwarded,
+		m.syncs, m.logins, m.storeCommit, m.forwarded,
 	)
 	// The series that are known in advance exist from the start, at zero, so that
 	// a rate over them has a first sample and an alert can name them.
@@ -175,9 +149,6 @@ func New(info buildinfo.Info) *Metrics {
 	}
 	for _, outcome := range []string{LoginOK, LoginFailed, LoginLimited} {
 		m.logins.WithLabelValues(outcome)
-	}
-	for _, outcome := range []string{TurnAnswered, TurnUnanswered, TurnLocal} {
-		m.turns.WithLabelValues(outcome)
 	}
 	for _, server := range []string{ServerUI, ServerDiscovery, ServerGRPC} {
 		m.forwarded.WithLabelValues(server)
@@ -215,16 +186,6 @@ func (m *Metrics) Login(outcome string) {
 		return
 	}
 	m.logins.WithLabelValues(outcome).Inc()
-}
-
-// SyncTurn counts an agent turn of the sync runner that ended with outcome, and
-// records its duration d.
-func (m *Metrics) SyncTurn(outcome string, d time.Duration) {
-	if m == nil {
-		return
-	}
-	m.turns.WithLabelValues(outcome).Inc()
-	m.turnDuration.Observe(d.Seconds())
 }
 
 // StoreCommit returns what records the duration of a commit of backend, "raft".

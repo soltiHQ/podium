@@ -34,8 +34,11 @@ func EncodeCommand(ops []*raftv1.Op) ([]byte, error) {
 
 // DecodeCommand returns the command EncodeCommand framed, or one of version 3. It
 // refuses a headerless legacy command, another version, an unknown or missing
-// operation, unknown fields, and a derived agent credential in a version 3
-// command.
+// operation, unknown fields of the command or of an operation, and a derived
+// agent credential in a version 3 command. Commands of versions 3 and 4 then
+// decode with the fields the schema has since reserved discarded: the agent's
+// endpoint, endpoint type, API version and heartbeat interval, and the
+// rollout's task ID, attempts, intent and last push.
 func DecodeCommand(data []byte) (*raftv1.Command, error) {
 	if len(data) < len(CommandMagic)+1 || !bytes.HasPrefix(data, []byte(CommandMagic)) {
 		return nil, fmt.Errorf("unsupported legacy command format; back up the data directory and migrate offline with a compatible Podium version")
@@ -44,8 +47,9 @@ func DecodeCommand(data []byte) (*raftv1.Command, error) {
 	if version != CommandVersion && version != 3 {
 		return nil, fmt.Errorf("unsupported command version %d (want %d); use a compatible Podium version or migrate the backed-up data directory offline", version, CommandVersion)
 	}
+	payload := data[len(CommandMagic)+1:]
 	var cmd raftv1.Command
-	if err := proto.Unmarshal(data[len(CommandMagic)+1:], &cmd); err != nil {
+	if err := proto.Unmarshal(payload, &cmd); err != nil {
 		return nil, fmt.Errorf("decode command: %w", err)
 	}
 	for _, op := range cmd.GetOps() {
@@ -58,6 +62,11 @@ func DecodeCommand(data []byte) (*raftv1.Command, error) {
 	}
 	if len(cmd.ProtoReflect().GetUnknown()) != 0 {
 		return nil, fmt.Errorf("unknown command fields; use a compatible Podium version")
+	}
+	if version == 3 || version == 4 {
+		if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payload, &cmd); err != nil {
+			return nil, fmt.Errorf("decode command: %w", err)
+		}
 	}
 	return &cmd, nil
 }

@@ -48,14 +48,14 @@ func (f *AgentFilter) ByArch(arch string) *AgentFilter {
 	return f
 }
 
-// Query matches agents by id/name/endpoint (case-insensitive substring).
+// Query matches agents by id/name (case-insensitive substring).
 func (f *AgentFilter) Query(q string) *AgentFilter {
 	query := storage.NewTextQuery(q)
 	if query.Empty() {
 		return f
 	}
 	f.predicates = append(f.predicates, func(a *model.Agent) bool {
-		return a != nil && query.Matches(a.ID(), a.Name(), a.Endpoint())
+		return a != nil && query.Matches(a.ID(), a.Name())
 	})
 	return f
 }

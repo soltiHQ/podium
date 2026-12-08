@@ -28,7 +28,7 @@ func TestAgentReconnectedSince(t *testing.T) {
 		{"inactive, now disconnected", inactive, 100, disconnected, 100, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ag, err := NewAgent("agent-a", "a", "http://agent-a")
+			ag, err := NewAgent("agent-a", "a")
 			if err != nil {
 				t.Fatal(err)
 			}

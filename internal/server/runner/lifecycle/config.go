@@ -21,7 +21,7 @@ const (
 
 // Config configures the lifecycle runner.
 //
-// An agent is deleted once its silence exceeds the larger of DeleteAfter and DeleteMultiplier × its heartbeat interval.
+// An agent is deleted once its silence exceeds the larger of DeleteAfter and DeleteMultiplier × DefaultHeartbeat.
 type Config struct {
 	TickInterval         time.Duration `yaml:"tick_interval"`
 	DefaultHeartbeat     time.Duration `yaml:"default_heartbeat"`

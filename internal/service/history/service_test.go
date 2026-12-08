@@ -8,53 +8,16 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
-	proxyv1 "github.com/soltiHQ/control-plane/api/proxy/v1"
 	"github.com/soltiHQ/control-plane/domain/model"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 )
-
-type observedSource struct {
-	uid    string
-	pages  map[string]*proxy.TaskRunPage
-	onPage func(context.Context, string) (*proxy.TaskRunPage, error)
-}
-
-func (f *observedSource) GetTask(context.Context, string) (*proxyv1.GetTaskResponse, error) {
-	return &proxyv1.GetTaskResponse{Task: &proxyv1.Task{ID: "task", UID: f.uid}}, nil
-}
-
-func (f *observedSource) ListTaskRunsPage(ctx context.Context, _ string, q proxy.TaskRunQuery) (*proxy.TaskRunPage, error) {
-	if f.onPage != nil {
-		return f.onPage(ctx, q.Cursor)
-	}
-	return f.pages[q.Cursor], nil
-}
-
-func (*observedSource) ListTasks(context.Context, proxy.TaskFilter) (*proxyv1.ListTasksResponse, error) {
-	return nil, nil
-}
-
-func (*observedSource) ApplyTask(context.Context, proxy.TaskSubmission) (string, error) {
-	return "", nil
-}
-
-func (*observedSource) ListTaskRuns(context.Context, string) (*proxyv1.ListTaskRunsResponse, error) {
-	return nil, nil
-}
-func (*observedSource) DeleteTask(context.Context, string) error { return nil }
-func (*observedSource) StreamTaskLogs(context.Context, string) (<-chan *taskv1.StreamTaskLogsResponse, error) {
-	return nil, nil
-}
 
 // counting wraps a store, or the handle of one of its transactions, and counts the
 // passes over its rows: every Scan* and List* call, which is also what the
@@ -151,16 +114,32 @@ func newService(t *testing.T, cfg Config) (*Service, *countedStore) {
 	return svc, store
 }
 
-func run(attempt int, status string) proxyv1.TaskRun {
-	return proxyv1.TaskRun{Generation: 3, Attempt: attempt, Status: status, StartedAt: 40, FinishedAt: 20, FinishedAtPresent: true, WorkloadAPIVersion: "solti.io/v1", WorkloadKind: "SubprocessTask"}
+// captured is a failed attempt of the archive's task, captured at the given time.
+func captured(t *testing.T, attempt int, at time.Time) *model.ExecutionRecord {
+	t.Helper()
+	record, err := model.NewExecutionRecord(model.ExecutionRecordParams{
+		AgentID: "agent", AgentName: "Agent", TaskName: "task", TaskUID: "uid",
+		Generation: 3, Attempt: uint32(attempt), Status: "failed",
+		StartedAtMs: 40, FinishedAtMs: 20,
+		WorkloadAPIVersion: "solti.io/v1", WorkloadKind: "SubprocessTask",
+		SpecID: "spec", SpecName: "Spec", SourceResourceVersion: "opaque-rv", CapturedAt: at,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return record
 }
 
-func source(runs ...proxyv1.TaskRun) *observedSource {
-	return &observedSource{uid: "uid", pages: map[string]*proxy.TaskRunPage{"": {TaskUID: "uid", ResourceVersion: "opaque-rv", Runs: runs}}}
-}
-
-func captureReq() CaptureRequest {
-	return CaptureRequest{AgentID: "agent", AgentName: "Agent", TaskName: "task", SpecID: "spec", SpecName: "Spec"}
+// write commits the given attempts of the archive's task, captured when the
+// service's clock reads, as one write.
+func write(ctx context.Context, t *testing.T, svc *Service, attempts ...int) (CaptureResult, error) {
+	t.Helper()
+	at := svc.now()
+	records := make([]*model.ExecutionRecord, 0, len(attempts))
+	for _, attempt := range attempts {
+		records = append(records, captured(t, attempt, at))
+	}
+	return svc.commit(ctx, records, CaptureResult{})
 }
 
 func all(t *testing.T, s storage.Storage) []*model.ExecutionRecord {
@@ -172,32 +151,21 @@ func all(t *testing.T, s storage.Storage) []*model.ExecutionRecord {
 	return rows
 }
 
-func TestCaptureArchivesTerminalSnapshotOnceWithUIDAndRuntimeGeneration(t *testing.T) {
+// A write archives each attempt once: writing it again adds nothing and keeps
+// the time it was first captured, and an idle archive is not written again.
+func TestCommitArchivesOnceAndKeepsTheFirstCapture(t *testing.T) {
 	svc, store := newService(t, Config{})
-	zero := int32(0)
-	success := run(1, "succeeded")
-	success.ExitCode = &zero
-	pending := run(2, "running")
-	pending.FinishedAtPresent = false
-	result, err := svc.Capture(context.Background(), captureReq(), source(success, pending, run(3, "canceled")), CaptureOptions{})
-	if err != nil || result.Added != 2 || result.Observed != 2 || result.Partial || store.transactions != 1 {
-		t.Fatalf("capture=%+v err=%v tx=%d", result, err, store.transactions)
+	result, err := write(context.Background(), t, svc, 1, 3)
+	if err != nil || result.Added != 2 || store.transactions != 1 {
+		t.Fatalf("write=%+v err=%v tx=%d", result, err, store.transactions)
 	}
 	rows := all(t, store)
 	if len(rows) != 2 {
 		t.Fatal(len(rows))
 	}
-	for _, row := range rows {
-		if row.TaskUID() != "uid" || row.Generation() != 3 || row.SpecID() != "spec" || row.SourceResourceVersion() != "opaque-rv" || row.WorkloadKind() != "SubprocessTask" || row.FinishedAtMs() != 20 || row.StartedAtMs() != 40 {
-			t.Fatalf("lost source semantics %+v", row.Params())
-		}
-		if row.Attempt() == 1 && (row.ExitCode() == nil || *row.ExitCode() != 0) {
-			t.Fatal("lost present zero exit")
-		}
-	}
 	first := rows[0].Params()
 	svc.now = func() time.Time { return time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC) }
-	result, err = svc.Capture(context.Background(), captureReq(), source(success, pending, run(3, "canceled")), CaptureOptions{})
+	result, err = write(context.Background(), t, svc, 1, 3)
 	if err != nil || result.Added != 0 || result.Existing != 2 || store.transactions != 1 {
 		t.Fatalf("repeat rewrote archive %+v %v tx=%d", result, err, store.transactions)
 	}
@@ -210,106 +178,13 @@ func TestCaptureArchivesTerminalSnapshotOnceWithUIDAndRuntimeGeneration(t *testi
 	}
 }
 
-func TestCaptureRejectsMixedSnapshotWithoutPublishingAnyRows(t *testing.T) {
-	cases := map[string]*observedSource{
-		"uid":              {uid: "uid", pages: map[string]*proxy.TaskRunPage{"": {TaskUID: "uid", ResourceVersion: "one", NextCursor: "next", Runs: []proxyv1.TaskRun{run(1, "failed")}}, "next": {TaskUID: "replacement", ResourceVersion: "one", Runs: []proxyv1.TaskRun{run(2, "succeeded")}}}},
-		"version":          {uid: "uid", pages: map[string]*proxy.TaskRunPage{"": {TaskUID: "uid", ResourceVersion: "one", NextCursor: "next", Runs: []proxyv1.TaskRun{run(1, "failed")}}, "next": {TaskUID: "uid", ResourceVersion: "two", Runs: []proxyv1.TaskRun{run(2, "succeeded")}}}},
-		"repeated-cursor":  {uid: "uid", pages: map[string]*proxy.TaskRunPage{"": {TaskUID: "uid", ResourceVersion: "one", NextCursor: "next", Runs: []proxyv1.TaskRun{run(1, "failed")}}, "next": {TaskUID: "uid", ResourceVersion: "one", NextCursor: "next", Runs: []proxyv1.TaskRun{run(2, "succeeded")}}}},
-		"repeated-attempt": source(run(1, "failed"), run(1, "failed")),
-		"missing-rv":       {uid: "uid", pages: map[string]*proxy.TaskRunPage{"": {TaskUID: "uid", Runs: []proxyv1.TaskRun{run(1, "failed")}}}},
-	}
-	missingFinish := run(1, "failed")
-	missingFinish.FinishedAtPresent = false
-	cases["missing-finish"] = source(missingFinish)
-	for name, src := range cases {
-		t.Run(name, func(t *testing.T) {
-			svc, s := newService(t, Config{})
-			_, err := svc.Capture(context.Background(), captureReq(), src, CaptureOptions{})
-			if err == nil || s.transactions != 0 || len(all(t, s)) != 0 {
-				t.Fatalf("published invalid snapshot err=%v tx=%d", err, s.transactions)
-			}
-		})
-	}
-}
-
-// A run whose status is no phase that podium archives is refused with an error
-// that names the status, quoted and cut by proxy.CapAgentText, and the history
-// runner logs that error: so the log holds at most MaxAgentTextBytes of the status
-// and the marker, whatever the pager answered. The HTTP proxy refuses a phase over
-// MaxRunPhaseBytes before that. Nothing is archived.
-func TestUnknownRunStatusIsCutInTheError(t *testing.T) {
-	const prefix = "history: unknown source run status "
-	for _, tc := range []struct {
-		name, status string
-		cut          bool
-	}{
-		{"a short status", "paused", false},
-		{"a status of 1 MiB", strings.Repeat("x", 1<<20), true},
-		{"a status of 1 MiB that quoting escapes", strings.Repeat("\x00", 1<<20), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			svc, s := newService(t, Config{})
-			_, err := svc.Capture(context.Background(), captureReq(), source(run(1, tc.status)), CaptureOptions{})
-			if err == nil || s.transactions != 0 || len(all(t, s)) != 0 {
-				t.Fatalf("archived a run of an unknown status: err=%.100v tx=%d", err, s.transactions)
-			}
-			text, ok := strings.CutPrefix(err.Error(), prefix)
-			if !ok {
-				t.Fatalf("error %.100q, want it to start with %q", err, prefix)
-			}
-			if !tc.cut {
-				if text != strconv.Quote(tc.status) {
-					t.Fatalf("error %q, want the status quoted whole", err)
-				}
-				return
-			}
-			if len(text) > proxy.MaxAgentTextBytes+len("…") || !strings.HasSuffix(text, "…") {
-				t.Fatalf("the error holds %d bytes of the status, want at most %d and the marker", len(text), proxy.MaxAgentTextBytes)
-			}
-		})
-	}
-}
-
-func TestCanceledSourceAndFailedTransactionDoNotPublish(t *testing.T) {
+// A write whose transaction fails archives nothing and reports nothing added.
+func TestFailedTransactionDoesNotPublish(t *testing.T) {
 	svc, s := newService(t, Config{})
-	ctx, cancel := context.WithCancel(context.Background())
-	src := source()
-	src.onPage = func(ctx context.Context, _ string) (*proxy.TaskRunPage, error) {
-		cancel()
-		return &proxy.TaskRunPage{TaskUID: "uid", ResourceVersion: "rv", Runs: []proxyv1.TaskRun{run(1, "failed")}}, nil
-	}
-	if _, err := svc.Capture(ctx, captureReq(), src, CaptureOptions{}); !errors.Is(err, context.Canceled) || s.transactions != 0 || len(all(t, s)) != 0 {
-		t.Fatalf("canceled source published: %v", err)
-	}
 	s.failure = errors.New("store commit failed")
-	result, err := svc.Capture(context.Background(), captureReq(), source(run(1, "failed")), CaptureOptions{})
+	result, err := write(context.Background(), t, svc, 1)
 	if err == nil || result.Added != 0 || len(all(t, s)) != 0 {
 		t.Fatalf("failed commit reported success %+v %v", result, err)
-	}
-}
-
-func TestPageAndByteBoundsReportHonestPartialCapture(t *testing.T) {
-	for _, bound := range []string{"pages", "bytes"} {
-		t.Run(bound, func(t *testing.T) {
-			svc, s := newService(t, Config{})
-			src := source(run(1, "succeeded"))
-			opts := CaptureOptions{}
-			if bound == "pages" {
-				src.pages[""].NextCursor = "next"
-				opts.MaxPages = 1
-			} else {
-				src.pages[""].Runs = append(src.pages[""].Runs, run(2, "failed"))
-				record, err := model.NewExecutionRecord(model.ExecutionRecordParams{AgentID: "agent", AgentName: "Agent", TaskName: "task", TaskUID: "uid", Generation: 3, Attempt: 1, Status: "succeeded", StartedAtMs: 40, FinishedAtMs: 20, WorkloadAPIVersion: "solti.io/v1", WorkloadKind: "SubprocessTask", SpecID: "spec", SpecName: "Spec", SourceResourceVersion: "opaque-rv", CapturedAt: svc.now()})
-				if err != nil {
-					t.Fatal(err)
-				}
-				opts.MaxBytes = record.SizeBytes()
-			}
-			result, err := svc.Capture(context.Background(), captureReq(), src, opts)
-			if err != nil || !result.Partial || result.Added != 1 || len(all(t, s)) != 1 {
-				t.Fatalf("bound %+v %v", result, err)
-			}
-		})
 	}
 }
 
@@ -354,11 +229,11 @@ func TestRetentionUsesFirstCaptureAgeCountAndLogicalPayload(t *testing.T) {
 
 func TestNewInsertAndRetentionAreAtomic(t *testing.T) {
 	svc, s := newService(t, Config{MaxRecords: 1})
-	if _, err := svc.Capture(context.Background(), captureReq(), source(run(1, "failed")), CaptureOptions{}); err != nil {
+	if _, err := write(context.Background(), t, svc, 1); err != nil {
 		t.Fatal(err)
 	}
 	svc.now = func() time.Time { return time.Date(2026, 10, 2, 13, 0, 0, 0, time.UTC) }
-	result, err := svc.Capture(context.Background(), captureReq(), source(run(2, "succeeded")), CaptureOptions{})
+	result, err := write(context.Background(), t, svc, 2)
 	rows := all(t, s)
 	if err != nil || result.Added != 1 || result.Pruned != 1 || len(rows) != 1 || rows[0].Attempt() != 2 || s.transactions != 2 {
 		t.Fatalf("atomic retention %+v rows=%d tx=%d err=%v", result, len(rows), s.transactions, err)
@@ -367,7 +242,7 @@ func TestNewInsertAndRetentionAreAtomic(t *testing.T) {
 
 func TestListIsOfflineAndValidatesBoundedCanonicalFilters(t *testing.T) {
 	svc, s := newService(t, Config{})
-	if _, err := svc.Capture(context.Background(), captureReq(), source(run(1, "failed")), CaptureOptions{}); err != nil {
+	if _, err := write(context.Background(), t, svc, 1); err != nil {
 		t.Fatal(err)
 	}
 	page, err := svc.List(context.Background(), ListQuery{Criteria: storage.ExecutionQueryCriteria{AgentID: "agent", TaskUID: "uid", Statuses: []string{"failed"}}})
@@ -392,106 +267,6 @@ func TestConfigRejectsNegativeRatherThanHidingIt(t *testing.T) {
 		if err := cfg.Validate(); err == nil {
 			t.Fatal("negative configuration accepted")
 		}
-	}
-}
-
-func TestContinuationEventuallyArchivesAllStaticPages(t *testing.T) {
-	svc, s := newService(t, Config{})
-	src := source(run(1, "failed"))
-	src.pages[""].NextCursor = "next"
-	src.pages["next"] = &proxy.TaskRunPage{TaskUID: "uid", ResourceVersion: "opaque-rv", Runs: []proxyv1.TaskRun{run(2, "succeeded")}}
-	opts := CaptureOptions{PageSize: 1, MaxPages: 1}
-	first, err := svc.Capture(context.Background(), captureReq(), src, opts)
-	if err != nil || !first.Partial || first.Continuation == nil || first.Continuation.Cursor != "next" {
-		t.Fatalf("first page %+v %v", first, err)
-	}
-	opts.Continuation = first.Continuation
-	second, err := svc.Capture(context.Background(), captureReq(), src, opts)
-	if err != nil || second.Partial || second.Continuation != nil || second.Added != 1 || len(all(t, s)) != 2 {
-		t.Fatalf("continuation starved %+v %v", second, err)
-	}
-}
-
-func TestByteContinuationResumesInsidePageWithoutSkippingSuffix(t *testing.T) {
-	svc, s := newService(t, Config{})
-	src := source(run(1, "succeeded"), run(2, "succeeded"))
-	record, err := model.NewExecutionRecord(model.ExecutionRecordParams{AgentID: "agent", AgentName: "Agent", TaskName: "task", TaskUID: "uid", Generation: 3, Attempt: 1, Status: "succeeded", StartedAtMs: 40, FinishedAtMs: 20, WorkloadAPIVersion: "solti.io/v1", WorkloadKind: "SubprocessTask", SpecID: "spec", SpecName: "Spec", SourceResourceVersion: "opaque-rv", CapturedAt: svc.now()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts := CaptureOptions{MaxBytes: record.SizeBytes()}
-	first, err := svc.Capture(context.Background(), captureReq(), src, opts)
-	if err != nil || first.Continuation == nil || first.Continuation.Cursor != "" || first.Continuation.AfterGeneration != 3 || first.Continuation.AfterAttempt != 1 {
-		t.Fatalf("intra-page continuation %+v %v", first, err)
-	}
-	opts.Continuation = first.Continuation
-	second, err := svc.Capture(context.Background(), captureReq(), src, opts)
-	if err != nil || second.Partial || second.Continuation != nil || second.Added != 1 || len(all(t, s)) != 2 {
-		t.Fatalf("intra-page suffix lost %+v %v", second, err)
-	}
-}
-
-func TestContinuationRejectsReplacementChangedOrExpiredSource(t *testing.T) {
-	for _, kind := range []string{"replacement", "version", "expired", "missing-boundary"} {
-		t.Run(kind, func(t *testing.T) {
-			svc, s := newService(t, Config{})
-			src := source(run(2, "failed"))
-			resume := &RunContinuation{Cursor: "next", TaskUID: "uid", ResourceVersion: "opaque-rv"}
-			src.pages["next"] = src.pages[""]
-			switch kind {
-			case "replacement":
-				src.uid = "new"
-				src.pages["next"].TaskUID = "new"
-			case "version":
-				src.pages["next"].ResourceVersion = "new-rv"
-			case "expired":
-				src.onPage = func(context.Context, string) (*proxy.TaskRunPage, error) { return nil, proxy.ErrRunSnapshotExpired }
-			case "missing-boundary":
-				resume.Cursor = ""
-				resume.AfterGeneration = 3
-				resume.AfterAttempt = 1
-			}
-			_, err := svc.Capture(context.Background(), captureReq(), src, CaptureOptions{Continuation: resume})
-			if !errors.Is(err, ErrSnapshotChanged) || s.transactions != 0 || len(all(t, s)) != 0 {
-				t.Fatalf("stale continuation published %v", err)
-			}
-		})
-	}
-}
-
-func TestKnownCompleteSnapshotDoesNotRecaptureRetentionEvictions(t *testing.T) {
-	svc, s := newService(t, Config{MaxRecords: 1})
-	src := source(run(1, "failed"), run(2, "succeeded"))
-	first, err := svc.Capture(context.Background(), captureReq(), src, CaptureOptions{})
-	if err != nil || first.Added != 2 || first.Pruned != 1 {
-		t.Fatalf("first retained snapshot %+v %v", first, err)
-	}
-	retained := all(t, s)[0]
-	opts := CaptureOptions{KnownComplete: &SnapshotIdentity{TaskUID: first.TaskUID, ResourceVersion: first.SourceResourceVersion}}
-	unchanged, err := svc.Capture(context.Background(), captureReq(), src, opts)
-	if err != nil || !unchanged.Unchanged || unchanged.Added != 0 || s.transactions != 1 || all(t, s)[0].ID() != retained.ID() {
-		t.Fatalf("unchanged pruned source rewrote archive %+v %v tx%d", unchanged, err, s.transactions)
-	}
-	src.pages[""].ResourceVersion = "changed-rv"
-	changed, err := svc.Capture(context.Background(), captureReq(), src, opts)
-	if err != nil || changed.Unchanged || changed.Added == 0 || s.transactions != 2 {
-		t.Fatalf("changed version suppressed new observation %+v %v", changed, err)
-	}
-	src.uid = "replacement"
-	src.pages[""].TaskUID = "replacement"
-	replacement, err := svc.Capture(context.Background(), captureReq(), src, opts)
-	if err != nil || replacement.Unchanged || replacement.Added == 0 {
-		t.Fatalf("new incarnation suppressed %+v %v", replacement, err)
-	}
-	// Process-local optimization has no permanent tombstone: without the known
-	// snapshot after restart, still-retained SDK attempts may be captured again.
-	restarted, err := New(s, Config{MaxRecords: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	again, err := restarted.Capture(context.Background(), captureReq(), src, CaptureOptions{})
-	if err != nil || again.Added == 0 {
-		t.Fatalf("restart recapture boundary changed %+v %v", again, err)
 	}
 }
 
@@ -632,25 +407,25 @@ func TestPruneScansOnceWhenALimitIsCrossed(t *testing.T) {
 	}
 }
 
-func TestCaptureScansOnlyWhenALimitIsCrossed(t *testing.T) {
+func TestCommitScansOnlyWhenALimitIsCrossed(t *testing.T) {
 	ctx := context.Background()
 	svc, s := newService(t, Config{MaxRecords: 3})
-	capture := func(hour int, runs ...proxyv1.TaskRun) CaptureResult {
+	capture := func(hour int, attempts ...int) CaptureResult {
 		t.Helper()
 		svc.now = func() time.Time { return time.Date(2026, 10, 2, hour, 0, 0, 0, time.UTC) }
-		result, err := svc.Capture(ctx, captureReq(), source(runs...), CaptureOptions{})
+		result, err := write(ctx, t, svc, attempts...)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return result
 	}
-	capture(1, run(1, "failed"))
+	capture(1, 1)
 	s.scans.Store(0)
-	if r := capture(2, run(2, "failed"), run(3, "failed")); r.Added != 2 || r.Pruned != 0 || s.scans.Load() != 0 {
+	if r := capture(2, 2, 3); r.Added != 2 || r.Pruned != 0 || s.scans.Load() != 0 {
 		t.Fatalf("captured within the limit: %+v, %d passes", r, s.scans.Load())
 	}
 	// A fourth row crosses the limit; one pass finds the oldest row to drop.
-	if r := capture(3, run(4, "failed")); r.Added != 1 || r.Pruned != 1 || s.scans.Load() != 1 {
+	if r := capture(3, 4); r.Added != 1 || r.Pruned != 1 || s.scans.Load() != 1 {
 		t.Fatalf("captured over the limit: %+v, %d passes", r, s.scans.Load())
 	}
 	if rows := all(t, s); !slices.Equal(attempts(rows), []int{2, 3, 4}) {
@@ -661,7 +436,7 @@ func TestCaptureScansOnlyWhenALimitIsCrossed(t *testing.T) {
 	}
 }
 
-func TestCaptureEnforcesEveryLimitInItsTransaction(t *testing.T) {
+func TestCommitEnforcesEveryLimitInItsTransaction(t *testing.T) {
 	for _, limit := range []string{"age", "count", "bytes"} {
 		t.Run(limit, func(t *testing.T) {
 			ctx := context.Background()
@@ -670,7 +445,7 @@ func TestCaptureEnforcesEveryLimitInItsTransaction(t *testing.T) {
 			// Two rows are archived, the older of them 90 minutes ago.
 			for i, ago := range []time.Duration{90 * time.Minute, 30 * time.Minute} {
 				svc.now = func() time.Time { return now.Add(-ago) }
-				if _, err := svc.Capture(ctx, captureReq(), source(run(i+1, "failed")), CaptureOptions{}); err != nil {
+				if _, err := write(ctx, t, svc, i+1); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -684,7 +459,7 @@ func TestCaptureEnforcesEveryLimitInItsTransaction(t *testing.T) {
 				cfg.MaxBytes = 2 * all(t, s)[0].SizeBytes()
 			}
 			svc = restart(t, s, cfg)
-			result, err := svc.Capture(ctx, captureReq(), source(run(3, "failed")), CaptureOptions{})
+			result, err := write(ctx, t, svc, 3)
 			if err != nil || result.Added != 1 || result.Pruned != 1 {
 				t.Fatalf("capture %+v: %v", result, err)
 			}
@@ -698,20 +473,12 @@ func TestCaptureEnforcesEveryLimitInItsTransaction(t *testing.T) {
 	}
 }
 
-func TestCaptureDropsARowThatIsPastRetentionAtOnce(t *testing.T) {
+func TestCommitDropsARowThatIsPastRetentionAtOnce(t *testing.T) {
 	svc, s := newService(t, Config{Retention: time.Hour})
-	// The row is captured when the clock reads the first time, and judged when it
-	// reads the second, two hours later.
-	reads := 0
+	// The row was captured two hours before the write judges it.
 	t0 := svc.now()
-	svc.now = func() time.Time {
-		reads++
-		if reads == 1 {
-			return t0
-		}
-		return t0.Add(2 * time.Hour)
-	}
-	result, err := svc.Capture(context.Background(), captureReq(), source(run(1, "failed")), CaptureOptions{})
+	svc.now = func() time.Time { return t0.Add(2 * time.Hour) }
+	result, err := svc.commit(context.Background(), []*model.ExecutionRecord{captured(t, 1, t0)}, CaptureResult{})
 	if err != nil || result.Added != 1 || result.Pruned != 1 || len(all(t, s)) != 0 {
 		t.Fatalf("capture %+v: %v", result, err)
 	}
@@ -757,14 +524,14 @@ func TestFailedTransactionMarksCountersStale(t *testing.T) {
 	cases := []struct {
 		name    string
 		inject  func(*countedStore) // how the next transaction fails
-		capture bool                // a capture runs it, a prune otherwise
+		capture bool                // a write runs it, a prune otherwise
 		due     bool                // both rows are past retention by then
 		removed int                 // what the next prune removes
 		scans   int64               // the passes it makes over the rows
 		opened  int                 // the transactions it opens
 	}{
-		{name: "capture fails before it runs", inject: func(s *countedStore) { s.failure = failure }, capture: true, scans: 1},
-		{name: "capture commits, then fails", inject: func(s *countedStore) { s.landed = failure }, capture: true, scans: 1},
+		{name: "write fails before it runs", inject: func(s *countedStore) { s.failure = failure }, capture: true, scans: 1},
+		{name: "write commits, then fails", inject: func(s *countedStore) { s.landed = failure }, capture: true, scans: 1},
 		{name: "prune fails before it runs", inject: func(s *countedStore) { s.failure = failure }, due: true, removed: 2, scans: 2, opened: 1},
 		{name: "prune commits, then fails", inject: func(s *countedStore) { s.landed = failure }, due: true, scans: 1},
 	}
@@ -784,7 +551,7 @@ func TestFailedTransactionMarksCountersStale(t *testing.T) {
 			tc.inject(s)
 			var err error
 			if tc.capture {
-				_, err = svc.Capture(ctx, captureReq(), source(run(3, "failed")), CaptureOptions{})
+				_, err = write(ctx, t, svc, 3)
 			} else {
 				_, err = svc.Prune(ctx)
 			}
@@ -829,8 +596,8 @@ func TestDeadlineEndsTheWaitForTheGate(t *testing.T) {
 			_, err := svc.Prune(ctx)
 			return err
 		}},
-		{"capture", func(ctx context.Context, svc *Service) error {
-			_, err := svc.Capture(ctx, captureReq(), source(run(3, "failed")), CaptureOptions{})
+		{"write", func(ctx context.Context, svc *Service) error {
+			_, err := write(ctx, t, svc, 3)
 			return err
 		}},
 	}
@@ -900,24 +667,6 @@ func kept(rows []*model.ExecutionRecord) []string {
 	return out
 }
 
-// captured is the record that capturing run(attempt, "failed") makes at the given
-// time. The test builds it from the fixtures of the capture, to play the service.
-func captured(t *testing.T, attempt int, at time.Time) *model.ExecutionRecord {
-	t.Helper()
-	req, r, src := captureReq(), run(attempt, "failed"), source(run(attempt, "failed"))
-	record, err := model.NewExecutionRecord(model.ExecutionRecordParams{
-		AgentID: req.AgentID, AgentName: req.AgentName, TaskName: req.TaskName, TaskUID: src.uid,
-		Generation: r.Generation, Attempt: uint32(r.Attempt), Status: r.Status,
-		StartedAtMs: r.StartedAt, FinishedAtMs: r.FinishedAt,
-		WorkloadAPIVersion: r.WorkloadAPIVersion, WorkloadKind: r.WorkloadKind,
-		SpecID: req.SpecID, SpecName: req.SpecName, SourceResourceVersion: src.pages[""].ResourceVersion, CapturedAt: at,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return record
-}
-
 // retained is what retention keeps of rows at now, by the loop the service ran
 // over every row before it kept counters: the oldest row goes while it is past
 // retention or a limit is crossed, and of rows captured at one time the lesser ID
@@ -948,11 +697,7 @@ func retained(cfg Config, rows []*model.ExecutionRecord, now time.Time) []*model
 
 func TestRetentionHoldsAndCountersStayExactAcrossRandomHistories(t *testing.T) {
 	ctx := context.Background()
-	probe, probed := newService(t, Config{})
-	if _, err := probe.Capture(ctx, captureReq(), source(run(1, "failed")), CaptureOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	size := all(t, probed)[0].SizeBytes()
+	size := captured(t, 1, time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)).SizeBytes()
 	for seed := range uint64(50) {
 		rng := rand.New(rand.NewPCG(seed, 0))
 		cfg := Config{
@@ -981,17 +726,17 @@ func TestRetentionHoldsAndCountersStayExactAcrossRandomHistories(t *testing.T) {
 				for range 1 + rng.IntN(4) {
 					picked[1+rng.IntN(40)] = true
 				}
-				// One capture stamps all the rows it adds with one time, so they tie.
-				var runs []proxyv1.TaskRun
+				// One write stamps all the rows it adds with one time, so they tie.
+				var runs []int
 				var incoming []*model.ExecutionRecord
 				for _, attempt := range slices.Sorted(maps.Keys(picked)) {
-					runs = append(runs, run(attempt, "failed"))
+					runs = append(runs, attempt)
 					record := captured(t, attempt, clock)
 					if !slices.ContainsFunc(reference, func(r *model.ExecutionRecord) bool { return r.ID() == record.ID() }) {
 						incoming = append(incoming, record)
 					}
 				}
-				result, err := svc.Capture(ctx, captureReq(), source(runs...), CaptureOptions{})
+				result, err := write(ctx, t, svc, runs...)
 				if err != nil {
 					t.Fatalf("seed %d step %d: %v", seed, step, err)
 				}
@@ -1001,10 +746,10 @@ func TestRetentionHoldsAndCountersStayExactAcrossRandomHistories(t *testing.T) {
 					pruned = len(reference) + len(incoming) - len(after)
 					reference = after
 				}
-				// A capture of rows all archived already writes nothing, so judges nothing.
+				// A write of rows all archived already writes nothing, so judges nothing.
 				enforced = len(incoming) > 0
 				if result.Added != len(incoming) || result.Existing != len(runs)-len(incoming) || result.Pruned != pruned {
-					t.Fatalf("seed %d step %d: capture %+v, reference added %d existing %d pruned %d", seed, step, result, len(incoming), len(runs)-len(incoming), pruned)
+					t.Fatalf("seed %d step %d: write %+v, reference added %d existing %d pruned %d", seed, step, result, len(incoming), len(runs)-len(incoming), pruned)
 				}
 			}
 			rows := all(t, s)

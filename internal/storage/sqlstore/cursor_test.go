@@ -40,7 +40,7 @@ func TestCursorForeignRefused(t *testing.T) {
 	ctx := t.Context()
 	mem := inmemory.New()
 	for _, id := range []string{"agent-a", "agent-b"} {
-		a, err := model.NewAgent(id, id, "https://"+id+".example.net")
+		a, err := model.NewAgent(id, id)
 		if err != nil {
 			t.Fatal(err)
 		}

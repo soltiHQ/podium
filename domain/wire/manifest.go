@@ -1,4 +1,4 @@
-package proxy
+package wire
 
 import (
 	"crypto/sha256"
@@ -20,25 +20,25 @@ func TaskNameForSpec(id string) string {
 	return fmt.Sprintf("podium-%x", sum)
 }
 
-// SpecToProto converts desired control-plane state to the current Task manifest.
+// SpecManifest converts desired control-plane state to the current Task manifest.
 // Every workload travels as an extension: its type and the JSON of its body,
 // which the agent's runner validates against its own schema.
-func SpecToProto(ts *model.Spec) (*taskv1.TaskManifest, error) {
+func SpecManifest(ts *model.Spec) (*taskv1.TaskManifest, error) {
 	if ts == nil {
-		return nil, fmt.Errorf("proxy: nil spec")
+		return nil, fmt.Errorf("manifest: nil spec")
 	}
 	if !slotPattern.MatchString(ts.Slot()) || len(ts.Slot()) > 64 || ts.Slot() == "." || ts.Slot() == ".." {
-		return nil, fmt.Errorf("proxy: slot must contain 1 to 64 ASCII letters, digits, '.', '_' or '-'")
+		return nil, fmt.Errorf("manifest: slot must contain 1 to 64 ASCII letters, digits, '.', '_' or '-'")
 	}
 	if ts.IntervalMs() < 0 || (ts.RestartType() != enum.RestartAlways && ts.IntervalMs() != 0) {
-		return nil, fmt.Errorf("proxy: restart interval must be non-negative and is valid only for always")
+		return nil, fmt.Errorf("manifest: restart interval must be non-negative and is valid only for always")
 	}
 	if len(ts.ID())+len("podium.solti.io/spec-id") > 256*1024 {
-		return nil, fmt.Errorf("proxy: spec identity exceeds annotation byte limit")
+		return nil, fmt.Errorf("manifest: spec identity exceeds annotation byte limit")
 	}
 	for key, value := range ts.RunnerLabels() {
 		if !validLabelKey(key) || (value != "" && (len(value) > 63 || !labelPartPattern.MatchString(value))) {
-			return nil, fmt.Errorf("proxy: invalid runner label %q", key)
+			return nil, fmt.Errorf("manifest: invalid runner label %q", key)
 		}
 	}
 	workload, err := buildTaskWorkload(ts.Workload())
@@ -47,12 +47,12 @@ func SpecToProto(ts *model.Spec) (*taskv1.TaskManifest, error) {
 	}
 	b := ts.Backoff()
 	if ts.TimeoutMs() <= 0 || b.FirstMs <= 0 || b.MaxMs < b.FirstMs || math.IsNaN(b.Factor) || math.IsInf(b.Factor, 0) || b.Factor < 1 {
-		return nil, fmt.Errorf("proxy: invalid timeout or backoff policy")
+		return nil, fmt.Errorf("manifest: invalid timeout or backoff policy")
 	}
 	restart := restartStrategyToProto(ts.RestartType())
 	jitter := jitterStrategyToProto(b.Jitter)
 	if restart == taskv1.RestartPolicy_RESTART_POLICY_UNSPECIFIED || jitter == taskv1.JitterPolicy_JITTER_POLICY_UNSPECIFIED {
-		return nil, fmt.Errorf("proxy: unsupported restart or jitter policy")
+		return nil, fmt.Errorf("manifest: unsupported restart or jitter policy")
 	}
 	spec := &taskv1.TaskSpec{
 		Slot: ts.Slot(), Workload: workload, TimeoutMs: uint64(ts.TimeoutMs()), Restart: restart,
@@ -77,7 +77,7 @@ func SpecToProto(ts *model.Spec) (*taskv1.TaskManifest, error) {
 // extension task. A missing body is sent as an empty object.
 func buildTaskWorkload(w model.Workload) (*taskv1.TaskWorkload, error) {
 	if w.APIVersion == "" || w.Kind == "" {
-		return nil, fmt.Errorf("proxy: spec has no workload")
+		return nil, fmt.Errorf("manifest: spec has no workload")
 	}
 	body := w.Body
 	if body == nil {
@@ -85,7 +85,7 @@ func buildTaskWorkload(w model.Workload) (*taskv1.TaskWorkload, error) {
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return nil, fmt.Errorf("proxy: marshal workload body: %w", err)
+		return nil, fmt.Errorf("manifest: marshal workload body: %w", err)
 	}
 	return &taskv1.TaskWorkload{
 		ApiVersion: w.APIVersion, Kind: w.Kind,
@@ -93,7 +93,8 @@ func buildTaskWorkload(w model.Workload) (*taskv1.TaskWorkload, error) {
 	}, nil
 }
 
-// CreateSpecWirePreview returns the exact HTTP TaskManifest JSON sent to agents.
+// CreateSpecWirePreview returns the TaskManifest JSON of a manifest, the preview
+// the UI shows of what the agent receives.
 func CreateSpecWirePreview(manifest *taskv1.TaskManifest) (json.RawMessage, error) {
 	if manifest == nil {
 		return nil, nil
@@ -101,16 +102,16 @@ func CreateSpecWirePreview(manifest *taskv1.TaskManifest) (json.RawMessage, erro
 	return TaskManifestJSON(manifest)
 }
 
-// TaskManifestJSON encodes SDK resource JSON. Task API HTTP does not use protojson.
+// TaskManifestJSON encodes SDK resource JSON, not protojson.
 func TaskManifestJSON(manifest *taskv1.TaskManifest) ([]byte, error) {
 	if manifest == nil || manifest.GetMetadata() == nil || manifest.GetSpec() == nil || manifest.GetSpec().GetWorkload() == nil {
-		return nil, fmt.Errorf("proxy: incomplete task manifest")
+		return nil, fmt.Errorf("manifest: incomplete task manifest")
 	}
 	spec := manifest.GetSpec()
 	w := spec.GetWorkload()
 	ext := w.GetExtension()
 	if ext == nil || len(ext.GetSpec().GetRaw()) == 0 {
-		return nil, fmt.Errorf("proxy: unsupported HTTP workload")
+		return nil, fmt.Errorf("manifest: unsupported workload")
 	}
 	restart := map[string]any{"type": restartPolicyString(spec.GetRestart())}
 	if spec.RestartIntervalMs != nil {
@@ -118,7 +119,7 @@ func TaskManifestJSON(manifest *taskv1.TaskManifest) ([]byte, error) {
 	}
 	backoff := spec.GetBackoff()
 	if backoff == nil {
-		return nil, fmt.Errorf("proxy: missing backoff")
+		return nil, fmt.Errorf("manifest: missing backoff")
 	}
 	desired := map[string]any{
 		"slot": spec.GetSlot(), "workload": map[string]any{"apiVersion": w.GetApiVersion(), "kind": w.GetKind(), "spec": json.RawMessage(ext.GetSpec().GetRaw())},
@@ -131,7 +132,7 @@ func TaskManifestJSON(manifest *taskv1.TaskManifest) ([]byte, error) {
 	}
 	if selector := spec.GetRunnerSelector(); selector != nil {
 		if len(selector.GetMatchExpressions()) > 0 {
-			return nil, fmt.Errorf("proxy: unsupported selector expression")
+			return nil, fmt.Errorf("manifest: unsupported selector expression")
 		}
 		desired["runnerSelector"] = map[string]any{"matchLabels": selector.GetMatchLabels()}
 	}

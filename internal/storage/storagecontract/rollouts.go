@@ -186,12 +186,10 @@ func fullRollout(t *testing.T, specID, agentID string, v int, created time.Time)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.SetActualTaskID(fmt.Sprintf("task-%s-%d", specID, v))
 	r.RestoreState(
 		[]enum.SyncStatus{enum.SyncStatusFailed, enum.SyncStatusDrift}[v%2],
-		[]enum.RolloutIntent{enum.RolloutIntentUpdate, enum.RolloutIntentUninstall}[v%2],
-		4+v, 2+v, fmt.Sprintf("apply failed %d", v),
-		created.Add(time.Duration(v+1)*time.Minute), created.Add(time.Duration(v+2)*time.Minute),
+		4+v, fmt.Sprintf("apply failed %d", v),
+		created.Add(time.Duration(v+2)*time.Minute),
 	)
 	r.SetCreatedAt(created)
 	r.SetUpdatedAt(created.Add(time.Duration(v+3) * time.Minute))
@@ -200,7 +198,7 @@ func fullRollout(t *testing.T, specID, agentID string, v int, created time.Time)
 
 // minimalRollout is the rollout of specID on agentID as its constructor builds
 // it, at desired generation 0, created at created: every other field zero or
-// the constructor's default, its push, sync and modification times zero.
+// the constructor's default, its sync and modification times zero.
 //
 // The zero UpdatedAt is a pin the spec is silent on: see the note on the
 // minimal rows in contract.go.
@@ -219,7 +217,7 @@ func minimalRollout(t *testing.T, specID, agentID string, created time.Time) *mo
 func rolloutIn(t *testing.T, specID, agentID string, status enum.SyncStatus) *model.Rollout {
 	t.Helper()
 	r := fullRollout(t, specID, agentID, 0, minute(0))
-	r.RestoreState(status, r.Intent(), r.ObservedGeneration(), r.Attempts(), r.Error(), r.LastPushedAt(), r.LastSyncedAt())
+	r.RestoreState(status, r.ObservedGeneration(), r.Error(), r.LastSyncedAt())
 	return r
 }
 
@@ -238,11 +236,7 @@ func equalRollout(t *testing.T, what string, got, want *model.Rollout) {
 	f.same("DesiredGeneration", got.DesiredGeneration(), want.DesiredGeneration())
 	f.same("ObservedGeneration", got.ObservedGeneration(), want.ObservedGeneration())
 	f.same("Status", got.Status(), want.Status())
-	f.same("Intent", got.Intent(), want.Intent())
-	f.same("ActualTaskID", got.ActualTaskID(), want.ActualTaskID())
 	f.same("Error", got.Error(), want.Error())
-	f.same("Attempts", got.Attempts(), want.Attempts())
-	f.instant("LastPushedAt", got.LastPushedAt(), want.LastPushedAt())
 	f.instant("LastSyncedAt", got.LastSyncedAt(), want.LastSyncedAt())
 	f.instant("CreatedAt", got.CreatedAt(), want.CreatedAt())
 	f.instant("UpdatedAt", got.UpdatedAt(), want.UpdatedAt())

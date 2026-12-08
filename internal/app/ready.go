@@ -8,8 +8,6 @@ import (
 
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
-
-	discoverv1 "github.com/soltiHQ/control-plane/api/gen/solti/discover/v1"
 )
 
 // The reasons /readyz gives for a node that is not ready.
@@ -100,7 +98,7 @@ func (r *readiness) leaderReason(amLeader func() bool) string {
 }
 
 // grpcHealth is the grpc.health.v1 service of the gRPC listener: the overall
-// service "" and the discovery service are SERVING while the node is ready.
+// service "" is SERVING while the node is ready.
 type grpcHealth struct {
 	*health.Server
 	ready *readiness
@@ -119,7 +117,7 @@ func newGRPCHealth(ready *readiness) *grpcHealth {
 	return g
 }
 
-// sync sets the status of each service from the readiness.
+// sync sets the status of the overall service from the readiness.
 func (g *grpcHealth) sync() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -127,9 +125,7 @@ func (g *grpcHealth) sync() {
 	if g.ready.reason() != "" {
 		st = healthpb.HealthCheckResponse_NOT_SERVING
 	}
-	for _, service := range []string{"", discoverv1.DiscoverService_ServiceDesc.ServiceName} {
-		g.SetServingStatus(service, st)
-	}
+	g.SetServingStatus("", st)
 }
 
 // Check answers with the status of the node now.

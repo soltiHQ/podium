@@ -8,10 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/soltiHQ/control-plane/internal/proxy"
-	//__DEL__
-	//__DEL__
-
 	"github.com/rs/zerolog"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
@@ -95,7 +91,7 @@ func (s *Service) Create(ctx context.Context, ts *model.Spec) error {
 }
 
 // Upsert persists changes to an existing task spec. `Version` bumps on every save that changes something (edits counter).
-// `Generation` bumps only if the **runtime** fields - those that end up in `SpecToProto`: actually changed;
+// `Generation` bumps only if the **runtime** fields - those that end up in `wire.SpecManifest`: actually changed;
 // metadata-only edits (rename, target-list) never rotate live tasks. A save that changes nothing bumps neither and
 // writes nothing. changed reports whether the save changed something, so that a caller records and announces only a
 // save that did.
@@ -159,63 +155,26 @@ func (s *Service) Upsert(ctx context.Context, ts *model.Spec, expectedVersion in
 	return true, nil
 }
 
-// Delete soft-deletes a spec:
-// it flips `DeletionRequested` and marks every rollout `Intent=Uninstall, Pending`.
-//
-// The sync runner performs `DeleteTask` on each agent; the finalizer (run at the end of each sync tick)
-// actually drops the spec row once all rollouts are gone.
-//
-// If there are no rollouts (nobody ever deployed), the spec is removed synchronously - no reason to tombstone.
+// Delete drops a spec and all its rollouts, in one transaction.
 func (s *Service) Delete(ctx context.Context, id string) error {
 	if id == "" {
 		return storage.ErrInvalidArgument
 	}
 
-	var (
-		fastPath bool
-		pending  int
-	)
 	err := s.store.WithTx(ctx, func(tx storage.Storage) error {
-		ts, err := tx.GetSpec(ctx, id)
-		if err != nil {
+		if _, err := tx.GetSpec(ctx, id); err != nil {
 			return err
 		}
-		rolloutsRes, err := storage.AllRollouts(ctx, tx, tx.BuildRolloutFilter(storage.RolloutQueryCriteria{SpecID: id}))
-		if err != nil {
+		if err := tx.DeleteRolloutsBySpec(ctx, id); err != nil {
 			return err
 		}
-
-		if len(rolloutsRes) == 0 {
-			fastPath = true
-			return tx.DeleteSpec(ctx, id)
-		}
-
-		ts.MarkForDeletion()
-		if err = tx.UpsertSpec(ctx, ts); err != nil {
-			return err
-		}
-		for _, r := range rolloutsRes {
-			if r == nil {
-				continue
-			}
-			r.SetIntent(enum.RolloutIntentUninstall)
-			r.MarkPending(ts.Generation())
-			if err = tx.UpsertRollout(ctx, r); err != nil {
-				return err
-			}
-		}
-		pending = len(rolloutsRes)
-		return nil
+		return tx.DeleteSpec(ctx, id)
 	})
 	if err != nil {
 		return err
 	}
 
-	if fastPath {
-		s.logger.Debug().Str("spec_id", id).Msg("spec deleted (no rollouts)")
-	} else {
-		s.logger.Debug().Str("spec_id", id).Int("pending_uninstalls", pending).Msg("spec soft-deleted")
-	}
+	s.logger.Debug().Str("spec_id", id).Msg("spec deleted")
 	return nil
 }
 
@@ -268,13 +227,12 @@ func (s *Service) RolloutsBySpec(ctx context.Context, specID string) ([]*model.R
 // It is idempotent: clicking Deploy on a fully-synced spec is a no-op.
 //
 // For each agent:
-//   - Agent in `spec.Targets`, no rollout yet            → create, Intent=Install
-//   - Agent in `spec.Targets`, rollout behind generation → Intent=Update
-//   - Agent in `spec.Targets`, rollout at current gen    → leave (Noop)
-//   - Agent NOT in `spec.Targets`, rollout exists        → Intent=Uninstall
+//   - Agent in `spec.Targets`, no rollout yet            → create, pending at the spec generation
+//   - Agent in `spec.Targets`, rollout behind generation → pending at the spec generation
+//   - Agent in `spec.Targets`, rollout at current gen    → leave
+//   - Agent NOT in `spec.Targets`, rollout exists        → delete the rollout
 //
-// Deploying a spec flagged for deletion is rejected - the only valid transition from `DeletionRequested=true` is "finalized"
-// (rows drain, finalizer removes the spec).
+// Deploying a spec flagged for deletion is rejected.
 //
 // `planTokens` are the plan tokens of the placements the caller reviewed (see [Service.PreviewPlacement]). Unless it
 // is nil, the token of the plan recomputed inside the transaction must be one of them, else Deploy writes nothing and
@@ -323,25 +281,20 @@ func (s *Service) Deploy(ctx context.Context, specID string, planTokens []string
 				if r, err = model.NewRollout(specID, step.agentID, ts.Generation()); err != nil {
 					return err
 				}
-				r.SetIntent(enum.RolloutIntentInstall)
 				install++
 			case deployUpdate:
 				if r.ObservedGeneration() == ts.Generation() && r.Status() == enum.SyncStatusSynced {
 					noop++
 					continue
 				}
-				if r.ActualTaskID() == "" {
-					r.SetIntent(enum.RolloutIntentInstall)
-					install++
-				} else {
-					r.SetIntent(enum.RolloutIntentUpdate)
-					update++
-				}
 				r.MarkPending(ts.Generation())
+				update++
 			case deployUninstall:
-				r.SetIntent(enum.RolloutIntentUninstall)
-				r.MarkPending(ts.Generation())
+				if err = tx.DeleteRollout(ctx, r.ID()); err != nil {
+					return err
+				}
 				uninstall++
+				continue
 			}
 			if err = tx.UpsertRollout(ctx, r); err != nil {
 				return err
@@ -383,8 +336,8 @@ func (s *Service) validateSpec(ctx context.Context, ts *model.Spec) error {
 		return err
 	}
 	// The envelope (slot, restart, timeout, backoff, runner labels) is what the
-	// proxy sends with the body; a spec it cannot convert is refused here.
-	if _, err := proxy.SpecToProto(ts); err != nil {
+	// manifest carries with the body; a spec it cannot convert is refused here.
+	if _, err := wire.SpecManifest(ts); err != nil {
 		return fmt.Errorf("%w: %v", storage.ErrInvalidArgument, err)
 	}
 	return nil

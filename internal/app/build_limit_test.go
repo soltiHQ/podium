@@ -16,7 +16,6 @@ import (
 	"github.com/soltiHQ/control-plane/internal/cluster/memory"
 	"github.com/soltiHQ/control-plane/internal/config"
 	"github.com/soltiHQ/control-plane/internal/event"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 	"golang.org/x/crypto/bcrypt"
@@ -48,8 +47,6 @@ func mainHandlerOf(t *testing.T, cfg config.Config, store storage.Storage, logge
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool := proxy.NewPool(nil, cfg.AgentAuth.Require)
-	t.Cleanup(func() { _ = pool.Close() })
 	events := event.NewHub(logger)
 	t.Cleanup(events.Close)
 	resolver, closeHosts, err := clientResolver(cfg, leadership)
@@ -59,9 +56,7 @@ func mainHandlerOf(t *testing.T, cfg config.Config, store storage.Storage, logge
 	if closeHosts != nil {
 		t.Cleanup(closeHosts)
 	}
-	handler, logs := buildMainHandler(cfg, logger, svc, authModel, pool, events, leadership, resolver, forwardTLS, nil)
-	t.Cleanup(logs.Close)
-	return handler
+	return buildMainHandler(cfg, logger, svc, authModel, events, leadership, resolver, forwardTLS, nil)
 }
 
 // The main listener has no limit on failed authentication: its credentials

@@ -35,7 +35,7 @@ func outcomeOf(err error) string {
 func deleteThenWrite(t *testing.T, s storage.Storage, marker string, del func(context.Context, storage.Storage) error) deleteOutcome {
 	t.Helper()
 	ctx := t.Context()
-	a, err := model.NewAgent(marker, marker, "http://"+marker)
+	a, err := model.NewAgent(marker, marker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestRaftDeleteOfAbsentRowMatchesMemory(t *testing.T) {
 			return tx.DeleteExecution(ctx, "absent")
 		}},
 		{"DeleteAgent of a row the transaction deleted", "not found", func(ctx context.Context, tx storage.Storage) error {
-			a, err := model.NewAgent("deleted-twice", "deleted twice", "http://deleted-twice")
+			a, err := model.NewAgent("deleted-twice", "deleted twice")
 			if err != nil {
 				return err
 			}

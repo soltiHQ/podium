@@ -45,7 +45,7 @@ func populateStore(t *testing.T, store *inmemory.Store) populated {
 	t.Helper()
 	ctx := context.Background()
 
-	a, err := model.NewAgent("a1", "agent-1", "http://a")
+	a, err := model.NewAgent("a1", "agent-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestFSM_RestoreOverwritesExisting(t *testing.T) {
 
 	dstStore := inmemory.New()
 	ctx := context.Background()
-	stale, _ := model.NewAgent("a999", "stale", "http://stale")
+	stale, _ := model.NewAgent("a999", "stale")
 	if err := dstStore.UpsertAgent(ctx, stale); err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestFSM_RestoreBadMagic(t *testing.T) {
 // surfaces the proto error without touching the destination store.
 func TestFSM_RestoreCorrupt(t *testing.T) {
 	dstStore := inmemory.New()
-	preexisting, _ := model.NewAgent("pre", "preexisting", "http://pre")
+	preexisting, _ := model.NewAgent("pre", "preexisting")
 	_ = dstStore.UpsertAgent(context.Background(), preexisting)
 
 	dstFSM := raftpkg.NewFSM(dstStore, event.NewHub(zerolog.Nop()), zerolog.Nop())

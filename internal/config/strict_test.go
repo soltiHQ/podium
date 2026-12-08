@@ -38,7 +38,7 @@ func TestUnknownKeyFailsWithPathAndLine(t *testing.T) {
 		{
 			name: "top level",
 			body: "# settings\nlisten: 1\n",
-			want: `config: %s:2: unknown key "listen" (known: agent_auth, auth, cluster, cors, events, grpc, history, http, http_discovery, lifecycle, log, ops, server, streams, sync, tls, triggers, trusted_proxies)`,
+			want: `config: %s:2: unknown key "listen" (known: agent_auth, auth, cluster, cors, events, grpc, history, http, lifecycle, log, ops, server, tls, triggers, trusted_proxies)`,
 		},
 		{
 			name: "nested",
@@ -243,7 +243,7 @@ func TestEnvNamesFollowYAMLPaths(t *testing.T) {
 		t.Fatalf("found only %d settings, the walk is broken", len(all))
 	}
 	for _, name := range []string{
-		"SOLTI_HTTP_READ_HEADER_TIMEOUT", "SOLTI_HTTP_DISCOVERY_ADDR", "SOLTI_CLUSTER_RAFT_TLS_CA_FILE",
+		"SOLTI_HTTP_READ_HEADER_TIMEOUT", "SOLTI_GRPC_ADDR", "SOLTI_CLUSTER_RAFT_TLS_CA_FILE",
 		"SOLTI_CLUSTER_DATABASE_URL", "SOLTI_CLUSTER_DATABASE_REPLICA_URL", "SOLTI_CLUSTER_DATABASE_MIGRATE",
 		"SOLTI_TRUSTED_PROXIES", "SOLTI_AGENT_AUTH_ENROLL_SECRET", "SOLTI_BOOTSTRAP_ADMIN_PASSWORD",
 	} {
@@ -433,8 +433,8 @@ func TestEnvValueErrorsNameTheVariable(t *testing.T) {
 	for _, tc := range []struct{ name, value, says string }{
 		{"SOLTI_HTTP_READ_TIMEOUT", "secret-ish", "not a valid duration"},
 		{"SOLTI_AGENT_AUTH_REQUIRE", "secret-ish", "not a valid boolean"},
-		{"SOLTI_SYNC_MAX_RETRIES", "secret-ish", "not a valid integer"},
-		{"SOLTI_SYNC_MAX_CONCURRENCY", "", "is empty"},
+		{"SOLTI_LIFECYCLE_INACTIVE_MULTIPLIER", "secret-ish", "not a valid integer"},
+		{"SOLTI_LIFECYCLE_MAX_CONCURRENCY", "", "is empty"},
 		{"SOLTI_HISTORY_ARCHIVE_MAX_BYTES", "99999999999999999999", "not a valid integer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -458,9 +458,7 @@ func TestEverySectionValidatedAtLoad(t *testing.T) {
 	rows := []struct{ section, env, value string }{
 		{"history", "SOLTI_HISTORY_ARCHIVE_RETENTION", "-1s"},
 		{"http", "SOLTI_HTTP_ADDR", ""},
-		{"http_discovery", "SOLTI_HTTP_DISCOVERY_ADDR", "8082"},
 		{"grpc", "SOLTI_GRPC_ADDR", ":70000"},
-		{"sync", "SOLTI_SYNC_TICK_INTERVAL", "-1s"},
 		{"lifecycle", "SOLTI_LIFECYCLE_MAX_CONCURRENCY", "-1"},
 		{"triggers", "SOLTI_TRIGGERS_DASHBOARD_REFRESH", "often"},
 		{"ops", "SOLTI_OPS_ADDR", "8081"},
@@ -469,7 +467,6 @@ func TestEverySectionValidatedAtLoad(t *testing.T) {
 		{"cors", "SOLTI_CORS_ALLOW_ORIGINS", "https://app.example.com/"},
 		{"cluster", "SOLTI_CLUSTER_BACKEND", "paxos"},
 		{"events", "SOLTI_EVENTS_COALESCE", "-1s"},
-		{"streams", "SOLTI_STREAMS_SUBSCRIBER_BUFFER", "-1"},
 		{"tls", "SOLTI_TLS_SERVER_CERT_FILE", "/only/a/cert.pem"},
 		{"agent_auth", "SOLTI_AGENT_AUTH_ENROLL_SECRET", "short"},
 		{"log", "SOLTI_LOG_LEVEL", "verbose"},
@@ -524,6 +521,27 @@ func TestStandaloneSettingsRefused(t *testing.T) {
 		{"data_dir", "cluster:\n  standalone:\n    data_dir: /var/lib/podium\n", "cluster.standalone"},
 		{"ephemeral", "cluster:\n  standalone:\n    ephemeral: true\n", "cluster.standalone"},
 		{"snapshot_threshold", "cluster:\n  standalone:\n    snapshot_threshold: 512\n", "cluster.standalone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeConfig(t, tc.body)
+			_, err := load("")
+			if err == nil || !strings.Contains(err.Error(), `unknown key "`+tc.key+`"`) {
+				t.Fatalf("error = %v, want an unknown key %q", err, tc.key)
+			}
+		})
+	}
+}
+
+// The settings of the removed push path fail loading: the HTTP discovery
+// listener, the sync runner, the log streams and the history collector's
+// budgets. A removed section is the unknown key, as cluster.standalone is; a
+// removed setting of a section that stays, history.collector, is the key itself.
+func TestRemovedKeyFailsLoading(t *testing.T) {
+	for _, tc := range []struct{ name, body, key string }{
+		{"http_discovery.addr", "http_discovery:\n  addr: :8082\n", "http_discovery"},
+		{"sync.tick_interval", "sync:\n  tick_interval: 2s\n", "sync"},
+		{"streams.subscriber_buffer", "streams:\n  subscriber_buffer: 64\n", "streams"},
+		{"history.collector.page_size", "history:\n  collector:\n    page_size: 256\n", "history.collector.page_size"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeConfig(t, tc.body)

@@ -6,12 +6,12 @@ import (
 	"strings"
 	"testing"
 
-	proxyv1 "github.com/soltiHQ/control-plane/api/proxy/v1"
+	restv1 "github.com/soltiHQ/control-plane/api/rest/v1"
 )
 
 func TestTaskInspectorIsolatesSwapAndDoesNotLoadCollapsed(t *testing.T) {
 	var buf bytes.Buffer
-	if err := TaskRows("agent", []proxyv1.Task{{ID: "task", UID: "uid", Slot: "lane", Status: "running"}}).Render(context.Background(), &buf); err != nil {
+	if err := TaskRows("agent", []restv1.AgentTask{{ID: "task", UID: "uid", Slot: "lane", Status: "running"}}).Render(context.Background(), &buf); err != nil {
 		t.Fatal(err)
 	}
 	html := buf.String()

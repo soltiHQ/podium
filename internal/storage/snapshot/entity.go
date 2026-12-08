@@ -221,7 +221,7 @@ func MarshalRolloutJSON(r *model.Rollout) ([]byte, error) {
 	if r == nil {
 		return nil, refused("rollout", "it is nil")
 	}
-	if err := carried("rollout", false, r.CreatedAt(), r.UpdatedAt(), r.LastPushedAt(), r.LastSyncedAt()); err != nil {
+	if err := carried("rollout", false, r.CreatedAt(), r.UpdatedAt(), r.LastSyncedAt()); err != nil {
 		return nil, err
 	}
 	return encode("rollout", wire.RolloutToProto(r))

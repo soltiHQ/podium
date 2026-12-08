@@ -16,13 +16,9 @@ import (
 // syncParams is what agent-a reports in a sync at the given uptime.
 func syncParams(uptime int64) model.AgentParams {
 	return model.AgentParams{
-		ID:                 "agent-a",
-		Name:               "Agent A",
-		Endpoint:           "http://10.0.0.5:8085",
-		EndpointType:       2,
-		APIVersion:         1,
-		UptimeSeconds:      uptime,
-		HeartbeatIntervalS: 30,
+		ID:            "agent-a",
+		Name:          "Agent A",
+		UptimeSeconds: uptime,
 		Capabilities: []model.RunnerCapability{{
 			Name:      "subprocess",
 			Labels:    map[string]string{"zone": "eu"},
@@ -60,8 +56,6 @@ func TestUpsertReportsWhatTheSyncChanged(t *testing.T) {
 		{name: "new agent", want: UpsertResult{Visible: true, Reconnected: true}},
 		{name: "heartbeat", stored: true},
 		{name: "heartbeat at the same uptime", stored: true, sync: func(p *model.AgentParams) { p.UptimeSeconds = 100 }},
-		{name: "heartbeat with another interval", stored: true, sync: func(p *model.AgentParams) { p.HeartbeatIntervalS = 60 }},
-		{name: "heartbeat that reports no interval", stored: true, sync: func(p *model.AgentParams) { p.HeartbeatIntervalS = 0 }},
 		{name: "operator labels survive a heartbeat", stored: true, before: func(t *testing.T, _ *inmemory.Store, svc *Service) {
 			t.Helper()
 			if _, err := svc.PatchLabels(context.Background(), PatchLabels{ID: "agent-a", Labels: map[string]string{"env": "prod"}}); err != nil {
@@ -69,7 +63,6 @@ func TestUpsertReportsWhatTheSyncChanged(t *testing.T) {
 			}
 		}, keeps: map[string]string{"env": "prod"}},
 		{name: "name", stored: true, sync: func(p *model.AgentParams) { p.Name = "Renamed" }, want: UpsertResult{Visible: true}},
-		{name: "endpoint", stored: true, sync: func(p *model.AgentParams) { p.Endpoint = "http://10.0.0.6:8085" }, want: UpsertResult{Visible: true}},
 		{name: "runner added", stored: true, sync: func(p *model.AgentParams) {
 			p.Capabilities = append(p.Capabilities, model.RunnerCapability{Name: "container"})
 		}, want: UpsertResult{Visible: true}},

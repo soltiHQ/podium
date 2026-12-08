@@ -62,7 +62,7 @@ func TestCompactionKnobsApplied(t *testing.T) {
 
 		ctx := context.Background()
 		for i := range 3 * threshold {
-			agent, err := model.NewAgent(fmt.Sprintf("a%d", i), "agent", "http://agent")
+			agent, err := model.NewAgent(fmt.Sprintf("a%d", i), "agent")
 			if err != nil {
 				t.Fatal(err)
 			}

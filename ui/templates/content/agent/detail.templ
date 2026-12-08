@@ -33,9 +33,7 @@ templ Identity(a restv1.Agent, p policy.AgentDetail) {
 						<dl class="space-y-3">
 							@visual.KV("Agent ID", a.ID)
 							@visual.KV("Name", a.Name)
-							@visual.KV("Endpoint", a.Endpoint)
- @visual.KV("Transport",a.EndpointType+" / "+a.APIVersion)
- @visual.KV("Last heartbeat",a.LastSeenAt)
+							@visual.KV("Last heartbeat", a.LastSeenAt)
 							@visual.KV("Platform", a.Platform)
 							@visual.KV("OS", a.OS)
 							@visual.KV("Arch", a.Arch)
