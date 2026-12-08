@@ -551,6 +551,7 @@ type Storage interface {
 	ExecutionStore
 	WorkloadSchemaStore
 	StoreMetaStore
+	AgentTaskStore
 	CredentialStore
 	FilterFactory
 	VerifierStore

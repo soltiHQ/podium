@@ -358,3 +358,25 @@ func UnmarshalStoreMetaJSON(b []byte) (*model.StoreMeta, error) {
 	m, err := wire.StoreMetaFromProto(&msg)
 	return restored("store meta", m, err)
 }
+
+// MarshalAgentTaskJSON encodes t as the JSON of raftv1.AgentTaskMsg.
+func MarshalAgentTaskJSON(t *model.AgentTask) ([]byte, error) {
+	if t == nil {
+		return nil, refused("agent task", "it is nil")
+	}
+	if err := carried("agent task", false, t.ReportedAt(), t.CreatedAt()); err != nil {
+		return nil, err
+	}
+	return encode("agent task", wire.AgentTaskToProto(t))
+}
+
+// UnmarshalAgentTaskJSON decodes the agent task MarshalAgentTaskJSON encoded;
+// the model checks its agent ID and name again.
+func UnmarshalAgentTaskJSON(b []byte) (*model.AgentTask, error) {
+	var m raftv1.AgentTaskMsg
+	if err := decode("agent task", b, &m); err != nil {
+		return nil, err
+	}
+	t, err := wire.AgentTaskFromProto(&m)
+	return restored("agent task", t, err)
+}

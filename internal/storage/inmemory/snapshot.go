@@ -25,6 +25,8 @@ type SnapshotContent struct {
 
 	// StoreMeta is the store meta, nil for a store without one.
 	StoreMeta *model.StoreMeta
+
+	AgentTasks []*model.AgentTask
 }
 
 // SnapshotForRaft returns a consistent point-in-time snapshot of every entity.
@@ -52,6 +54,8 @@ func (s *Store) SnapshotForRaft() SnapshotContent {
 		WorkloadSchemas: valuesOf(snap.workloadSchemas),
 
 		StoreMeta: snap.meta.Clone(),
+
+		AgentTasks: valuesOf(snap.agentTasks),
 	}
 }
 
@@ -78,6 +82,8 @@ func (s *Store) RestoreFromSnapshot(c SnapshotContent) {
 		workloadSchemas: indexByID(c.WorkloadSchemas),
 
 		meta: c.StoreMeta.Clone(),
+
+		agentTasks: indexByID(c.AgentTasks),
 	})
 }
 

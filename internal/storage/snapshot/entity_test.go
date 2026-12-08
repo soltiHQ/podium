@@ -428,3 +428,33 @@ func TestEntityJSONRefusesACorruptBody(t *testing.T) {
 		})
 	}
 }
+
+// TestAgentTaskJSONRoundTrip writes a task with a status and a NUL in its text,
+// and reads it back; a body that is not the message is corrupt.
+func TestAgentTaskJSONRoundTrip(t *testing.T) {
+	msg := "exit" + nul
+	want, err := model.NewAgentTask("agent-1", "job"+nul, "uid", 4, "store", &taskv1.TaskStatus{Phase: taskv1.TaskPhase_TASK_PHASE_FAILED, Error: &msg},
+		"refused"+nul, created, created)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := snapshot.MarshalAgentTaskJSON(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := snapshot.UnmarshalAgentTaskJSON(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(wire.AgentTaskToProto(got), wire.AgentTaskToProto(want)) {
+		t.Errorf("round trip:\n got %v\nwant %v", wire.AgentTaskToProto(got), wire.AgentTaskToProto(want))
+	}
+	if _, err := snapshot.MarshalAgentTaskJSON(nil); !errors.Is(err, storage.ErrInvalidArgument) {
+		t.Errorf("a nil task: err = %v, want ErrInvalidArgument", err)
+	}
+	for _, body := range []string{`{`, `{"name":"job"}`, `{"agentId":"a"}`} {
+		if _, err := snapshot.UnmarshalAgentTaskJSON([]byte(body)); !errors.Is(err, storage.ErrInternal) {
+			t.Errorf("body %q: err = %v, want ErrInternal", body, err)
+		}
+	}
+}

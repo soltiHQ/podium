@@ -395,3 +395,60 @@ func TestSnapshotV4DecodesWithoutStoreMeta(t *testing.T) {
 		t.Fatalf("GetStoreMeta after restoring a version-4 snapshot: %v, want ErrNotFound", err)
 	}
 }
+
+// A snapshot carries the reported agent tasks in field 14, orphans included, and
+// reads them back; one with a task without an agent ID, or a task listed twice,
+// is refused.
+func TestSnapshotRoundTripsAgentTasks(t *testing.T) {
+	msg := "exit 3"
+	status := &taskv1.TaskStatus{
+		Phase: taskv1.TaskPhase_TASK_PHASE_FAILED, Error: &msg,
+		Conditions: []*taskv1.TaskCondition{{Type: "Ready", Reason: "Crashed"}},
+	}
+	own, err := model.NewAgentTask("agent-1", "job", "uid-1", 4, strings.Repeat("ab", 16), status, "refused", time.Unix(3000, 5), time.Unix(2000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphan, err := model.NewAgentTask("agent-1", "old", "uid-2", 1, strings.Repeat("cd", 16), nil, "", time.Unix(3000, 6), time.Unix(2000, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := snapshot.Marshal(inmemory.SnapshotContent{AgentTasks: []*model.AgentTask{orphan, own}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m raftv1.Snapshot
+	if err := proto.Unmarshal(data, &m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.GetAgentTasks()) != 2 || m.GetAgentTasks()[0].GetName() != "job" {
+		t.Fatalf("field 14 holds %v, want the two tasks by ID", m.GetAgentTasks())
+	}
+	out, err := snapshot.Unmarshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.AgentTasks) != 2 || !proto.Equal(wire.AgentTaskToProto(out.AgentTasks[0]), wire.AgentTaskToProto(own)) ||
+		!proto.Equal(wire.AgentTaskToProto(out.AgentTasks[1]), wire.AgentTaskToProto(orphan)) {
+		t.Fatalf("agent tasks decoded as %v", out.AgentTasks)
+	}
+	if again, err := snapshot.Marshal(out); err != nil || !bytes.Equal(again, data) {
+		t.Fatalf("the decoded snapshot encodes differently: %v", err)
+	}
+
+	if _, err := snapshot.Marshal(inmemory.SnapshotContent{AgentTasks: []*model.AgentTask{own, own}}); err == nil {
+		t.Error("a snapshot with a task twice encoded")
+	}
+	if _, err := snapshot.Marshal(inmemory.SnapshotContent{AgentTasks: []*model.AgentTask{{}}}); err == nil {
+		t.Error("the zero task encoded")
+	}
+	bad := proto.Clone(&m).(*raftv1.Snapshot)
+	bad.AgentTasks[0].AgentId = ""
+	raw, err := proto.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot.Unmarshal(raw); err == nil {
+		t.Error("a task without an agent ID decoded")
+	}
+}

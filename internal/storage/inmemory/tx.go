@@ -2,6 +2,7 @@ package inmemory
 
 import (
 	"context"
+	"maps"
 
 	"github.com/soltiHQ/control-plane/domain"
 	"github.com/soltiHQ/control-plane/domain/model"
@@ -25,7 +26,8 @@ type snapshot struct {
 
 	workloadSchemas map[string]*model.WorkloadSchema
 
-	meta *model.StoreMeta
+	meta       *model.StoreMeta
+	agentTasks map[string]*model.AgentTask
 }
 
 func (s *state) takeSnapshot() snapshot {
@@ -43,7 +45,8 @@ func (s *state) takeSnapshot() snapshot {
 
 		workloadSchemas: copyMap(s.workloadSchemas),
 
-		meta: s.meta,
+		meta:       s.meta,
+		agentTasks: maps.Clone(s.agentTasks),
 	}
 }
 
@@ -60,6 +63,7 @@ func (s *state) restoreSnapshot(snap snapshot) {
 	restoreMap(s.executions, snap.executions)
 	restoreMap(s.workloadSchemas, snap.workloadSchemas)
 	s.meta = snap.meta
+	s.agentTasks = snap.agentTasks
 }
 
 func copyMap[T domain.Entity[T]](g *GenericStore[T]) map[string]T {

@@ -1088,6 +1088,69 @@ func readYourWrites() []rywCase {
 			},
 		},
 
+		// Agent tasks.
+		{
+			"ListAgentTasks/created, replaced and deleted", "ListAgentTasks",
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				return errors.Join(
+					tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-c", 1)),
+					tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-a", 1)),
+					tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-b", 7)),
+					tx.DeleteAgentTask(ctx, "agent-b", "task-d"),
+				)
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				rows, err := tx.ListAgentTasks(t.Context(), "agent-b")
+				if err != nil {
+					return err
+				}
+				names := make([]string, len(rows))
+				for i, r := range rows {
+					names[i] = r.Name()
+				}
+				if want := []string{"task-a", "task-b", "task-c"}; !slices.Equal(names, want) {
+					return fmt.Errorf("got %v, want %v", names, want)
+				}
+				return field("generation of task-b", strconv.FormatUint(rows[1].Generation(), 10), "7")
+			},
+		},
+		{
+			"ListAgentTasks/bulk deleted", "ListAgentTasks",
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				return errors.Join(
+					tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-a", 1)),
+					tx.DeleteAgentTasksByAgent(ctx, "agent-b"),
+					tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-c", 1)),
+					tx.DeleteAgentTask(ctx, "agent-b", "task-never"),
+					tx.DeleteAgentTasksByAgent(ctx, "agent-f"),
+				)
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				rows, err := tx.ListAgentTasks(ctx, "agent-b")
+				if err != nil {
+					return err
+				}
+				if len(rows) != 1 || rows[0].Name() != "task-c" {
+					return fmt.Errorf("agent-b: got %d rows, want task-c alone", len(rows))
+				}
+				kept, err := tx.ListAgentTasks(ctx, "agent-d")
+				if err != nil {
+					return err
+				}
+				if len(kept) != 1 || kept[0].Name() != "task-x" {
+					return fmt.Errorf("agent-d: got %d rows, want task-x alone", len(kept))
+				}
+				none, err := tx.ListAgentTasks(ctx, "agent-f")
+				if err != nil || none == nil || len(none) != 0 {
+					return fmt.Errorf("agent-f: %v, %v, want an empty list", none, err)
+				}
+				return nil
+			},
+		},
+
 		// Store meta.
 		{
 			"GetStoreMeta/created", "GetStoreMeta",
@@ -1339,6 +1402,9 @@ func seed(t *testing.T, tx storage.Storage) error {
 		tx.UpsertExecution(ctx, execution(t, "b", 3)),
 		tx.UpsertExecution(ctx, execution(t, "d", 1)),
 		tx.UpsertExecution(ctx, execution(t, "f", 2)),
+		tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-b", 1)),
+		tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-d", 1)),
+		tx.UpsertAgentTask(ctx, agentTask(t, "agent-d", "task-x", 1)),
 	)
 }
 
@@ -1601,4 +1667,15 @@ func storeMeta(t *testing.T, created int) *model.StoreMeta {
 		t.Fatal(err)
 	}
 	return m
+}
+
+// agentTask returns the task name of agent agentID at generation gen, created at
+// the epoch.
+func agentTask(t *testing.T, agentID, name string, gen uint64) *model.AgentTask {
+	t.Helper()
+	task, err := model.NewAgentTask(agentID, name, "uid-"+name, gen, strings.Repeat("5e", 16), nil, "", minute(1), minute(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task
 }

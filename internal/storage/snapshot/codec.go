@@ -44,6 +44,7 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 	content.Rollouts = sortedEntities(content.Rollouts)
 	content.Executions = sortedEntities(content.Executions)
 	content.WorkloadSchemas = sortedEntities(content.WorkloadSchemas)
+	content.AgentTasks = sortedEntities(content.AgentTasks)
 	msg := &raftv1.Snapshot{
 		Header: &raftv1.SnapshotHeader{
 			Magic:   Magic,
@@ -61,6 +62,7 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 		Executions:       make([]*raftv1.ExecutionRecordMsg, 0, len(content.Executions)),
 		WorkloadSchemas:  make([]*raftv1.WorkloadSchemaMsg, 0, len(content.WorkloadSchemas)),
 		StoreMeta:        wire.StoreMetaToProto(content.StoreMeta),
+		AgentTasks:       make([]*raftv1.AgentTaskMsg, 0, len(content.AgentTasks)),
 	}
 	for _, a := range content.Agents {
 		msg.Agents = append(msg.Agents, wire.AgentToProto(a))
@@ -100,6 +102,9 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 	for _, w := range content.WorkloadSchemas {
 		msg.WorkloadSchemas = append(msg.WorkloadSchemas, wire.WorkloadSchemaToProto(w))
 	}
+	for _, t := range content.AgentTasks {
+		msg.AgentTasks = append(msg.AgentTasks, wire.AgentTaskToProto(t))
+	}
 
 	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(msg)
 	if err != nil {
@@ -113,7 +118,7 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 // Snapshots of versions 3 and 4 decode with the fields the schema has since
 // reserved discarded: the agent's endpoint, endpoint type, API version and
 // heartbeat interval, and the rollout's task ID, attempts, intent and last push.
-// Their writers wrote no store meta.
+// Their writers wrote no store meta and no agent tasks.
 func Unmarshal(data []byte) (inmemory.SnapshotContent, error) {
 	var content inmemory.SnapshotContent
 	version, err := validateHeader(data)
@@ -221,6 +226,14 @@ func Unmarshal(data []byte) (inmemory.SnapshotContent, error) {
 		content.WorkloadSchemas = append(content.WorkloadSchemas, w)
 	}
 
+	for _, m := range snap.GetAgentTasks() {
+		t, err := wire.AgentTaskFromProto(m)
+		if err != nil {
+			return content, fmt.Errorf("storage snapshot: agent task: %w", err)
+		}
+		content.AgentTasks = append(content.AgentTasks, t)
+	}
+
 	if m := snap.GetStoreMeta(); m != nil {
 		meta, err := wire.StoreMetaFromProto(m)
 		if err != nil {
@@ -275,6 +288,9 @@ func validate(c inmemory.SnapshotContent) error {
 	}
 	if err := validateEntities(c.WorkloadSchemas); err != nil {
 		return fmt.Errorf("storage snapshot: workload schemas: %w", err)
+	}
+	if err := validateEntities(c.AgentTasks); err != nil {
+		return fmt.Errorf("storage snapshot: agent tasks: %w", err)
 	}
 	if m := c.StoreMeta; m != nil && (m.ID() == "" || m.CreatedAt().IsZero()) {
 		return fmt.Errorf("storage snapshot: invalid store meta")

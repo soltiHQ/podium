@@ -19,6 +19,7 @@ import (
 // entityTables are the tables that hold the entities, one per entity group.
 var entityTables = []string{
 	"podium_agent_credentials",
+	"podium_agent_tasks",
 	"podium_agents",
 	"podium_credentials",
 	"podium_executions",

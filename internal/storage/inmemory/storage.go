@@ -47,6 +47,9 @@ type state struct {
 
 	// meta is the store meta, nil before it is created; the gate guards it.
 	meta *model.StoreMeta
+
+	// agentTasks are the reported agent tasks by ID; the gate guards them.
+	agentTasks map[string]*model.AgentTask
 }
 
 // New creates a new in-memory store with an empty state.
@@ -64,6 +67,8 @@ func New() *Store {
 		executions:  NewGenericStore[*model.ExecutionRecord](),
 
 		workloadSchemas: NewGenericStore[*model.WorkloadSchema](),
+
+		agentTasks: make(map[string]*model.AgentTask),
 	}}
 }
 

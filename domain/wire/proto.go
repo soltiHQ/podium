@@ -593,3 +593,31 @@ func StoreMetaFromProto(m *raftv1.StoreMetaMsg) (*model.StoreMeta, error) {
 	}
 	return model.RestoreStoreMeta(m.GetId(), timeFromUnixNano(m.GetCreatedAtNs()), m.GetRevision(), m.GetNextLogId())
 }
+
+// AgentTaskToProto encodes the reported agent task as raft's message.
+func AgentTaskToProto(t *model.AgentTask) *raftv1.AgentTaskMsg {
+	if t == nil {
+		return nil
+	}
+	return &raftv1.AgentTaskMsg{
+		AgentId:      t.AgentID(),
+		Name:         t.Name(),
+		Uid:          t.UID(),
+		Generation:   t.Generation(),
+		StoreId:      t.StoreID(),
+		Status:       t.Status(),
+		ApplyError:   t.ApplyError(),
+		ReportedAtNs: timeToUnixNano(t.ReportedAt()),
+		CreatedAtNs:  timeToUnixNano(t.CreatedAt()),
+	}
+}
+
+// AgentTaskFromProto decodes raft's message; the model checks the agent ID and
+// the name.
+func AgentTaskFromProto(m *raftv1.AgentTaskMsg) (*model.AgentTask, error) {
+	if m == nil {
+		return nil, fmt.Errorf("agent task: missing message")
+	}
+	return model.NewAgentTask(m.GetAgentId(), m.GetName(), m.GetUid(), m.GetGeneration(), m.GetStoreId(), m.GetStatus(),
+		m.GetApplyError(), timeFromUnixNano(m.GetReportedAtNs()), timeFromUnixNano(m.GetCreatedAtNs()))
+}

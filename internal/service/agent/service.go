@@ -619,11 +619,11 @@ func generationFloor(now time.Time) uint32 {
 	}
 }
 
-// Delete removes the agent's row, if it has one, and every rollout of the agent
-// ID in one transaction, so that an agent never loses its rollouts and keeps its
-// row, or the reverse. It returns the row it removed, nil when there was none:
-// lifecycle deletion drops the row and leaves the rollouts, which this drops. The
-// credential of the agent stays, and so does its execution history: an agent that
+// Delete removes the agent's row, if it has one, every rollout of the agent ID
+// and every task it reported, orphans included, in one transaction, so that an
+// agent never loses its rollouts and keeps its row, or the reverse. It returns
+// the row it removed, nil when there was none: lifecycle deletion drops the row
+// and leaves the rollouts, which this drops. The credential of the agent stays, and so does its execution history: an agent that
 // still runs registers again at its next sync, with its credential, and without
 // the labels operators set and without rollouts. ErrNotFound when the store holds
 // neither a row nor a rollout of the ID.
@@ -653,6 +653,9 @@ func (s *Service) Delete(ctx context.Context, id string) (*model.Agent, error) {
 			if err = tx.DeleteRollout(ctx, ro.ID()); err != nil {
 				return err
 			}
+		}
+		if err = tx.DeleteAgentTasksByAgent(ctx, id); err != nil {
+			return err
 		}
 		if ag != nil {
 			if err = tx.DeleteAgent(ctx, id); err != nil {

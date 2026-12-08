@@ -152,6 +152,16 @@ func applyOp(ctx context.Context, dst storage.Storage, op *raftv1.Op) error {
 			return err
 		}
 		return dst.UpsertStoreMeta(ctx, m)
+	case *raftv1.Op_AgentTaskUpsert:
+		t, err := wire.AgentTaskFromProto(v.AgentTaskUpsert)
+		if err != nil {
+			return err
+		}
+		return dst.UpsertAgentTask(ctx, t)
+	case *raftv1.Op_AgentTaskDelete:
+		return dst.DeleteAgentTask(ctx, v.AgentTaskDelete.GetAgentId(), v.AgentTaskDelete.GetName())
+	case *raftv1.Op_AgentTasksDeleteByAgent:
+		return dst.DeleteAgentTasksByAgent(ctx, v.AgentTasksDeleteByAgent)
 	default:
 		return fmt.Errorf("%w: %T", wire.ErrUnknownOp, op.GetOp())
 	}

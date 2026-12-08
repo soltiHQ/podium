@@ -17,6 +17,7 @@ import (
 // it here, as TestMigrateCreatesSchema checks.
 var schemaTables = []string{
 	"podium_agent_credentials",
+	"podium_agent_tasks",
 	"podium_agents",
 	"podium_credentials",
 	"podium_events",

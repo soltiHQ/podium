@@ -61,6 +61,8 @@ type Tx struct {
 
 	// meta is the store meta the transaction wrote, nil for none.
 	meta *model.StoreMeta
+
+	agentTasks writes[*model.AgentTask]
 }
 
 // New starts a transaction over base.

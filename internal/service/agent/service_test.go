@@ -111,3 +111,39 @@ func TestUpsertNewAgentTakesNextRevision(t *testing.T) {
 		t.Fatalf("the row of the agent enrolled again has revision %d and purge %v, want the store's next, 5, and no purge", got.Revision(), got.PurgeOrphans())
 	}
 }
+
+// Delete drops the tasks the agent reported, orphans included, with its row, and
+// leaves the tasks of other agents.
+func TestDeleteDropsReportedTasks(t *testing.T) {
+	ctx := context.Background()
+	store := storeWithMeta(t)
+	svc := New(store, zerolog.Nop())
+	a, err := model.NewAgentFrom(syncParams(100))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Upsert(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range []struct{ agent, name, store string }{
+		{"agent-a", "own", "store-1"}, {"agent-a", "orphan", "store-2"}, {"agent-b", "own", "store-1"},
+	} {
+		row, err := model.NewAgentTask(task.agent, task.name, "uid", 1, task.store, nil, "", time.Unix(2000, 0), time.Unix(1000, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertAgentTask(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := svc.Delete(ctx, "agent-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.ListAgentTasks(ctx, "agent-a"); err != nil || len(got) != 0 {
+		t.Fatalf("tasks of the deleted agent: %v, %v, want none", got, err)
+	}
+	if got, err := store.ListAgentTasks(ctx, "agent-b"); err != nil || len(got) != 1 {
+		t.Fatalf("tasks of another agent: %v, %v, want its one", got, err)
+	}
+}

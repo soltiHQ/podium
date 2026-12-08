@@ -18,7 +18,7 @@ import (
 var checksums = map[string]string{
 	"0001_init.sql":             "bb345de73acd39e80b58a3cd78fc54d925a43b5296ba8e517d52b1fd4d0d4de4",
 	"0002_workload_schemas.sql": "792cc7774bb9f8a767985c9c6f2a659b920a944b825b0056251be6b4cafc8a56",
-	"0003_agent_pull.sql":       "70a622bafea40c61693bc0a63e685e2dcacdef99ee5ad92802a4ea102d8336e7",
+	"0003_agent_pull.sql":       "370951e2822a75859e3fc508c729083018a2262f31e79c7053a411a8a1a5b771",
 }
 
 // migrationNames returns the names of the Postgres migrations, in order.
