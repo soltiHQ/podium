@@ -28,8 +28,8 @@ func storeWithMeta(t *testing.T) *inmemory.Store {
 // the upsert, so that an agent deleted and enrolled again gets a revision above
 // every one its old row had. A sync of an existing row keeps the row's revision
 // and purge request, and stores the applied revision, store and time it
-// reports. Without a store meta a new row is refused, wrapping
-// storage.ErrNotFound, and nothing is written.
+// reports. Without a store meta a new row is refused with
+// storage.ErrNoStoreMeta, an ErrUnavailable, and nothing is written.
 func TestUpsertNewAgentTakesNextRevision(t *testing.T) {
 	ctx := context.Background()
 	store := inmemory.New()
@@ -51,8 +51,8 @@ func TestUpsertNewAgentTakesNextRevision(t *testing.T) {
 		return a
 	}
 
-	if _, err := svc.Upsert(ctx, sync(100)); !errors.Is(err, storage.ErrNotFound) {
-		t.Fatalf("Upsert of a new agent without a store meta: %v, want ErrNotFound", err)
+	if _, err := svc.Upsert(ctx, sync(100)); !errors.Is(err, storage.ErrNoStoreMeta) || !errors.Is(err, storage.ErrUnavailable) || errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Upsert of a new agent without a store meta: %v, want ErrNoStoreMeta, an ErrUnavailable and no ErrNotFound", err)
 	}
 	if _, err := store.GetAgent(ctx, "agent-a"); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("the refused upsert stored a row: %v", err)

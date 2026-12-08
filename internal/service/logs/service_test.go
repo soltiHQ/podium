@@ -472,6 +472,21 @@ func TestAppendRefusesUntilResumed(t *testing.T) {
 	})
 }
 
+// Append to a store whose leader has yet to create its store meta is refused
+// with storage.ErrNoStoreMeta, a retryable ErrUnavailable, and stores nothing.
+func TestAppendWithoutStoreMetaIsUnavailable(t *testing.T) {
+	store := inmemory.New()
+	svc := resumed(t, store, logs.Config{}, newClock())
+	err := svc.Append(t.Context(), agentID, []*model.LogRecord{rec(t, 1, 1, 70)})
+	if !errors.Is(err, storage.ErrNoStoreMeta) || !errors.Is(err, storage.ErrUnavailable) || errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Append without a store meta: %v, want ErrNoStoreMeta, an ErrUnavailable and no ErrNotFound", err)
+	}
+	got, err := store.ListLogRecords(t.Context(), storage.LogQuery{AgentID: agentID, TaskUID: taskUID, Limit: 10})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("the refused append stored %d records: %v", len(got), err)
+	}
+}
+
 // A batch sent again is stored once, and one that overlaps the last keeps only
 // its new lines: a line at or below the highest sequence stored for its run and
 // stream is dropped, as is a second start or end of a run; a lagged record is

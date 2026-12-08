@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
+	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/domain/wire"
 	"github.com/soltiHQ/control-plane/internal/service"
@@ -164,7 +165,7 @@ func (s *Service) Upsert(ctx context.Context, ts *model.Spec, expectedVersion in
 // Delete drops a spec and all its rollouts at once, in one transaction that
 // issues the agent of each rollout the next revision of the store
 // (storage.BumpAgentRevision). A store without its store meta refuses to delete
-// a spec that has rollouts, as storage.ErrUnavailable.
+// a spec that has rollouts, with storage.ErrNoStoreMeta.
 func (s *Service) Delete(ctx context.Context, id string) error {
 	if id == "" {
 		return storage.ErrInvalidArgument
@@ -177,11 +178,6 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 		rollouts, err := storage.AllRollouts(ctx, tx, tx.BuildRolloutFilter(storage.RolloutQueryCriteria{SpecID: id}))
 		if err != nil {
 			return err
-		}
-		if len(rollouts) > 0 {
-			if _, err := storeMeta(ctx, tx); err != nil {
-				return err
-			}
 		}
 		if err := tx.DeleteRolloutsBySpec(ctx, id); err != nil {
 			return err
@@ -226,17 +222,20 @@ func (s *Service) RolloutsBySpec(ctx context.Context, specID string) ([]*model.R
 
 // Deploy is the reconciler that maps the current desired state (spec targets + spec generation) onto the set of Rollout records.
 // A rollout holds what its agent is to run: the manifest of the spec generation, labelled with the store (wire.SpecManifest).
-// It is idempotent: clicking Deploy on a spec whose rollouts all hold the manifest of its generation is a no-op.
+// Clicking Deploy on a spec whose rollouts are all synced with the manifest is a no-op.
 //
 // For each agent:
-//   - Agent in `spec.Targets`, no rollout yet                            → create, pending with the manifest
-//   - Agent in `spec.Targets`, rollout of another generation or manifest → pending with the manifest
-//   - Agent in `spec.Targets`, rollout of the generation and manifest    → leave
-//   - Agent NOT in `spec.Targets`, rollout exists                        → delete the rollout
+//   - Agent in `spec.Targets`, no rollout yet         → create, pending with the manifest
+//   - Agent in `spec.Targets`, rollout synced with it → leave
+//   - Agent in `spec.Targets`, any other rollout      → pending with the manifest
+//   - Agent NOT in `spec.Targets`, rollout exists     → delete the rollout
 //
-// Each agent whose rollout it creates, changes or deletes gets the next revision of the store, once, in the same
-// transaction (storage.BumpAgentRevision); a rollout it creates or changes records that revision. A store without its
-// store meta refuses a deploy that acts on an agent, as storage.ErrUnavailable.
+// A rollout synced with the manifest is synced at the spec generation and holds the manifest. Any other rollout of a
+// target, failed, pending or of an older generation, is deployed again: a deploy retries a failed rollout.
+//
+// Each agent whose rollout it creates, deploys again or deletes gets the next revision of the store, once, in the same
+// transaction (storage.BumpAgentRevision); a rollout it creates or deploys again records that revision. A store without
+// its store meta refuses a deploy that acts on an agent, with storage.ErrNoStoreMeta.
 //
 // Deploying a spec flagged for deletion is rejected.
 //
@@ -282,7 +281,7 @@ func (s *Service) Deploy(ctx context.Context, specID string, planTokens []string
 		if len(steps) == 0 {
 			return nil
 		}
-		meta, err := storeMeta(ctx, tx)
+		meta, err := storage.RequireStoreMeta(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -303,7 +302,7 @@ func (s *Service) Deploy(ctx context.Context, specID string, planTokens []string
 				}
 				install++
 			case deployUpdate:
-				if r.DesiredGeneration() == generation && proto.Equal(r.Manifest(), manifest) {
+				if r.Status() == enum.SyncStatusSynced && r.ObservedGeneration() == generation && proto.Equal(r.Manifest(), manifest) {
 					noop++
 					continue
 				}
@@ -349,21 +348,6 @@ func (s *Service) Deploy(ctx context.Context, specID string, planTokens []string
 		Int("noop", noop).
 		Msg("deploy reconciled rollouts")
 	return nil
-}
-
-// errNoStoreMeta refuses a write that changes the desired state of an agent
-// while the store has no store meta, which its leader creates: the write
-// succeeds once the store has one. It is storage.ErrUnavailable, so that the
-// client is told to retry, not that the spec is missing.
-var errNoStoreMeta = fmt.Errorf("%w: spec: the store has no store meta yet", storage.ErrUnavailable)
-
-// storeMeta returns the store meta of tx, errNoStoreMeta when it has none.
-func storeMeta(ctx context.Context, tx storage.Storage) (*model.StoreMeta, error) {
-	meta, err := tx.GetStoreMeta(ctx)
-	if errors.Is(err, storage.ErrNotFound) {
-		return nil, errNoStoreMeta
-	}
-	return meta, err
 }
 
 // bumpRevision issues the agent agentID the next revision of the store in tx

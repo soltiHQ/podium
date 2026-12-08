@@ -124,6 +124,9 @@ func TestDeployFreshTargetsInstall(t *testing.T) {
 	}
 }
 
+// Deploy leaves a rollout synced at the spec generation with its manifest, and
+// gives its agent no revision; a rollout still pending is deployed again, with a
+// new revision of its agent.
 func TestDeploySkipsAlreadySyncedAtSameGeneration(t *testing.T) {
 	svc, store := mkService(t)
 	mkSpec(t, svc, store, "sp-1", []string{"agent-a", "agent-b"})
@@ -134,6 +137,7 @@ func TestDeploySkipsAlreadySyncedAtSameGeneration(t *testing.T) {
 	rA.MarkSynced(1)
 	_ = store.UpsertRollout(context.Background(), rA)
 	synced, _ := store.GetRollout(context.Background(), rA.ID())
+	metaBefore, before := revisions(t, store, "agent-a", "agent-b")
 
 	if err := svc.Deploy(context.Background(), "sp-1", nil); err != nil {
 		t.Fatalf("Deploy: %v", err)
@@ -146,6 +150,49 @@ func TestDeploySkipsAlreadySyncedAtSameGeneration(t *testing.T) {
 	rB, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-b"))
 	if rB.Status() != enum.SyncStatusPending {
 		t.Errorf("never-synced agent-b status: got %s, want pending", rB.Status())
+	}
+	metaAfter, after := revisions(t, store, "agent-a", "agent-b")
+	if metaAfter != metaBefore+1 || after["agent-a"] != before["agent-a"] || after["agent-b"] <= before["agent-b"] || rB.Revision() != after["agent-b"] {
+		t.Errorf("revisions: store %d → %d, agent-a %d → %d, agent-b %d → %d, agent-b's rollout %d; want one new revision, agent-b's, in its rollout",
+			metaBefore, metaAfter, before["agent-a"], after["agent-a"], before["agent-b"], after["agent-b"], rB.Revision())
+	}
+}
+
+// Deploy deploys a failed rollout of the spec generation again: pending, with a
+// new revision of its agent, which the rollout records, so that the agent
+// applies it again.
+func TestDeployRetriesFailedRollout(t *testing.T) {
+	svc, store := mkService(t)
+	ctx := context.Background()
+	mkSpec(t, svc, store, "sp-1", []string{"agent-a"})
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := store.GetRollout(ctx, model.RolloutID("sp-1", "agent-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.MarkFailed("the agent refused the manifest")
+	if err := store.UpsertRollout(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	metaBefore, before := revisions(t, store, "agent-a")
+
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+
+	r, err = store.GetRollout(ctx, model.RolloutID("sp-1", "agent-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Status() != enum.SyncStatusPending || r.Error() != "" || r.DesiredGeneration() != 1 {
+		t.Fatalf("the failed rollout is %s at generation %d with error %q, want pending at 1 without an error", r.Status(), r.DesiredGeneration(), r.Error())
+	}
+	metaAfter, after := revisions(t, store, "agent-a")
+	if metaAfter != metaBefore+1 || after["agent-a"] <= before["agent-a"] || r.Revision() != after["agent-a"] {
+		t.Fatalf("revisions: store %d → %d, agent %d → %d, rollout %d; want a new revision of the agent in the rollout",
+			metaBefore, metaAfter, before["agent-a"], after["agent-a"], r.Revision())
 	}
 }
 
@@ -197,8 +244,8 @@ func TestDeployDeletesRolloutOfRemovedTarget(t *testing.T) {
 }
 
 // Deploy stores with each rollout the spec's manifest labelled with the store,
-// issues each agent it changes one revision, and records that revision in the
-// rollout. A deploy that changes no rollout issues none.
+// issues each agent it deploys to one revision, and records that revision in
+// the rollout.
 func TestDeployStoresLabeledManifestAndBumpsRevision(t *testing.T) {
 	svc, store := mkService(t)
 	ctx := context.Background()
@@ -237,22 +284,24 @@ func TestDeployStoresLabeledManifestAndBumpsRevision(t *testing.T) {
 			t.Errorf("%s: agent revision %d → %d, rollout revision %d, want a new revision recorded in the rollout", id, before[id], after[id], r.Revision())
 		}
 	}
-
-	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
-		t.Fatalf("second Deploy: %v", err)
-	}
-	if again, _ := revisions(t, store); again != metaAfter {
-		t.Fatalf("a deploy that changed no rollout issued %d revisions", again-metaAfter)
-	}
 }
 
 // A target that left the spec loses its rollout at the next deploy and gets a
-// revision; the target that stays, whose rollout does not change, does not.
+// revision; the target that stays, whose rollout is synced at the generation,
+// does not.
 func TestRetargetRemovesRolloutAndBumps(t *testing.T) {
 	svc, store := mkService(t)
 	ctx := context.Background()
 	ts := mkSpec(t, svc, store, "sp-1", []string{"agent-a", "agent-b"})
 	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := store.GetRollout(ctx, model.RolloutID("sp-1", "agent-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept.MarkSynced(1)
+	if err := store.UpsertRollout(ctx, kept); err != nil {
 		t.Fatal(err)
 	}
 	metaBefore, before := revisions(t, store, "agent-a", "agent-b")
@@ -309,8 +358,8 @@ func TestSpecDeleteRemovesAtOnce(t *testing.T) {
 }
 
 // A store has no store meta until its leader creates one: until then a deploy
-// or a delete that would change an agent's desired state is refused as
-// unavailable, and writes nothing.
+// or a delete that would change an agent's desired state is refused with
+// storage.ErrNoStoreMeta, an ErrUnavailable, and writes nothing.
 func TestDeployAndDeleteWithoutStoreMetaAreUnavailable(t *testing.T) {
 	ctx := context.Background()
 	store := inmemory.New()
@@ -318,8 +367,8 @@ func TestDeployAndDeleteWithoutStoreMetaAreUnavailable(t *testing.T) {
 	svc := New(store, zerolog.New(io.Discard))
 	mkSpec(t, svc, store, "sp-1", []string{"agent-a"})
 
-	if err := svc.Deploy(ctx, "sp-1", nil); !errors.Is(err, storage.ErrUnavailable) {
-		t.Fatalf("Deploy without a store meta: %v, want ErrUnavailable", err)
+	if err := svc.Deploy(ctx, "sp-1", nil); !errors.Is(err, storage.ErrNoStoreMeta) || !errors.Is(err, storage.ErrUnavailable) {
+		t.Fatalf("Deploy without a store meta: %v, want ErrNoStoreMeta, an ErrUnavailable", err)
 	}
 	if rs := listRollouts(t, store, "sp-1"); len(rs) != 0 {
 		t.Fatalf("the refused deploy wrote %d rollouts", len(rs))
@@ -332,8 +381,8 @@ func TestDeployAndDeleteWithoutStoreMetaAreUnavailable(t *testing.T) {
 	if err := store.UpsertRollout(ctx, r); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Delete(ctx, "sp-1"); !errors.Is(err, storage.ErrUnavailable) {
-		t.Fatalf("Delete without a store meta: %v, want ErrUnavailable", err)
+	if err := svc.Delete(ctx, "sp-1"); !errors.Is(err, storage.ErrNoStoreMeta) || !errors.Is(err, storage.ErrUnavailable) {
+		t.Fatalf("Delete without a store meta: %v, want ErrNoStoreMeta, an ErrUnavailable", err)
 	}
 	if _, err := store.GetSpec(ctx, "sp-1"); err != nil {
 		t.Fatalf("the refused delete removed the spec: %v", err)

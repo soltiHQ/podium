@@ -98,8 +98,9 @@ type deployAction string
 const (
 	// deployInstall creates the rollout of a target that has none.
 	deployInstall deployAction = "install"
-	// deployUpdate brings a target's rollout to the spec generation. It writes
-	// nothing when the rollout already holds the manifest of that generation.
+	// deployUpdate deploys a target's rollout again at the spec generation. It
+	// writes nothing when the rollout is synced at that generation with its
+	// manifest.
 	deployUpdate deployAction = "update"
 	// deployUninstall deletes the rollout of an agent that is no longer a target.
 	deployUninstall deployAction = "uninstall"

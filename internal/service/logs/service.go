@@ -86,7 +86,8 @@ func New(store storage.Storage, cfg Config, now func() time.Time) *Service {
 // meta, in the order given, and the time of the call, and evicts what the
 // limits drop: the oldest records of each run past MaxRunBytes, keeping the
 // newest, then, past MaxBytes, the runs appended to least recently, by their
-// newest ID, whole. A batch with nothing new writes nothing.
+// newest ID, whole. A batch with nothing new writes nothing. A store without
+// its store meta refuses the batch with storage.ErrNoStoreMeta.
 func (s *Service) Append(ctx context.Context, agentID string, recs []*model.LogRecord) error {
 	if agentID == "" {
 		return storage.ErrInvalidArgument
@@ -114,9 +115,9 @@ func (s *Service) Append(ctx context.Context, agentID string, recs []*model.LogR
 	var next storage.LogUsage
 	proposed := false
 	err := s.store.WithTx(ctx, func(tx storage.Storage) error {
-		meta, err := tx.GetStoreMeta(ctx)
+		meta, err := storage.RequireStoreMeta(ctx, tx)
 		if err != nil {
-			return fmt.Errorf("logs: the store meta: %w", err)
+			return err
 		}
 		first := meta.TakeLogIDs(len(fresh))
 		if err := tx.UpsertStoreMeta(ctx, meta); err != nil {

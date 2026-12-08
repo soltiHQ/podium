@@ -58,15 +58,15 @@ func New(store storage.Storage, logger zerolog.Logger) *Service {
 // it reads the agent, then its rollouts that hold a manifest, then the agent
 // again, and reads once more when the revision changed in between, as every
 // change of the rollouts raises it. After readAttempts such reads it returns
-// ErrInconsistent. An agent without a row, and a store without its store meta,
-// are storage.ErrNotFound.
+// ErrInconsistent. A store without its store meta is storage.ErrNoStoreMeta,
+// and an agent without a row storage.ErrNotFound.
 func (s *Service) Read(ctx context.Context, agentID string) (*State, error) {
 	if agentID == "" {
 		return nil, storage.ErrInvalidArgument
 	}
-	meta, err := s.store.GetStoreMeta(ctx)
+	meta, err := storage.RequireStoreMeta(ctx, s.store)
 	if err != nil {
-		return nil, fmt.Errorf("desired: the store meta: %w", err)
+		return nil, err
 	}
 	for range readAttempts {
 		before, err := s.store.GetAgent(ctx, agentID)
@@ -108,8 +108,8 @@ func desiredTasks(rollouts []*model.Rollout) []*agentv1.DesiredTask {
 // task, issues the agent the next revision (storage.BumpAgentRevision) and
 // records that revision in the rollout. An agent without a row, and a task
 // without a rollout of the agent that holds a manifest, such as a task podium
-// does not manage, are storage.ErrNotFound; so is a store without its store
-// meta.
+// does not manage, are storage.ErrNotFound; a store without its store meta is
+// storage.ErrNoStoreMeta.
 func (s *Service) CancelTask(ctx context.Context, agentID, taskName string) error {
 	if agentID == "" || taskName == "" {
 		return storage.ErrInvalidArgument
@@ -149,8 +149,8 @@ func (s *Service) CancelTask(ctx context.Context, agentID, taskName string) erro
 
 // PurgeOrphans asks the agent agentID to delete the tasks of other stores, in
 // one transaction that issues the agent the next revision
-// (storage.BumpAgentRevision). An agent without a row, and a store without its
-// store meta, are storage.ErrNotFound.
+// (storage.BumpAgentRevision). An agent without a row is storage.ErrNotFound,
+// and a store without its store meta storage.ErrNoStoreMeta.
 func (s *Service) PurgeOrphans(ctx context.Context, agentID string) error {
 	if agentID == "" {
 		return storage.ErrInvalidArgument

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/soltiHQ/control-plane/api/gen/solti/agent/v1"
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/domain/wire"
 	"github.com/soltiHQ/control-plane/internal/service/spec"
@@ -287,15 +288,12 @@ func TestReadGivesUpAfterFiveInconsistentAttempts(t *testing.T) {
 	}
 }
 
-// Read of an agent without a row, or of a store without its store meta, is
-// storage.ErrNotFound.
-func TestReadWithoutStoreMetaOrAgentIsNotFound(t *testing.T) {
+// storeWithoutMeta is an in-memory store whose leader has yet to create its
+// store meta, with the agent testAgent and its rollout of spec-1, which holds a
+// manifest.
+func storeWithoutMeta(t *testing.T) *inmemory.Store {
+	t.Helper()
 	ctx := context.Background()
-	f := newFixture(t)
-	if _, err := f.desired.Read(ctx, "agent-unknown"); !errors.Is(err, storage.ErrNotFound) {
-		t.Fatalf("Read of an unknown agent: %v, want ErrNotFound", err)
-	}
-
 	store := inmemory.New()
 	a, err := model.NewAgent(testAgent, testAgent)
 	if err != nil {
@@ -304,8 +302,70 @@ func TestReadWithoutStoreMetaOrAgentIsNotFound(t *testing.T) {
 	if err := store.UpsertAgent(ctx, a); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(store, zerolog.Nop()).Read(ctx, testAgent); !errors.Is(err, storage.ErrNotFound) {
-		t.Fatalf("Read without a store meta: %v, want ErrNotFound", err)
+	r, err := model.NewRollout("spec-1", testAgent, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetManifest(&taskv1.TaskManifest{Metadata: &taskv1.TaskManifestMeta{Name: wire.TaskNameForSpec("spec-1")}})
+	if err := store.UpsertRollout(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+// Read of an agent without a row is storage.ErrNotFound. Read of a store
+// without its store meta is storage.ErrNoStoreMeta, an ErrUnavailable, and not
+// ErrNotFound.
+func TestReadWithoutAgentOrStoreMeta(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	if _, err := f.desired.Read(ctx, "agent-unknown"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Read of an unknown agent: %v, want ErrNotFound", err)
+	}
+
+	_, err := New(storeWithoutMeta(t), zerolog.Nop()).Read(ctx, testAgent)
+	if !errors.Is(err, storage.ErrNoStoreMeta) || !errors.Is(err, storage.ErrUnavailable) || errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Read without a store meta: %v, want ErrNoStoreMeta, an ErrUnavailable and no ErrNotFound", err)
+	}
+}
+
+// Until the store has its store meta, CancelTask of a managed task and
+// PurgeOrphans are refused with storage.ErrNoStoreMeta, an ErrUnavailable, and
+// change nothing; an unknown agent or task is storage.ErrNotFound still.
+func TestCancelAndPurgeWithoutStoreMetaAreUnavailable(t *testing.T) {
+	ctx := context.Background()
+	store := storeWithoutMeta(t)
+	svc := New(store, zerolog.Nop())
+
+	for name, err := range map[string]error{
+		"CancelTask":   svc.CancelTask(ctx, testAgent, wire.TaskNameForSpec("spec-1")),
+		"PurgeOrphans": svc.PurgeOrphans(ctx, testAgent),
+	} {
+		if !errors.Is(err, storage.ErrNoStoreMeta) || !errors.Is(err, storage.ErrUnavailable) || errors.Is(err, storage.ErrNotFound) {
+			t.Errorf("%s without a store meta: %v, want ErrNoStoreMeta, an ErrUnavailable and no ErrNotFound", name, err)
+		}
+	}
+	for name, err := range map[string]error{
+		"CancelTask of an unknown task":    svc.CancelTask(ctx, testAgent, "unmanaged-task"),
+		"CancelTask of an unknown agent":   svc.CancelTask(ctx, "agent-unknown", wire.TaskNameForSpec("spec-1")),
+		"PurgeOrphans of an unknown agent": svc.PurgeOrphans(ctx, "agent-unknown"),
+	} {
+		if !errors.Is(err, storage.ErrNotFound) {
+			t.Errorf("%s: %v, want ErrNotFound", name, err)
+		}
+	}
+
+	a, err := store.GetAgent(ctx, testAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := store.GetRollout(ctx, model.RolloutID("spec-1", testAgent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.PurgeOrphans() || a.Revision() != 0 || r.CancelEpoch() != 0 || r.Revision() != 0 {
+		t.Fatalf("the refused calls changed the state: purge %v, agent revision %d, cancel epoch %d, rollout revision %d",
+			a.PurgeOrphans(), a.Revision(), r.CancelEpoch(), r.Revision())
 	}
 }
 

@@ -29,6 +29,22 @@ type StoreMetaStore interface {
 	UpsertStoreMeta(ctx context.Context, m *model.StoreMeta) error
 }
 
+// ErrNoStoreMeta is the error of a call that needs the store meta of a store
+// that has none yet: the store's leader creates it (EnsureStoreMeta), and the
+// call succeeds once it has. It is ErrUnavailable; GetStoreMeta itself returns
+// ErrNotFound.
+var ErrNoStoreMeta = fmt.Errorf("%w: store identity not created yet", ErrUnavailable)
+
+// RequireStoreMeta returns the store meta of s, and ErrNoStoreMeta when s has
+// none.
+func RequireStoreMeta(ctx context.Context, s StoreMetaStore) (*model.StoreMeta, error) {
+	m, err := s.GetStoreMeta(ctx)
+	if errors.Is(err, ErrNotFound) {
+		return nil, ErrNoStoreMeta
+	}
+	return m, err
+}
+
 // EnsureStoreMeta returns the store meta of s, which it creates, created at
 // now, when s has none, in one transaction.
 func EnsureStoreMeta(ctx context.Context, s Storage, now time.Time) (*model.StoreMeta, error) {
@@ -57,16 +73,15 @@ func EnsureStoreMeta(ctx context.Context, s Storage, now time.Time) (*model.Stor
 
 // BumpAgentRevision issues the next revision of the store meta and sets it on
 // the row of the agent agentID, when the agent has one, in one transaction of
-// tx. Without a store meta it changes nothing and returns an error wrapping
-// ErrNotFound.
+// tx. Without a store meta it changes nothing and returns ErrNoStoreMeta.
 func BumpAgentRevision(ctx context.Context, tx Storage, agentID string) error {
 	if agentID == "" {
 		return ErrInvalidArgument
 	}
 	return tx.WithTx(ctx, func(tx Storage) error {
-		meta, err := tx.GetStoreMeta(ctx)
+		meta, err := RequireStoreMeta(ctx, tx)
 		if err != nil {
-			return fmt.Errorf("storage: the store meta: %w", err)
+			return err
 		}
 		revision := meta.NextRevision()
 		if err := tx.UpsertStoreMeta(ctx, meta); err != nil {

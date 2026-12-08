@@ -23,9 +23,14 @@ func storeMeta(t *testing.T, newStore storeFunc) {
 		s, ctx := newStore(t), t.Context()
 		a := fullAgent(t, "agent-a", 0, minute(0))
 		must(t, s.UpsertAgent(ctx, a))
+		bump := storage.BumpAgentRevision(ctx, s, a.ID())
+		if errors.Is(bump, storage.ErrNotFound) {
+			t.Errorf("BumpAgentRevision without a store meta: err = %v, which is ErrNotFound", bump)
+		}
 		expect(t,
 			outcome{"GetStoreMeta of a new store", errOf(s.GetStoreMeta(ctx)), storage.ErrNotFound},
-			outcome{"BumpAgentRevision without a store meta", storage.BumpAgentRevision(ctx, s, a.ID()), storage.ErrNotFound},
+			outcome{"BumpAgentRevision without a store meta", bump, storage.ErrNoStoreMeta},
+			outcome{"BumpAgentRevision without a store meta", bump, storage.ErrUnavailable},
 			outcome{"UpsertStoreMeta of nil", s.UpsertStoreMeta(ctx, nil), storage.ErrInvalidArgument},
 			outcome{"UpsertStoreMeta of the zero store meta", s.UpsertStoreMeta(ctx, &model.StoreMeta{}), storage.ErrInvalidArgument},
 			outcome{"UpsertStoreMeta without a creation time", s.UpsertStoreMeta(ctx, model.NewStoreMeta(time.Time{})), storage.ErrInvalidArgument},
