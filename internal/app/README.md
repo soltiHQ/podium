@@ -165,8 +165,9 @@ its own from `pgtest`, and skip without one; the second invocation of
 `TestDatabaseDropSchema`, `TestDatabaseDropSchemaWaitsForALock`,
 `TestDatabaseAgentCallsForwardOverTLSByServerName`, which forwards an agent's
 polls, report and upload over TLS, and refuses them with a CA that does not
-verify the leader, `TestPollOnFollowerForwardsHeartbeatAndWaitsLocally` and
-`TestFollowerForwardsReportAndUploadLogs`, the last two on raft too.
+verify the leader, `TestPollOnFollowerForwardsHeartbeatAndWaitsLocally`,
+`TestFollowerForwardsReportAndUploadLogs` and
+`TestMalformedStoreIDsThroughFollowerAreInvalid`, the last three on raft too.
 `TestPoolConfig`, which needs no Postgres, pins each pool's `application_name`,
 the connect timeout of a URL without one, and the error of a URL that does not
 parse. Their startup retry and ping are shortened (`withDatabaseTimings`), and

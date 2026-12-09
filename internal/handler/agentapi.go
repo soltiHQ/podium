@@ -188,8 +188,10 @@ func (a *AgentAPI) done(rpc, outcome string) { a.metrics.AgentRequest(rpc, outco
 // long-poll of its desired state.
 //
 // The poll is validated, an ID and a name within the limits of
-// model.NewAgentFrom and MaxPollBytes, and refused while the agent's poll budget
-// is empty. The leader checks the token, enrolling a new agent ID, charges the
+// model.NewAgentFrom and MaxPollBytes, and the store it applied empty or a
+// store ID (validStoreID), on every node, a follower's before it forwards
+// anything; it is refused while the agent's poll budget is empty. The leader
+// checks the token, enrolling a new agent ID, charges the
 // budget, writes the heartbeat (agent.Service.Heartbeat), records the agent's
 // events and takes in its schemas. A follower sends the poll to the leader for
 // that (interceptor.Forwarder.Call) and gives the agent the leader's error as it
@@ -216,6 +218,10 @@ func (a *AgentAPI) Poll(ctx context.Context, r *agentv1.PollRequest) (*agentv1.P
 	if err != nil {
 		a.done(metrics.RPCPoll, metrics.AgentInvalid)
 		return nil, status.Errorf(ctx, codes.InvalidArgument, "invalid agent data: %s", brokenRule(err))
+	}
+	if !validStoreID(r.GetStoreId()) {
+		a.done(metrics.RPCPoll, metrics.AgentInvalid)
+		return nil, status.Errorf(ctx, codes.InvalidArgument, "%s", storeIDRefusal)
 	}
 	if err := a.overBudget(ctx, a.polls, r.GetId()); err != nil {
 		return nil, err
@@ -372,11 +378,16 @@ func (a *AgentAPI) await(ctx context.Context, r *agentv1.PollRequest, want []str
 }
 
 // Report implements agentv1.AgentServiceServer: what the agent observed of its
-// tasks, on the leader. The call passes admit, with the agent's report budget,
-// and report.Service.Apply takes it in. A report of an agent without a row is
-// Unavailable (failed).
+// tasks, on the leader, which a follower forwards it to. A report whose store
+// is neither empty nor a store ID (validStoreID) is InvalidArgument; the call
+// then passes admit, with the agent's report budget, and report.Service.Apply
+// takes it in. A report of an agent without a row is Unavailable (failed).
 func (a *AgentAPI) Report(ctx context.Context, r *agentv1.ReportRequest) (*agentv1.ReportResponse, error) {
 	id := r.GetAgentId()
+	if !validStoreID(r.GetStoreId()) {
+		a.done(metrics.RPCReport, metrics.AgentInvalid)
+		return nil, status.Errorf(ctx, codes.InvalidArgument, "%s", storeIDRefusal)
+	}
 	if err := a.admit(ctx, a.reportBudget, id); err != nil {
 		return nil, err
 	}
@@ -614,6 +625,15 @@ func agentFromPoll(r *agentv1.PollRequest) (*model.Agent, error) {
 		Capabilities:  wire.CapabilitiesFromProto(r.GetCapabilities()),
 	})
 }
+
+// storeIDRefusal is the answer to a call whose store ID validStoreID refuses.
+const storeIDRefusal = "invalid store id: neither empty nor 32 lowercase hex characters"
+
+// validStoreID reports whether id, the store an agent says it applied, is
+// empty, before its first desired state, or has the form of a store's ID
+// (model.ValidStoreID): an agent echoes the ID a poll gave it. The store keeps
+// a report's in the agent's row, which every heartbeat writes again.
+func validStoreID(id string) bool { return id == "" || model.ValidStoreID(id) }
 
 // brokenRule is the domain rule err reports, without its sentinel prefix, for
 // the answer to an agent whose data breaks it.

@@ -95,8 +95,9 @@ type failure struct {
 }
 
 // Apply takes in r, a report of the agent agentID, in one transaction. It
-// records the revision of the store r names that the agent applied, and when
-// that is this store's, what the agent reports of its tasks:
+// records the revision of the store r names that the agent applied, a store ID
+// or empty, as the agent API admits no other (handler.AgentAPI.Report), and
+// when that is this store's, what the agent reports of its tasks:
 //   - a task it reports replaces the stored one, a deleted one goes;
 //   - a full report lists every task and orphan on the agent: a stored one it
 //     does not list goes, and without orphans it ends the purge the desired

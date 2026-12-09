@@ -611,6 +611,16 @@ encoded poll, its schemas included, is at most 256 KiB (`MaxPollBytes`), and an
 upload at most 1 MiB (`MaxUploadLogsBytes`): past its cap the call is
 `InvalidArgument` (`TestAgentCallsOverTheirLimitsAreInvalid`).
 
+The store a poll or a report says the agent applied, `store_id`, is empty or a
+store ID, 32 lowercase hex characters, the form podium issues and an agent
+echoes. Any other is `InvalidArgument`, counted as an invalid call, before the
+budget or the token is looked at, and stores nothing: a report keeps it in the
+agent's row, which every heartbeat writes again
+(`TestMalformedStoreIDsAreInvalid`). A follower refuses such a poll before it
+sends a heartbeat (`TestFollowerRefusesAMalformedStoreIDBeforeItForwards`), and
+forwards such a report, which the leader refuses
+(`TestMalformedStoreIDsThroughFollowerAreInvalid` in `internal/app`).
+
 **Poll.** The poll is validated first, then refused while the agent's poll
 budget is empty (see "Budgets" below). The leader checks the token, enrolling a
 new agent ID (see "Authentication" below), charges the budget, writes the

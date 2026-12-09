@@ -22,6 +22,10 @@ func ManagedByValue(storeID string) string { return "podium." + storeID }
 // storeMetaID is the form of a store's ID: 32 lowercase hex characters.
 var storeMetaID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
+// ValidStoreID reports whether id has the form of a store's ID: 32 lowercase
+// hex characters.
+func ValidStoreID(id string) bool { return storeMetaID.MatchString(id) }
+
 // StoreMeta is the identity of a store and its store-wide counters, one record
 // per store. The ID, 128 random bits as 32 lowercase hex characters, is created
 // once and never changes. Revision is the last agent revision the store issued
@@ -46,7 +50,7 @@ func NewStoreMeta(now time.Time) *StoreMeta {
 // RestoreStoreMeta returns the store meta a store persisted. The ID must be 32
 // lowercase hex characters.
 func RestoreStoreMeta(id string, createdAt time.Time, revision, nextLogID uint64) (*StoreMeta, error) {
-	if !storeMetaID.MatchString(id) {
+	if !ValidStoreID(id) {
 		return nil, fmt.Errorf("%w: store meta: the ID is not 32 lowercase hex characters", domain.ErrInvalidArgument)
 	}
 	return &StoreMeta{id: id, createdAt: createdAt, revision: revision, nextLogID: nextLogID}, nil

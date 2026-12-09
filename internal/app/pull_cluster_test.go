@@ -718,6 +718,50 @@ func TestUnregisteredAgentWritesThroughFollower(t *testing.T) {
 	}
 }
 
+// A store ID that is neither empty nor 32 lowercase hex characters is refused
+// on every path. A report with one that reaches a follower is forwarded, and
+// the leader answers it InvalidArgument, which the follower passes on: the
+// leader's row of the agent keeps the store it applied. A poll with one is
+// refused by the follower itself, which sends the leader no heartbeat for it.
+func TestMalformedStoreIDsThroughFollowerAreInvalid(t *testing.T) {
+	for _, mode := range []string{"raft", "database"} {
+		t.Run(mode, func(t *testing.T) {
+			leader, follower := pollNodes(t, mode)
+			ctx := context.Background()
+			client := agentClient(t, follower.cfg.GRPC.Addr)
+			resp := registered(t, client, "agent-1")
+			polls := len(grpcCalls(t, leader, "Poll"))
+			malformed := strings.Repeat("e", 33)
+
+			_, err := client.Report(asAgent(ctx, "agent-1"), &agentv1.ReportRequest{
+				AgentId: "agent-1", StoreId: malformed, AppliedRevision: resp.GetRevision(),
+				Tasks: []*agentv1.TaskReport{{Name: "task-1", Uid: "uid-1", Generation: 1}},
+			})
+			if grpcstatus.Code(err) != codes.InvalidArgument || !strings.Contains(grpcstatus.Convert(err).Message(), "store id") {
+				t.Fatalf("a report of a malformed store ID through %s: %v, want the leader's InvalidArgument", follower.id, err)
+			}
+			if served := leader.logged(t, map[string]any{"message": "grpc request", "method": "/solti.agent.v1.AgentService/Report", "code": codes.InvalidArgument.String()}); len(served) != 1 {
+				t.Fatalf("the leader answered %d reports InvalidArgument, want the forwarded one", len(served))
+			}
+			row, err := leader.app.store.GetAgent(ctx, "agent-1")
+			if err != nil || row.AppliedStoreID() != "" {
+				t.Fatalf("the leader's row of the agent: %v; applied store of %d bytes, want none", err, len(row.AppliedStoreID()))
+			}
+			if tasks, err := leader.app.store.ListAgentTasks(ctx, "agent-1"); err != nil || len(tasks) != 0 {
+				t.Fatalf("the refused report stored %d tasks, %v; want none", len(tasks), err)
+			}
+
+			_, err = client.Poll(asAgent(ctx, "agent-1"), agentPoll("agent-1", malformed, resp.GetRevision()))
+			if grpcstatus.Code(err) != codes.InvalidArgument || !strings.Contains(grpcstatus.Convert(err).Message(), "store id") {
+				t.Fatalf("a poll of a malformed store ID through %s: %v, want InvalidArgument", follower.id, err)
+			}
+			if got := len(grpcCalls(t, leader, "Poll")); got != polls {
+				t.Fatalf("the leader served %d polls, %d before the refused one; want no heartbeat of it", got, polls)
+			}
+		})
+	}
+}
+
 // A full report of 10 MiB, as of hundreds of tasks whose errors run to 32 KiB,
 // is stored by a raft cluster whether it reaches the leader or a follower,
 // which forwards it: the agents' listeners, the forward and the raft entry that

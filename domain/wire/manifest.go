@@ -25,7 +25,7 @@ func TaskNameForSpec(id string) string {
 // model.ManagedByLabel with the store's model.ManagedByValue. The store ID must
 // be 32 lowercase hex characters.
 func SpecManifest(ts *model.Spec, storeID string) (*taskv1.TaskManifest, error) {
-	if !storeIDPattern.MatchString(storeID) {
+	if !model.ValidStoreID(storeID) {
 		return nil, fmt.Errorf("manifest: the store ID is not 32 lowercase hex characters")
 	}
 	m, err := specManifest(ts)
@@ -207,7 +207,6 @@ var (
 	slotPattern       = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	labelPartPattern  = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$`)
 	dnsSegmentPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
-	storeIDPattern    = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
 
 func validLabelKey(key string) bool {

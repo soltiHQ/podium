@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -976,6 +977,98 @@ func TestAgentCallsOverTheirLimitsAreInvalid(t *testing.T) {
 	}
 	if got := f.requests(t, metrics.RPCPoll, metrics.AgentInvalid); got != 2 {
 		t.Fatalf("invalid polls: %v, want 2", got)
+	}
+}
+
+// malformedStoreIDs are store IDs that no podium issues, as a crafted agent
+// would send them: one of 64 KiB, one of 33 characters, one in uppercase.
+var malformedStoreIDs = map[string]string{
+	"of 64 KiB":        strings.Repeat("a", 64<<10),
+	"of 33 characters": strings.Repeat("e", 33),
+	"in uppercase":     "0123456789ABCDEF0123456789ABCDEF",
+}
+
+// invalidStoreID fails the test unless err is the InvalidArgument of a store
+// ID that is neither empty nor 32 lowercase hex characters.
+func invalidStoreID(t *testing.T, what string, err error) {
+	t.Helper()
+	if grpcstatus.Code(err) != codes.InvalidArgument || !strings.Contains(grpcstatus.Convert(err).Message(), "store id") {
+		t.Fatalf("%s: %v, want InvalidArgument for its store id", what, err)
+	}
+}
+
+// A store ID from an agent is empty or 32 lowercase hex characters, as
+// podium's own: a report or a poll whose store ID is not, however long, is
+// InvalidArgument before it is charged to the agent's budget or authenticated,
+// and stores nothing: neither the agent's applied store, nor a task, nor the
+// row of a new agent. A valid store ID, empty included, is taken in.
+func TestMalformedStoreIDsAreInvalid(t *testing.T) {
+	eachBackend(t, apiOptions{}, func(t *testing.T, f *agentAPIFixture) {
+		ctx := context.Background()
+		first := f.poll(t, "agent-1", "", 0)
+		report := func(storeID string) *agentv1.ReportRequest {
+			return &agentv1.ReportRequest{
+				AgentId: "agent-1", StoreId: storeID, AppliedRevision: first.GetRevision(),
+				Tasks: []*agentv1.TaskReport{{Name: "task-1", Uid: "uid-1", Generation: 1, Status: reconciledStatus()}},
+			}
+		}
+		for name, id := range malformedStoreIDs {
+			_, err := f.client.Report(as("agent-1"), report(id))
+			invalidStoreID(t, "a report of a store ID "+name, err)
+			_, err = f.client.Poll(as("agent-1"), pollOf("agent-1", id, first.GetRevision()))
+			invalidStoreID(t, "a poll of a store ID "+name, err)
+			_, err = f.client.Poll(as("agent-new"), pollOf("agent-new", id, 1))
+			invalidStoreID(t, "a new agent's poll of a store ID "+name, err)
+		}
+		row, err := f.store.GetAgent(ctx, "agent-1")
+		if err != nil || row.AppliedStoreID() != "" || row.AppliedRevision() != 0 {
+			t.Fatalf("the agent's row: %v; applied store of %d bytes at revision %v, want none", err, len(row.AppliedStoreID()), row.AppliedRevision())
+		}
+		if tasks, err := f.store.ListAgentTasks(ctx, "agent-1"); err != nil || len(tasks) != 0 {
+			t.Fatalf("the refused reports stored %d tasks, %v; want none", len(tasks), err)
+		}
+		if _, err := f.store.GetAgent(ctx, "agent-new"); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("a refused poll enrolled agent-new: %v", err)
+		}
+		if got := f.requests(t, metrics.RPCReport, metrics.AgentInvalid); got != 3 {
+			t.Fatalf("invalid reports: %v, want 3", got)
+		}
+		if got := f.requests(t, metrics.RPCPoll, metrics.AgentInvalid); got != 6 {
+			t.Fatalf("invalid polls: %v, want 6", got)
+		}
+
+		if _, err := f.client.Report(as("agent-1"), report(first.GetStoreId())); err != nil {
+			t.Fatalf("a report of this store: %v", err)
+		}
+		if row, err := f.store.GetAgent(ctx, "agent-1"); err != nil || row.AppliedStoreID() != first.GetStoreId() {
+			t.Fatalf("the agent's applied store after a valid report: %v, %v; want %s", row.AppliedStoreID(), err, first.GetStoreId())
+		}
+		if tasks, err := f.store.ListAgentTasks(ctx, "agent-1"); err != nil || len(tasks) != 1 {
+			t.Fatalf("tasks after a valid report: %d, %v; want the reported one", len(tasks), err)
+		}
+		if _, err := f.client.Report(as("agent-1"), &agentv1.ReportRequest{AgentId: "agent-1"}); err != nil {
+			t.Fatalf("a report of no store: %v", err)
+		}
+		f.poll(t, "agent-1", "", 0)
+		f.poll(t, "agent-1", strings.Repeat("e", 32), 1)
+	})
+}
+
+// A follower refuses a poll whose store ID is malformed as the leader would,
+// before it sends the heartbeat: the leader hears nothing of it.
+func TestFollowerRefusesAMalformedStoreIDBeforeItForwards(t *testing.T) {
+	var forwarded atomic.Int32
+	port := serveLeader(t, &stubLeader{poll: func(context.Context) (*agentv1.PollResponse, error) {
+		forwarded.Add(1)
+		return &agentv1.PollResponse{}, nil
+	}})
+	f := memoryAPI(t, apiOptions{pollWait: 300 * time.Millisecond, leadership: followerOf{"127.0.0.1:7000"}, leaderPort: port})
+	for name, id := range malformedStoreIDs {
+		_, err := f.client.Poll(as("agent-1"), pollOf("agent-1", id, 1))
+		invalidStoreID(t, "a poll of a store ID "+name+" on a follower", err)
+	}
+	if n := forwarded.Load(); n != 0 {
+		t.Fatalf("the follower sent %d heartbeats of refused polls to the leader, want none", n)
 	}
 }
 

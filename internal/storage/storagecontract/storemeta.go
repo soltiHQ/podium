@@ -3,7 +3,6 @@ package storagecontract
 import (
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -12,9 +11,6 @@ import (
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/storage"
 )
-
-// storeID is the form of a store's ID: 32 lowercase hex characters.
-var storeID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // storeMeta checks the store meta, the store's identity and its counters: it is
 // missing until EnsureStoreMeta creates it, once; BumpAgentRevision issues the
@@ -49,7 +45,7 @@ func storeMeta(t *testing.T, newStore storeFunc) {
 		s, ctx := newStore(t), t.Context()
 		first, err := storage.EnsureStoreMeta(ctx, s, minute(0))
 		must(t, err)
-		if !storeID.MatchString(first.ID()) {
+		if !model.ValidStoreID(first.ID()) {
 			t.Errorf("EnsureStoreMeta: ID %q, want 32 lowercase hex characters", first.ID())
 		}
 		f := fields{t, "EnsureStoreMeta"}
