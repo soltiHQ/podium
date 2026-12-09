@@ -331,13 +331,19 @@ func TestPollOnFollowerForwardsHeartbeatAndWaitsLocally(t *testing.T) {
 			if !waited {
 				t.Fatal("the follower logged no poll that waited")
 			}
+			// The heartbeat of each poll is a write the follower sent to the leader.
+			served := len(grpcCalls(t, leader, "Poll"))
+			if v, ok := series(scrapeOps(t, follower.app.ops.Addr()), `podium_forwarded_writes_total{server="grpc"}`); !ok || v != float64(served) {
+				t.Fatalf("%s's forwarded gRPC writes: %v, %v; want one for each poll the leader served, %d", follower.id, v, ok, served)
+			}
 		})
 	}
 }
 
 // Report and UploadLogs that reach a follower are writes the follower sends to
 // the leader, which applies them: the reported task and the uploaded line land
-// in the store, and the follower counts both forwards.
+// in the store, and the follower counts both forwards, after the heartbeats of
+// the polls that registered the agent.
 func TestFollowerForwardsReportAndUploadLogs(t *testing.T) {
 	for _, mode := range []string{"raft", "database"} {
 		t.Run(mode, func(t *testing.T) {
@@ -345,6 +351,11 @@ func TestFollowerForwardsReportAndUploadLogs(t *testing.T) {
 			ctx := context.Background()
 			client := agentClient(t, follower.cfg.GRPC.Addr)
 			resp := registered(t, client, "agent-1")
+			const forwardedWrites = `podium_forwarded_writes_total{server="grpc"}`
+			heartbeats, ok := series(scrapeOps(t, follower.app.ops.Addr()), forwardedWrites)
+			if !ok || heartbeats < 1 {
+				t.Fatalf("%s's forwarded gRPC writes after the agent registered: %v, %v; want the heartbeat of each poll, one at least", follower.id, heartbeats, ok)
+			}
 
 			report := &agentv1.ReportRequest{
 				AgentId: "agent-1", StoreId: resp.GetStoreId(), AppliedRevision: resp.GetRevision(),
@@ -372,8 +383,8 @@ func TestFollowerForwardsReportAndUploadLogs(t *testing.T) {
 			if len(grpcCalls(t, leader, "Report")) != 1 || len(grpcCalls(t, leader, "UploadLogs")) != 1 {
 				t.Fatal("the leader did not serve the report and the upload")
 			}
-			if v, ok := series(scrapeOps(t, follower.app.ops.Addr()), `podium_forwarded_writes_total{server="grpc"}`); !ok || v != 2 {
-				t.Fatalf("%s's forwarded gRPC writes: %v, %v; want 2", follower.id, v, ok)
+			if v, ok := series(scrapeOps(t, follower.app.ops.Addr()), forwardedWrites); !ok || v != heartbeats+2 {
+				t.Fatalf("%s's forwarded gRPC writes: %v, %v; want the %v heartbeats and the two writes", follower.id, v, ok, heartbeats)
 			}
 		})
 	}

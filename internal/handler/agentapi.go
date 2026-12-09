@@ -265,11 +265,16 @@ func (a *AgentAPI) heartbeat(ctx context.Context, r *agentv1.PollRequest, ag *mo
 // forwardPoll sends the poll r to the leader, which writes its heartbeat, and
 // returns the fingerprints the leader wants. The leader counts the poll, and
 // its charge of the agent's budget decides; this node counts a poll it cannot
-// send, and takes the poll it sent from its own budget of the agent.
+// send, and takes the poll it sent from its own budget of the agent. A poll
+// sent to a leader this node knows is a forwarded write of the gRPC listener,
+// whatever the leader answers, as the interceptor counts Report and UploadLogs.
 func (a *AgentAPI) forwardPoll(ctx context.Context, r *agentv1.PollRequest) ([]string, error) {
 	if a.forwarder == nil {
 		a.done(metrics.RPCPoll, metrics.AgentUnavailable)
 		return nil, status.Unavailable(ctx, unavailableRetry, "no leader to send the heartbeat to")
+	}
+	if a.leadership.CurrentLeader() != "" {
+		a.metrics.Forwarded(metrics.ServerGRPC)
 	}
 	var reply agentv1.PollResponse
 	err := a.forwarder.Call(ctx, agentv1.AgentService_Poll_FullMethodName, r, &reply)
