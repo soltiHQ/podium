@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,8 +12,10 @@ import (
 
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	grpcstatus "google.golang.org/grpc/status"
 
 	agentv1 "github.com/soltiHQ/control-plane/api/gen/solti/agent/v1"
 	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
@@ -19,6 +23,7 @@ import (
 	"github.com/soltiHQ/control-plane/internal/service/desired"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/sqlstore/pgtest"
+	"github.com/soltiHQ/control-plane/internal/transport/tlsconf"
 )
 
 // The tests of the agents' gRPC listener run whole apps, as main runs them: one
@@ -388,4 +393,136 @@ func TestFollowerForwardsReportAndUploadLogs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// tlsAgentClient dials the agents' gRPC listener at addr over TLS, trusting ca
+// for the name podium.test, and closes the connection when the test ends.
+func tlsAgentClient(t *testing.T, addr string, ca *testCA) agentv1.AgentServiceClient {
+	t.Helper()
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.cert)
+	creds := credentials.NewTLS(&tls.Config{RootCAs: pool, ServerName: "podium.test", MinVersion: tls.VersionTLS12})
+	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(creds))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return agentv1.NewAgentServiceClient(conn)
+}
+
+// tlsDatabaseNodes starts two replicas of the database mode that serve one
+// certificate of ca, which names the host podium.test and no IP, as a
+// Deployment's replicas share the Secret of their Service's certificate, and
+// forward with tls.forward's CA file, forwardCA's, and server name,
+// podium.test. It returns the leader and the follower, once the leader's store
+// meta exists.
+func tlsDatabaseNodes(t *testing.T, ca, forwardCA *testCA) (leader, follower *clusterNode) {
+	t.Helper()
+	certFile, keyFile := ca.issue(t, "podium.test")
+	nodes := databaseNodes(t, pgtest.NewDatabase(t), loopbackIPs(t, 2)...)
+	for _, n := range nodes {
+		n.cfg.TLS.Server = tlsconf.ServerConfig{CertFile: certFile, KeyFile: keyFile}
+		n.cfg.TLS.Forward = tlsconf.ForwardConfig{CAFile: forwardCA.file, ServerName: "podium.test"}
+		n.start(t)
+	}
+	serving(t, nodes...)
+	leader, followers := databaseLeader(t, nodes)
+	waitFor(t, 10*time.Second, "the leader's store meta", func() bool {
+		_, err := leader.app.store.GetStoreMeta(context.Background())
+		return err == nil
+	})
+	return leader, followers[0]
+}
+
+// In the database mode, replicas with tls.server forward an agent's calls to
+// the leader over TLS, checking its certificate with tls.forward's CA and
+// server name: polls that reach the follower over TLS send their heartbeats to
+// the leader, which moves the agent's last poll, and the report and the log
+// upload that follow land, each served by the leader and counted by the
+// follower as a forwarded write. A follower whose tls.forward.ca_file is not
+// the CA of the leader's certificate reaches no leader: a poll and a report
+// are Unavailable "leader unreachable", with a RetryInfo of two seconds, the
+// leader serves neither, and the follower logs why: the certificate does not
+// verify.
+func TestDatabaseAgentCallsForwardOverTLSByServerName(t *testing.T) {
+	t.Run("the nodes' CA", func(t *testing.T) {
+		ca := newTestCA(t)
+		leader, follower := tlsDatabaseNodes(t, ca, ca)
+		ctx := context.Background()
+		client := tlsAgentClient(t, follower.cfg.GRPC.Addr, ca)
+		resp := registered(t, client, "agent-1")
+		first, err := leader.app.store.GetAgent(ctx, "agent-1")
+		if err != nil {
+			t.Fatalf("the heartbeat on the leader: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		registered(t, client, "agent-1")
+		later, err := leader.app.store.GetAgent(ctx, "agent-1")
+		if err != nil || !later.LastSeenAt().After(first.LastSeenAt()) {
+			t.Fatalf("the agent's last poll on the leader: %v, %v; want after the first heartbeat's %v", later.LastSeenAt(), err, first.LastSeenAt())
+		}
+		if polls := len(grpcCalls(t, leader, "Poll")); polls < 2 {
+			t.Fatalf("the leader served %d forwarded polls, want the heartbeat of both", polls)
+		}
+		const forwardedWrites = `podium_forwarded_writes_total{server="grpc"}`
+		heartbeats, ok := series(scrapeOps(t, follower.app.ops.Addr()), forwardedWrites)
+		if !ok || heartbeats < 2 {
+			t.Fatalf("%s's forwarded gRPC writes after the polls: %v, %v; want the heartbeat of each, two at least", follower.id, heartbeats, ok)
+		}
+
+		report := &agentv1.ReportRequest{
+			AgentId: "agent-1", StoreId: resp.GetStoreId(), AppliedRevision: resp.GetRevision(),
+			Tasks: []*agentv1.TaskReport{{Name: "task-1", Uid: "uid-1", Generation: 1}},
+		}
+		if _, err := client.Report(asAgent(ctx, "agent-1"), report); err != nil {
+			t.Fatalf("Report through %s over TLS: %v", follower.id, err)
+		}
+		line := &agentv1.LogRecord{TaskName: "task-1", TaskUid: "uid-1", Kind: &agentv1.LogRecord_Chunk{Chunk: &taskv1.OutputChunk{
+			Generation: 1, Attempt: 1, Stream: taskv1.OutputStreamKind_OUTPUT_STREAM_KIND_STDOUT, Line: []byte("hello"),
+		}}}
+		if _, err := client.UploadLogs(asAgent(ctx, "agent-1"), &agentv1.UploadLogsRequest{AgentId: "agent-1", Records: []*agentv1.LogRecord{line}}); err != nil {
+			t.Fatalf("UploadLogs through %s over TLS: %v", follower.id, err)
+		}
+		tasks, err := leader.app.store.ListAgentTasks(ctx, "agent-1")
+		if err != nil || len(tasks) != 1 || tasks[0].Name() != "task-1" {
+			t.Fatalf("the leader holds tasks %v, %v; want the reported one", tasks, err)
+		}
+		records, err := leader.app.store.ListLogRecords(ctx, storage.LogQuery{AgentID: "agent-1", TaskUID: "uid-1", Limit: 10})
+		if err != nil || len(records) != 1 || string(records[0].Line()) != "hello" {
+			t.Fatalf("the leader holds log records %v, %v; want the uploaded line", records, err)
+		}
+		if len(grpcCalls(t, leader, "Report")) != 1 || len(grpcCalls(t, leader, "UploadLogs")) != 1 {
+			t.Fatal("the leader did not serve the report and the upload")
+		}
+		if v, ok := series(scrapeOps(t, follower.app.ops.Addr()), forwardedWrites); !ok || v != heartbeats+2 {
+			t.Fatalf("%s's forwarded gRPC writes: %v, %v; want the %v heartbeats and the two writes", follower.id, v, ok, heartbeats)
+		}
+	})
+
+	t.Run("another CA", func(t *testing.T) {
+		ca := newTestCA(t)
+		leader, follower := tlsDatabaseNodes(t, ca, newTestCA(t))
+		client := tlsAgentClient(t, follower.cfg.GRPC.Addr, ca)
+		ctx, cancel := context.WithTimeout(asAgent(context.Background(), "agent-1"), 20*time.Second)
+		defer cancel()
+		_, pollErr := client.Poll(ctx, agentPoll("agent-1", "", 0))
+		_, reportErr := client.Report(ctx, &agentv1.ReportRequest{AgentId: "agent-1", StoreId: strings.Repeat("e", 32), AppliedRevision: 1})
+		for what, err := range map[string]error{"Poll": pollErr, "Report": reportErr} {
+			unavailableWithRetry(t, what+" through "+follower.id+", which does not trust the leader's CA", err)
+			if msg := grpcstatus.Convert(err).Message(); msg != "leader unreachable" {
+				t.Fatalf("%s through %s: %q, want leader unreachable", what, follower.id, msg)
+			}
+			if served := grpcCalls(t, leader, what); len(served) != 0 {
+				t.Fatalf("the leader served %d %s calls, want none", len(served), what)
+			}
+			why := false
+			for _, line := range follower.logged(t, map[string]any{"message": "grpc request", "method": "/solti.agent.v1.AgentService/" + what}) {
+				reason, _ := line.fields["error"].(string)
+				why = why || strings.Contains(reason, "certificate")
+			}
+			if !why {
+				t.Fatalf("%s logged no %s whose error says the leader's certificate does not verify", follower.id, what)
+			}
+		}
+	})
 }
