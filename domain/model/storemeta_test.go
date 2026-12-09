@@ -55,3 +55,25 @@ func TestRestoreStoreMeta(t *testing.T) {
 		}
 	}
 }
+
+// AdvanceRevision moves the revision up to one the store issued before it was
+// restored from a backup, never down, and never past MaxRevision, so that the
+// next revision follows it; it reports whether it moved.
+func TestStoreMetaAdvanceRevision(t *testing.T) {
+	m, err := RestoreStoreMeta(strings.Repeat("0f", 16), time.Unix(1000, 7), 7, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		to    uint64
+		moved bool
+		want  uint64
+	}{{7, false, 7}, {3, false, 7}, {40, true, 40}, {MaxRevision + 1, false, 40}, {MaxRevision, true, MaxRevision}} {
+		if moved := m.AdvanceRevision(step.to); moved != step.moved || m.Revision() != step.want {
+			t.Fatalf("AdvanceRevision(%d) = %v at revision %d, want %v at %d", step.to, moved, m.Revision(), step.moved, step.want)
+		}
+	}
+	if next := m.NextRevision(); next != MaxRevision+1 {
+		t.Fatalf("NextRevision after the advance = %d, want %d", next, uint64(MaxRevision+1))
+	}
+}

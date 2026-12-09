@@ -422,6 +422,14 @@ func (s *Service) SweepCredentials(ctx context.Context) (CredentialSweep, error)
 // refused with storage.ErrNoStoreMeta. With a heartbeat interval set
 // (WithHeartbeat) the next heartbeat is due that long after the poll.
 //
+// A poll that says the agent applied a revision of this store above the one
+// the store holds for it, the row's or, for a new row, the store meta's, comes
+// from an agent that applied it before the store was restored from a backup:
+// the store's revision moves past it and the row takes the next one, in the
+// same transaction (storage.AdvancePastApplied), so that the agent gets the
+// store's desired state at once instead of waiting for a revision above the
+// one it applied. That is logged at WARN.
+//
 // The result says what the poll changed in the row: see UpsertResult. It is
 // judged inside the transaction, against the row the poll replaces, and is zero
 // when the heartbeat fails.
@@ -435,11 +443,12 @@ func (s *Service) Heartbeat(ctx context.Context, hb HeartbeatInput) (UpsertResul
 	}
 
 	var (
-		res     UpsertResult
-		existed bool
+		res      UpsertResult
+		existed  bool
+		advanced bool
 	)
 	err := s.store.WithTx(ctx, func(tx storage.Storage) error {
-		res, existed = UpsertResult{}, false
+		res, existed, advanced = UpsertResult{}, false, false
 		existing, err := tx.GetAgent(ctx, m.ID())
 		switch {
 		case err == nil:
@@ -457,12 +466,16 @@ func (s *Service) Heartbeat(ctx context.Context, hb HeartbeatInput) (UpsertResul
 				m.LabelAdd(k, v)
 			}
 			res.Visible = m.ChangedVisiblySince(existing)
+			if advanced, err = storage.AdvancePastApplied(ctx, tx, m, hb.AppliedStoreID, hb.AppliedRevision); err != nil {
+				return err
+			}
 		case errors.Is(err, storage.ErrNotFound):
 			res = UpsertResult{Visible: true, Reconnected: true}
 			meta, err := storage.RequireStoreMeta(ctx, tx)
 			if err != nil {
 				return err
 			}
+			advanced = hb.AppliedStoreID == meta.ID() && meta.AdvanceRevision(hb.AppliedRevision)
 			m.SetRevision(meta.NextRevision())
 			m.SetPurgeOrphans(false)
 			m.SetAppliedRevision(0)
@@ -478,6 +491,13 @@ func (s *Service) Heartbeat(ctx context.Context, hb HeartbeatInput) (UpsertResul
 	})
 	if err != nil {
 		return UpsertResult{}, err
+	}
+	if advanced {
+		s.logger.Warn().
+			Str("agent_id", m.ID()).
+			Uint64("applied_revision", hb.AppliedRevision).
+			Uint64("revision", m.Revision()).
+			Msg("agent applied a revision of this store above any the store holds for it: the store was restored from a backup; its revisions now continue past it")
 	}
 
 	s.logger.Debug().

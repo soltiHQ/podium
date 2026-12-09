@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -118,6 +120,104 @@ func TestHeartbeatNewAgentTakesNextRevision(t *testing.T) {
 	if got := stored(); got.Revision() != 5 || got.PurgeOrphans() || got.AppliedRevision() != 0 {
 		t.Fatalf("the row of the agent enrolled again has revision %d, purge %v and applied revision %d, want the store's next, 5, no purge and none applied",
 			got.Revision(), got.PurgeOrphans(), got.AppliedRevision())
+	}
+}
+
+// A store restored from a backup holds older revisions than those it issued
+// before: an agent that applied one of them, above the revision the store
+// holds for it, polls with it. The heartbeat then moves the store's revision
+// past it and gives the agent the next one, in its transaction, and logs a
+// WARN that names a restore, so that the agent gets the store's desired state
+// at once. A new row compares with the store's revision, which its own is
+// next to. Another store's revision, one the agent holds, and none move
+// nothing.
+func TestHeartbeatAfterARestoreAdvancesPastTheAppliedRevision(t *testing.T) {
+	ctx := context.Background()
+	store := storeWithMeta(t)
+	var logs bytes.Buffer
+	svc := New(store, zerolog.New(&logs))
+	meta, err := store.GetStoreMeta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poll := func(storeID string, applied uint64) HeartbeatInput {
+		t.Helper()
+		a, err := model.NewAgentFrom(pollParams(100))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return HeartbeatInput{Agent: a, AppliedStoreID: storeID, AppliedRevision: applied}
+	}
+	revisions := func(when string, storeRevision, agentRevision uint64) {
+		t.Helper()
+		m, err := store.GetStoreMeta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := store.GetAgent(ctx, "agent-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Revision() != storeRevision || a.Revision() != agentRevision {
+			t.Fatalf("%s: store at revision %d, agent-a at %d; want %d and %d", when, m.Revision(), a.Revision(), storeRevision, agentRevision)
+		}
+	}
+
+	// The restored store is at revision 3; the agent's new row would take 4,
+	// and the agent applied 9 before the restore.
+	for range 3 {
+		if err := storage.BumpAgentRevision(ctx, store, "agent-other"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := svc.Heartbeat(ctx, poll(meta.ID(), 9)); err != nil {
+		t.Fatal(err)
+	}
+	revisions("after the first poll", 10, 10)
+	if !strings.Contains(logs.String(), `"level":"warn"`) || !strings.Contains(logs.String(), "restored from a backup") {
+		t.Fatalf("logs %q, want a WARN that names a restore", logs.String())
+	}
+
+	// The row's revision went back with the restore: the agent applied 12.
+	row, err := store.GetAgent(ctx, "agent-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row.SetRevision(2)
+	if err := store.UpsertAgent(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Heartbeat(ctx, poll(meta.ID(), 12)); err != nil {
+		t.Fatal(err)
+	}
+	revisions("after the poll of revision 12", 13, 13)
+
+	logs.Reset()
+	for _, tc := range []struct {
+		name    string
+		storeID string
+		applied uint64
+	}{{"another store", strings.Repeat("e", 32), 40}, {"the agent's revision", meta.ID(), 13}, {"an older one", meta.ID(), 11}, {"none", "", 0}} {
+		if _, err := svc.Heartbeat(ctx, poll(tc.storeID, tc.applied)); err != nil {
+			t.Fatal(err)
+		}
+		revisions("after a poll of "+tc.name, 13, 13)
+	}
+	if strings.Contains(logs.String(), "restored from a backup") {
+		t.Fatalf("logs %q after polls that move nothing, want no word of a restore", logs.String())
+	}
+
+	// A new row of an agent that applied a revision below the store's takes
+	// the next one, as any new row, and names no restore.
+	if _, err := svc.Delete(ctx, "agent-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Heartbeat(ctx, poll(meta.ID(), 13)); err != nil {
+		t.Fatal(err)
+	}
+	revisions("after the poll of the agent enrolled again", 14, 14)
+	if strings.Contains(logs.String(), "restored from a backup") {
+		t.Fatalf("logs %q after a new row, want no word of a restore", logs.String())
 	}
 }
 

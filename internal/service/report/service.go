@@ -86,6 +86,7 @@ type changes struct {
 	trimmed  int       // the task statuses cut to the bounds podium keeps
 	archived bool      // whether runs went to the archive, whose counters moved
 	older    uint64    // the applied revision podium holds, when the report is older: left out whole
+	advanced uint64    // the agent's new revision, when the report moved the store past its applied one
 }
 
 // failure is a rollout that turned Failed, for the issue it records.
@@ -113,7 +114,12 @@ type failure struct {
 // of that store. A report of the store the agent applied last whose applied
 // revision is below the one podium holds is older than the agent's last, as
 // one a follower sends again after a leader handover that lands after the
-// agent's next report: it is left out whole, and logged. What podium keeps of
+// agent's next report: it is left out whole, and logged. A report of this store
+// whose applied revision is above the one the store holds for the agent comes
+// from an agent that applied it before the store was restored from a backup:
+// the store's revision moves past it and the agent takes the next one, in the
+// report's transaction (storage.AdvancePastApplied), so that its next poll gets
+// the store's desired state; that is logged at WARN. What podium keeps of
 // the agent's tasks is bounded: MaxAgentTasks tasks of the agent, what the
 // report removes making room first, and a full report's tasks coming before
 // its orphans; a task's error and the refusal of a manifest cut to
@@ -146,6 +152,10 @@ func (s *Service) Apply(ctx context.Context, agentID string, r *agentv1.ReportRe
 			s.history.Resume()
 		}
 		return err
+	}
+	if c.advanced > 0 {
+		s.logger.Warn().Str("agent_id", agentID).Uint64("applied_revision", r.GetAppliedRevision()).Uint64("revision", c.advanced).
+			Msg("report: the agent applied a revision of this store above any the store holds for it: the store was restored from a backup; its revisions now continue past it")
 	}
 	if c.older > 0 {
 		s.logger.Info().Str("agent_id", agentID).Uint64("applied_revision", r.GetAppliedRevision()).Uint64("held_revision", c.older).
@@ -197,6 +207,14 @@ func (s *Service) apply(ctx context.Context, tx storage.Storage, agentID string,
 		a.SetAppliedStoreID(r.GetStoreId())
 		a.SetAppliedRevision(r.GetAppliedRevision())
 		a.SetAppliedAt(now)
+		written = true
+	}
+	advanced, err := storage.AdvancePastApplied(ctx, tx, a, r.GetStoreId(), r.GetAppliedRevision())
+	if err != nil {
+		return err
+	}
+	if advanced {
+		c.advanced = a.Revision()
 		written = true
 	}
 	if r.GetStoreId() == meta.ID() {

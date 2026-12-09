@@ -98,3 +98,39 @@ func BumpAgentRevision(ctx context.Context, tx Storage, agentID string) error {
 		return tx.UpsertAgent(ctx, a)
 	})
 }
+
+// AdvancePastApplied gives the agent a, a row of tx's store, a revision past
+// applied, the revision of the store storeID that the agent says it applied,
+// when storeID is this store's and applied is above the revision a holds: the
+// agent applied a revision this store no longer holds, as after a restore from
+// a backup, and would wait for one above it. It moves the store meta's
+// revision up to applied (model.StoreMeta.AdvanceRevision), so that no
+// revision repeats, issues the next one to a, which the caller writes, and
+// reports true, in one transaction of tx. It changes nothing and reports false
+// otherwise, and for an applied revision above model.MaxRevision. Without a
+// store meta it returns ErrNoStoreMeta.
+func AdvancePastApplied(ctx context.Context, tx Storage, a *model.Agent, storeID string, applied uint64) (bool, error) {
+	if a == nil {
+		return false, ErrInvalidArgument
+	}
+	if storeID == "" || applied <= a.Revision() || applied > model.MaxRevision {
+		return false, nil
+	}
+	advanced := false
+	err := tx.WithTx(ctx, func(tx Storage) error {
+		advanced = false
+		meta, err := RequireStoreMeta(ctx, tx)
+		if err != nil || storeID != meta.ID() {
+			return err
+		}
+		meta.AdvanceRevision(applied)
+		revision := meta.NextRevision()
+		if err := tx.UpsertStoreMeta(ctx, meta); err != nil {
+			return err
+		}
+		a.SetRevision(revision)
+		advanced = true
+		return nil
+	})
+	return advanced, err
+}

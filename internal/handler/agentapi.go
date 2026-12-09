@@ -251,7 +251,7 @@ func (a *AgentAPI) heartbeat(ctx context.Context, r *agentv1.PollRequest, ag *mo
 		return nil, err
 	}
 	existing, getErr := a.agents.Get(ctx, id)
-	res, err := a.agents.Heartbeat(ctx, agent.HeartbeatInput{Agent: ag})
+	res, err := a.agents.Heartbeat(ctx, agent.HeartbeatInput{Agent: ag, AppliedStoreID: r.GetStoreId(), AppliedRevision: r.GetAppliedRevision()})
 	if err != nil {
 		a.done(metrics.RPCPoll, metrics.AgentUnavailable)
 		return nil, a.failed(ctx, err, id, "heartbeat failed")

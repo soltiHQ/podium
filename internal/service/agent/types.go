@@ -37,6 +37,13 @@ type HeartbeatInput struct {
 	// Agent is the agent as the poll describes it, built by model.NewAgentFrom,
 	// which sets its last-seen time.
 	Agent *model.Agent
+
+	// AppliedStoreID and AppliedRevision are the store and the revision of the
+	// desired state the poll says the agent applied: empty and 0 before its
+	// first. The row keeps what Report records; the heartbeat only compares
+	// them with the revision the store holds for the agent (Heartbeat).
+	AppliedStoreID  string
+	AppliedRevision uint64
 }
 
 // UpsertResult says what a heartbeat changed in the agent's row.

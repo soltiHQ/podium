@@ -487,6 +487,54 @@ func TestApplyCapsTheAgentsText(t *testing.T) {
 	}
 }
 
+// A store restored from a backup holds older revisions than those it issued
+// before: a report of the store with an applied revision above the one the
+// store holds for the agent moves the store's revision past it and gives the
+// agent the next one, in the report's transaction, logged at WARN with the
+// word of a restore, so that the agent's next poll gets the store's desired
+// state. The rest of the report is taken in as usual.
+func TestApplyAfterARestoreAdvancesPastTheAppliedRevision(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	logs := f.logged()
+	name := f.deployed(t, "spec-1", 2, 3)
+	for range 3 {
+		if err := storage.BumpAgentRevision(ctx, f.store, agentID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The restored store is at revision 3, the agent's row too; the agent
+	// applied 9 before the restore.
+	f.apply(t, &agentv1.ReportRequest{
+		AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 9,
+		Tasks: []*agentv1.TaskReport{{Name: name, Uid: "u", Generation: 3, Status: reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)}},
+	})
+	meta, err := f.store.GetStoreMeta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := f.agent(t)
+	if meta.Revision() != 10 || a.Revision() != 10 || a.AppliedRevision() != 9 {
+		t.Fatalf("store at revision %d, agent at %d having applied %d; want 10, 10 and 9", meta.Revision(), a.Revision(), a.AppliedRevision())
+	}
+	if f.tasks(t)[name] == nil {
+		t.Fatal("the report's task was not stored")
+	}
+	if !strings.Contains(logs.String(), `"level":"warn"`) || !strings.Contains(logs.String(), "restored from a backup") {
+		t.Fatalf("logs %q, want a WARN that names a restore", logs.String())
+	}
+
+	logs.Reset()
+	f.apply(t, &agentv1.ReportRequest{AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 10})
+	f.apply(t, &agentv1.ReportRequest{AgentId: agentID, StoreId: strings.Repeat("e", 32), AppliedRevision: 50})
+	if meta, err := f.store.GetStoreMeta(ctx); err != nil || meta.Revision() != 10 || f.agent(t).Revision() != 10 {
+		t.Fatalf("store at revision %d, agent at %d after reports that move nothing: %v; want both at 10", meta.Revision(), f.agent(t).Revision(), err)
+	}
+	if strings.Contains(logs.String(), "restored from a backup") {
+		t.Fatalf("logs %q after reports that move nothing, want no word of a restore", logs.String())
+	}
+}
+
 // logged makes the fixture's service log into a buffer, which it returns.
 func (f *fixture) logged() *bytes.Buffer {
 	var buf bytes.Buffer

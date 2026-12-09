@@ -620,10 +620,16 @@ The replica then reads the agent's desired state (`desired.Service.Read`) and
 answers with it once the store is not the one the agent applied (`store_id`), or
 its revision is above the one the agent applied (`applied_revision`): a replica
 that lags never sends a state older than the agent has
-(`TestPollNeverSendsOlderRevision`, `TestPollAfterStoreChangeSendsAtOnce`).
-Until then the poll waits for a change of the agent's revision
-(`changefeed.RevKey`, `TestPollReturnsOnRevisionChange`), and reads again at
-least every 5 s (`changefeed.Recheck`), 25 s in all (`PollWait`,
+(`TestPollNeverSendsOlderRevision`, `TestPollAfterStoreChangeSendsAtOnce`). The
+leader holds every revision it issued, so an applied revision of this store
+above the one it holds for the agent is one it issued before it was restored
+from a backup: the heartbeat moves the store's revision past it and gives the
+agent the next one, in its transaction, and logs a WARN that names a restore, so
+that the poll answers at once with the store's desired state
+(`TestPollAfterARestoreSendsAtOnce`). A report does the same (see below). Until
+then the poll waits for a change of the agent's revision (`changefeed.RevKey`,
+`TestPollReturnsOnRevisionChange`), and reads again at least every 5 s
+(`changefeed.Recheck`), 25 s in all (`PollWait`,
 `TestPollWaitsAndTimesOutAt25s`); then it answers without a desired state. A
 follower that does not hold the agent's row yet waits for it as for a change; on
 the leader a row that is gone, as an operator deleted it, answers `Unavailable`,
@@ -656,10 +662,14 @@ refused the manifest or the task's `Reconciled` condition is false, and `synced`
 once the agent's controller processed the task's generation; it is `pending`
 otherwise and before, and a full report sets every rollout with a manifest,
 whose task it may not list. A report of another store records only what the
-agent applied (`TestReportFromAnotherStoreIsIgnored`). A report of the store the
-agent applied last whose applied revision is below the one podium holds is older
-than the agent's last, as one a follower forwards again after a handover that
-lands after the agent's next report: it is left out whole, and logged at INFO
+agent applied (`TestReportFromAnotherStoreIsIgnored`). A report of this store
+whose applied revision is above the one the store holds for the agent moves the
+store's revision past it, as a poll does
+(`TestApplyAfterARestoreAdvancesPastTheAppliedRevision` in
+`internal/service/report`). A report of the store the agent applied last whose
+applied revision is below the one podium holds is older than the agent's last,
+as one a follower forwards again after a handover that lands after the agent's
+next report: it is left out whole, and logged at INFO
 (`TestApplyIgnoresAnOlderReportOfTheStore` in `internal/service/report`). Podium
 keeps 1024 tasks of an agent at most, its orphans among them: a task beyond them
 is left out, once what the report removes has made room, and a full report's

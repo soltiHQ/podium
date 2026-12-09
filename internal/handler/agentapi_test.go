@@ -511,14 +511,26 @@ func TestPollReturnsOnRevisionChange(t *testing.T) {
 // A replica that lags sends no older desired state: an agent that applied a
 // revision above the one this replica holds, from a replica ahead of it, gets
 // no desired state until this replica holds a revision above the applied one.
+// That is the wait of a poll on a follower (await), once the leader, which
+// holds the agent's revision, wrote the heartbeat: on the leader, an applied
+// revision above the agent's is one the store issued before it was restored
+// from a backup, which the heartbeat moves the store past
+// (TestPollAfterARestoreSendsAtOnce).
 func TestPollNeverSendsOlderRevision(t *testing.T) {
 	const wait = 300 * time.Millisecond
 	eachBackend(t, apiOptions{pollWait: wait}, func(t *testing.T, f *agentAPIFixture) {
 		ctx := context.Background()
 		first := f.poll(t, "agent-1", "", 0)
 		applied := first.GetRevision() + 5
-		resp := f.poll(t, "agent-1", first.GetStoreId(), applied)
-		if resp.GetDesired() != nil || resp.GetRevision() != first.GetRevision() {
+		ahead := func() *agentv1.PollResponse {
+			t.Helper()
+			resp, err := f.api.await(ctx, pollOf("agent-1", first.GetStoreId(), applied), nil, true)
+			if err != nil {
+				t.Fatalf("the wait of a poll ahead of the replica: %v", err)
+			}
+			return resp
+		}
+		if resp := ahead(); resp.GetDesired() != nil || resp.GetRevision() != first.GetRevision() {
 			t.Fatalf("a poll ahead of the replica got %v, want no desired state at the replica's revision %d", resp, first.GetRevision())
 		}
 		// The replica catches up to the applied revision: still nothing to send.
@@ -527,7 +539,7 @@ func TestPollNeverSendsOlderRevision(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if resp := f.poll(t, "agent-1", first.GetStoreId(), applied); resp.GetDesired() != nil || resp.GetRevision() != applied {
+		if resp := ahead(); resp.GetDesired() != nil || resp.GetRevision() != applied {
 			t.Fatalf("a poll at the replica's revision got %v, want no desired state at %d", resp, applied)
 		}
 		// One above it is sent at once.
@@ -535,11 +547,43 @@ func TestPollNeverSendsOlderRevision(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		if resp := f.poll(t, "agent-1", first.GetStoreId(), applied); resp.GetDesired() == nil || resp.GetRevision() != applied+1 {
+		if resp := ahead(); resp.GetDesired() == nil || resp.GetRevision() != applied+1 {
 			t.Fatalf("a poll below the replica's revision got %v, want the desired state at %d", resp, applied+1)
 		}
 		if took := time.Since(start); took >= wait {
 			t.Fatalf("the desired state above the applied revision came after %s, want at once", took)
+		}
+	})
+}
+
+// A store restored from a backup holds older revisions than those it issued
+// before. An agent that applied one of them, above the revision the store
+// holds for it, polls with it: the leader's heartbeat moves the store's
+// revision past it and gives the agent the next one, so that the poll answers
+// at once with the store's desired state, which the agent applies in place of
+// the state the restore lost.
+func TestPollAfterARestoreSendsAtOnce(t *testing.T) {
+	const wait = 2 * time.Second
+	eachBackend(t, apiOptions{pollWait: wait}, func(t *testing.T, f *agentAPIFixture) {
+		ctx := context.Background()
+		first := f.poll(t, "agent-1", "", 0)
+		name := f.deploy(t, "spec-1", "agent-1")
+		applied := first.GetRevision() + 40
+		start := time.Now()
+		resp := f.poll(t, "agent-1", first.GetStoreId(), applied)
+		if took := time.Since(start); took >= wait {
+			t.Fatalf("the poll of a revision the restored store does not hold answered after %s, want at once", took)
+		}
+		tasks := resp.GetDesired().GetTasks()
+		if resp.GetDesired() == nil || resp.GetRevision() != applied+1 || len(tasks) != 1 || tasks[0].GetManifest().GetMetadata().GetName() != name {
+			t.Fatalf("Poll after the restore = %v, want the desired state with %s at revision %d", resp, name, applied+1)
+		}
+		meta, err := f.store.GetStoreMeta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.Revision() != applied+1 {
+			t.Fatalf("the store is at revision %d, want %d, past the applied one", meta.Revision(), applied+1)
 		}
 	})
 }

@@ -76,6 +76,25 @@ func (m *StoreMeta) NextRevision() uint64 {
 	return m.revision
 }
 
+// MaxRevision is the highest revision AdvanceRevision moves a store meta to:
+// 2^53, above any revision a store issues (one a microsecond for 285 years),
+// and the highest integer the REST API's JSON numbers carry exactly. An agent
+// that says it applied more moves nothing, so that no agent brings the counter
+// near its wrap.
+const MaxRevision = 1 << 53
+
+// AdvanceRevision makes the revisions the store meta issues from now on come
+// after revision, one the store issued before it was restored from a backup:
+// the revision becomes revision when it is below it and revision is at most
+// MaxRevision. It reports whether the revision moved.
+func (m *StoreMeta) AdvanceRevision(revision uint64) bool {
+	if revision <= m.revision || revision > MaxRevision {
+		return false
+	}
+	m.revision = revision
+	return true
+}
+
 // TakeLogIDs issues the next n log record IDs and returns the first of them.
 // With n of zero or less it issues none and returns the ID the next take
 // starts at.

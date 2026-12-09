@@ -513,6 +513,19 @@ See [A compromised node](internal/raft/README.md#a-compromised-node), which
 lists everything podium keeps on a node, and
 [Enrollment secret](internal/config/README.md#enrollment-secret).
 
+### After a restore
+
+A restore brings back the agents' revisions of its time, not the agents: an
+agent that applied a later desired state of the same store keeps its tasks and
+polls with that later revision, which the restored store no longer holds. Its
+next poll or report tells the leader, which moves the store's revision past it,
+gives the agent the next one, and logs a WARN that says the store was restored
+from a backup. The agent then receives the restored desired state at once and
+applies it: the tasks deployed since the backup leave it, and those removed
+since come back. Deploy again what changed since the backup, and check the
+agents' pages. An agent that applied a revision above 2^53 moves nothing: no
+store issues that many.
+
 ## Upgrade
 
 podium has no downgrade. A binary refuses a snapshot or a log entry of a codec

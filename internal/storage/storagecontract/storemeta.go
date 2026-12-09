@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,9 +19,10 @@ var storeID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // storeMeta checks the store meta, the store's identity and its counters: it is
 // missing until EnsureStoreMeta creates it, once; BumpAgentRevision issues the
 // revisions of agents from it, which only go up, across the deletion of an
-// agent too, and are distinct when issued at once; a rollout keeps its deployed
-// manifest, revision and cancel epoch; and a transaction commits and rolls the
-// store meta back.
+// agent too, and are distinct when issued at once; AdvancePastApplied moves it
+// past a revision an agent applied before the store was restored from a
+// backup; a rollout keeps its deployed manifest, revision and cancel epoch; and
+// a transaction commits and rolls the store meta back.
 func storeMeta(t *testing.T, newStore storeFunc) {
 	t.Run("get before creation is not found", func(t *testing.T) {
 		s, ctx := newStore(t), t.Context()
@@ -149,6 +151,88 @@ func storeMeta(t *testing.T, newStore storeFunc) {
 		meta, err := s.GetStoreMeta(ctx)
 		must(t, err)
 		fields{t, "GetStoreMeta after the concurrent bumps"}.same("Revision", meta.Revision(), uint64(agents))
+	})
+
+	t.Run("an applied revision above the agent's advances the store", func(t *testing.T) {
+		s, ctx := newStore(t), t.Context()
+		must(t, s.UpsertAgent(ctx, minimalAgent(t, "agent-a", minute(0))))
+		advance := func(id, store string, applied uint64) (bool, error) {
+			t.Helper()
+			var moved bool
+			err := s.WithTx(ctx, func(tx storage.Storage) error {
+				a, err := tx.GetAgent(ctx, id)
+				if err != nil {
+					return err
+				}
+				if moved, err = storage.AdvancePastApplied(ctx, tx, a, store, applied); err != nil || !moved {
+					return err
+				}
+				return tx.UpsertAgent(ctx, a)
+			})
+			return moved, err
+		}
+		_, err := advance("agent-a", strings.Repeat("a", 32), 5)
+		expect(t, outcome{"AdvancePastApplied without a store meta", err, storage.ErrNoStoreMeta})
+
+		meta, err := storage.EnsureStoreMeta(ctx, s, minute(0))
+		must(t, err)
+		for range 3 {
+			must(t, storage.BumpAgentRevision(ctx, s, "agent-a"))
+		}
+		// The store was restored to revision 3, and agent-a applied 10 before.
+		moved, err := advance("agent-a", meta.ID(), 10)
+		must(t, err)
+		if !moved {
+			t.Errorf("AdvancePastApplied of revision 10 of the store, which holds 3: false, want true")
+		}
+		revisions(t, s, "after the advance past 10", 11, 11)
+
+		// agent-b applied a revision below the store's, but above its own.
+		must(t, s.UpsertAgent(ctx, minimalAgent(t, "agent-b", minute(1))))
+		moved, err = advance("agent-b", meta.ID(), 7)
+		must(t, err)
+		b, err := s.GetAgent(ctx, "agent-b")
+		must(t, err)
+		if !moved || b.Revision() != 12 {
+			t.Errorf("AdvancePastApplied of revision 7 above agent-b's 0: %v, revision %d; want true and 12", moved, b.Revision())
+		}
+
+		// Nothing moves for another store, no store, a revision the agent holds,
+		// or a revision past model.MaxRevision.
+		for _, tc := range []struct {
+			name    string
+			store   string
+			applied uint64
+		}{
+			{"another store", strings.Repeat("e", 32), 50},
+			{"no store", "", 50},
+			{"the agent's revision", meta.ID(), 11},
+			{"past MaxRevision", meta.ID(), model.MaxRevision + 1},
+		} {
+			moved, err := advance("agent-a", tc.store, tc.applied)
+			must(t, err)
+			if moved {
+				t.Errorf("AdvancePastApplied of %s: true, want false", tc.name)
+			}
+		}
+		revisions(t, s, "after the advances that move nothing", 12, 11)
+
+		// An advance whose transaction rolls back leaves both revisions.
+		err = s.WithTx(ctx, func(tx storage.Storage) error {
+			a, err := tx.GetAgent(ctx, "agent-a")
+			if err != nil {
+				return err
+			}
+			if _, err := storage.AdvancePastApplied(ctx, tx, a, meta.ID(), 40); err != nil {
+				return err
+			}
+			if err := tx.UpsertAgent(ctx, a); err != nil {
+				return err
+			}
+			return errRollback
+		})
+		expect(t, outcome{"WithTx of an advance", err, errRollback})
+		revisions(t, s, "after the advance rolled back", 12, 11)
 	})
 
 	t.Run("rollout keeps manifest, revision and cancel epoch", func(t *testing.T) {
