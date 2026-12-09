@@ -1431,14 +1431,21 @@ and the next records start another. The bound keeps what a restart replays of
 the logs to about `max_bytes`, as the logs service keeps that much in the state.
 
 It does not bound the disk. Each snapshot still leaves the last `trailing_logs`
-entries (10240 by default) in `raft-log.bolt`, and a log upload is one entry of
-up to 1 MiB, so while the uploads run near the leader's ingest cap,
-`history.logs.ingest_rate` (1 MiB/s), the raft log on disk can approach 10 GiB
-of entries, and two snapshots of the state beside it. The bound is a count of
-entries, not of bytes: the polls' heartbeats and the reports between the uploads
-leave fewer of those entries to the uploads. Size the volume of `data_dir` for
-it, or lower `history.logs.ingest_rate`, or `trailing_logs`, at the cost of a
-snapshot for a follower that falls further behind.
+entries (10240 by default) in `raft-log.bolt`, and a log upload of up to 1 MiB
+is one entry, larger than the upload: it encodes each record again with its ID,
+its agent ID and its receipt time, beside the store meta and the IDs of the
+records the upload trims. A full upload of short lines makes an entry of 1.2 to
+1.3 times its size for an agent ID of 20 bytes, 1.3 to 1.4 for one of 40, and up
+to 2.1 for one of 128 bytes, the longest, with empty lines; long lines bring it
+near 1 (measured with uploads that trim a full run, lines of 0, 16 and 80
+bytes). So while the uploads run near the leader's ingest cap,
+`history.logs.ingest_rate` (1 MiB/s), the raft log on disk can approach 13 to 15
+GiB of entries for agent IDs of 20 to 40 bytes, and 21 GiB at worst, and two
+snapshots of the state beside it. The bound is a count of entries, not of bytes:
+the polls' heartbeats and the reports between the uploads leave fewer of those
+entries to the uploads. Size the volume of `data_dir` for it, or lower
+`history.logs.ingest_rate`, or `trailing_logs`, at the cost of a snapshot for a
+follower that falls further behind.
 
 ## Metrics
 
