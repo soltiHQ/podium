@@ -115,8 +115,8 @@ func logID(id uint64) (int64, error) {
 	return int64(id), nil
 }
 
-// ListLogRecords returns the records of the task q selects after its ID, by
-// ascending ID; empty for none.
+// ListLogRecords returns the records of the task q selects within its IDs, by
+// ascending ID or, Descending, by descending ID; empty for none.
 func (r *reader) ListLogRecords(ctx context.Context, q storage.LogQuery) ([]*model.LogRecord, error) {
 	if err := storage.ValidateLogQuery(q); err != nil {
 		return nil, err
@@ -126,8 +126,19 @@ func (r *reader) ListLogRecords(ctx context.Context, q storage.LogQuery) ([]*mod
 		// No row has an ID above the range of a bigint.
 		return []*model.LogRecord{}, ctx.Err()
 	}
-	return r.logRecords(ctx, "SELECT body FROM podium_logs WHERE agent_id = ? AND task_uid = ? AND id > ? ORDER BY id LIMIT ?",
-		bin(q.AgentID), bin(q.TaskUID), after, storage.NormalizeLogLimit(q.Limit))
+	query := "SELECT body FROM podium_logs WHERE agent_id = ? AND task_uid = ? AND id > ?"
+	args := []any{bin(q.AgentID), bin(q.TaskUID), after}
+	// Every row's ID is below a BeforeID above the range of a bigint.
+	if before, err := logID(q.BeforeID); err == nil && before != 0 {
+		query += " AND id < ?"
+		args = append(args, before)
+	}
+	if q.Descending {
+		query += " ORDER BY id DESC LIMIT ?"
+	} else {
+		query += " ORDER BY id LIMIT ?"
+	}
+	return r.logRecords(ctx, query, append(args, storage.NormalizeLogLimit(q.Limit))...)
 }
 
 // ListRunLogRecords returns every record of the run, by ascending ID; empty for

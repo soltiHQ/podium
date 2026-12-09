@@ -15,11 +15,13 @@ import (
 )
 
 // logRecords checks the captured task output: records round-trip with every
-// field and list by agent and task UID, or by run, in ID order; a record under
-// a stored ID replaces it; a delete by IDs ignores the IDs no record has; a
-// transaction reads its own appends and deletes, and rolls them back; and the
-// usage counts the bytes, the oldest receipt, and per run the first and last
-// IDs, the highest line of each stream and the start and end of the attempt.
+// field and list by agent and task UID, or by run, in ID order; a listing by
+// agent and task UID reads a range of IDs, the newest first when it asks; a
+// record under a stored ID replaces it; a delete by IDs ignores the IDs no
+// record has; a transaction reads its own appends and deletes, and rolls them
+// back; and the usage counts the bytes, the oldest receipt, and per run the
+// first and last IDs, the highest line of each stream and the start and end of
+// the attempt.
 func logRecords(t *testing.T, newStore storeFunc) {
 	t.Run("append and tail by agent and uid after id", func(t *testing.T) {
 		s, ctx := newStore(t), t.Context()
@@ -107,6 +109,65 @@ func logRecords(t *testing.T, newStore storeFunc) {
 		}
 		got, err = tail("agent-c", "uid-many", uint64(99+storage.MaxLogLimit), 0)
 		equalLogs(t, "ListLogRecords of the last of many", got, err, many[storage.MaxLogLimit])
+	})
+
+	t.Run("tail before an id, newest first", func(t *testing.T) {
+		s, ctx := newStore(t), t.Context()
+		var rs []*model.LogRecord // IDs 1, 3, 5, 7, 9 and 11
+		for i := range 6 {
+			rs = append(rs, logRec(t, uint64(2*i+1), "agent-a", "uid-1", i))
+		}
+		must(t, s.AppendLogRecords(ctx, append([]*model.LogRecord{
+			logRec(t, 4, "agent-a", "uid-2", 0),
+			logRec(t, 6, "agent-b", "uid-1", 0),
+		}, rs...)))
+		list := func(st storage.Storage, after, before uint64, descending bool, limit int) ([]*model.LogRecord, error) {
+			return st.ListLogRecords(ctx, storage.LogQuery{
+				AgentID: "agent-a", TaskUID: "uid-1", AfterID: after, BeforeID: before, Descending: descending, Limit: limit,
+			})
+		}
+		got, err := list(s, 0, 0, true, 0)
+		equalLogs(t, "ListLogRecords newest first", got, err, rs[5], rs[4], rs[3], rs[2], rs[1], rs[0])
+		got, err = list(s, 0, 0, true, 2)
+		equalLogs(t, "ListLogRecords of the newest two", got, err, rs[5], rs[4])
+		got, err = list(s, 0, 9, true, 2)
+		equalLogs(t, "ListLogRecords of the newest two before 9", got, err, rs[3], rs[2])
+		got, err = list(s, 3, 9, true, 0)
+		equalLogs(t, "ListLogRecords between 3 and 9, newest first", got, err, rs[3], rs[2])
+		got, err = list(s, 3, 9, false, 0)
+		equalLogs(t, "ListLogRecords between 3 and 9", got, err, rs[2], rs[3])
+		got, err = list(s, 1, 10, false, 2)
+		equalLogs(t, "ListLogRecords of the first two between 1 and 10", got, err, rs[1], rs[2])
+		for _, q := range [][2]uint64{{0, 1}, {5, 7}, {9, 3}} {
+			got, err := list(s, q[0], q[1], true, 0)
+			if err != nil || got == nil || len(got) != 0 {
+				t.Errorf("ListLogRecords between %d and %d, newest first: %v, %v, want an empty, non-nil list", q[0], q[1], logIDs(got), err)
+			}
+		}
+
+		// A transaction reads its own appends and deletes newest first.
+		added := logRec(t, 13, "agent-a", "uid-1", 7)
+		err = s.WithTx(ctx, func(tx storage.Storage) error {
+			must(t, tx.AppendLogRecords(ctx, []*model.LogRecord{added}))
+			must(t, tx.DeleteLogRecords(ctx, []uint64{9, 11}))
+			got, err := list(tx, 0, 0, true, 2)
+			equalLogs(t, "ListLogRecords newest first inside the transaction", got, err, added, rs[3])
+			got, err = list(tx, 0, 13, true, 0)
+			equalLogs(t, "ListLogRecords before 13 inside the transaction", got, err, rs[3], rs[2], rs[1], rs[0])
+			return errRollback
+		})
+		expect(t, outcome{"WithTx", err, errRollback})
+
+		// A listing newest first holds the newest MaxLogLimit records at most.
+		many := make([]*model.LogRecord, storage.MaxLogLimit+1)
+		for i := range many {
+			many[i] = logRec(t, uint64(100+i), "agent-c", "uid-many", 0)
+		}
+		must(t, s.AppendLogRecords(ctx, many))
+		desc, err := s.ListLogRecords(ctx, storage.LogQuery{AgentID: "agent-c", TaskUID: "uid-many", Descending: true})
+		if err != nil || len(desc) != storage.MaxLogLimit || desc[0].ID() != uint64(100+storage.MaxLogLimit) || desc[len(desc)-1].ID() != 101 {
+			t.Errorf("ListLogRecords newest first of many: %d records, err %v; want the newest %d", len(desc), err, storage.MaxLogLimit)
+		}
 	})
 
 	t.Run("run listing in id order", func(t *testing.T) {

@@ -101,14 +101,16 @@ func (t *Tx) DeleteLogRecords(ctx context.Context, ids []uint64) error {
 	return nil
 }
 
-// ListLogRecords reads pages of the base until it holds the limit of records the
-// transaction did not write, or the base has no more, and merges its own.
+// ListLogRecords reads pages of the base, in the order q asks, until it holds
+// the limit of records the transaction did not write, or the base has no more,
+// and merges its own.
 func (t *Tx) ListLogRecords(ctx context.Context, q storage.LogQuery) ([]*model.LogRecord, error) {
 	if err := storage.ValidateLogQuery(q); err != nil {
 		return nil, err
 	}
 	limit := storage.NormalizeLogLimit(q.Limit)
-	page := storage.LogQuery{AgentID: q.AgentID, TaskUID: q.TaskUID, AfterID: q.AfterID, Limit: limit}
+	page := q
+	page.Limit = limit
 	var base []*model.LogRecord
 	for visible := 0; ; {
 		rows, err := t.base.ListLogRecords(ctx, page)
@@ -124,11 +126,18 @@ func (t *Tx) ListLogRecords(ctx context.Context, q storage.LogQuery) ([]*model.L
 		if len(rows) < limit || visible >= limit {
 			break
 		}
-		page.AfterID = rows[len(rows)-1].ID()
+		if last := rows[len(rows)-1].ID(); q.Descending {
+			page.BeforeID = last
+		} else {
+			page.AfterID = last
+		}
 	}
 	out := t.logs.merged(base, func(r *model.LogRecord) bool {
-		return r.AgentID() == q.AgentID && r.TaskUID() == q.TaskUID && r.ID() > q.AfterID
+		return r.AgentID() == q.AgentID && r.TaskUID() == q.TaskUID && q.Within(r.ID())
 	})
+	if q.Descending {
+		slices.Reverse(out)
+	}
 	return out[:min(len(out), limit)], nil
 }
 

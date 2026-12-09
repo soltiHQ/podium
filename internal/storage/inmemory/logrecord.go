@@ -162,8 +162,17 @@ func (s *state) ListLogRecords(ctx context.Context, q storage.LogQuery) ([]*mode
 		return nil, err
 	}
 	ids := s.logs.byTask[taskKey(q.AgentID, q.TaskUID)]
-	start := sort.Search(len(ids), func(i int) bool { return ids[i] > q.AfterID })
-	return s.logs.clones(ids[start:min(start+storage.NormalizeLogLimit(q.Limit), len(ids))]), nil
+	lo, hi := sort.Search(len(ids), func(i int) bool { return ids[i] > q.AfterID }), len(ids)
+	if q.BeforeID != 0 {
+		hi = max(lo, sort.Search(len(ids), func(i int) bool { return ids[i] >= q.BeforeID }))
+	}
+	limit := storage.NormalizeLogLimit(q.Limit)
+	if !q.Descending {
+		return s.logs.clones(ids[lo:min(lo+limit, hi)]), nil
+	}
+	newest := slices.Clone(ids[max(lo, hi-limit):hi])
+	slices.Reverse(newest)
+	return s.logs.clones(newest), nil
 }
 
 func (s *state) ListRunLogRecords(ctx context.Context, run string) ([]*model.LogRecord, error) {

@@ -11,12 +11,23 @@ import (
 const MaxLogLimit = 1000
 
 // LogQuery selects the log records of one task of an agent: those whose ID is
-// above AfterID, the first Limit of them by ascending ID. A Limit of zero or
-// less, or above MaxLogLimit, reads MaxLogLimit.
+// above AfterID and, with a BeforeID, below it (Within), the first Limit of
+// them by ascending ID, or with Descending the last Limit of them by
+// descending ID, the newest first. A Limit of zero or less, or above
+// MaxLogLimit, reads MaxLogLimit.
 type LogQuery struct {
 	AgentID, TaskUID string
 	AfterID          uint64
-	Limit            int
+	// BeforeID bounds the IDs from above; zero bounds nothing.
+	BeforeID   uint64
+	Descending bool
+	Limit      int
+}
+
+// Within reports whether id is within the IDs q selects: above AfterID and,
+// with a BeforeID, below it.
+func (q LogQuery) Within(id uint64) bool {
+	return id > q.AfterID && (q.BeforeID == 0 || id < q.BeforeID)
 }
 
 // NormalizeLogLimit clamps the limit of a LogQuery to 1..MaxLogLimit; zero or
@@ -109,8 +120,8 @@ type LogRecordStore interface {
 	//   - ErrInternal for unexpected storage failures.
 	AppendLogRecords(ctx context.Context, rs []*model.LogRecord) error
 
-	// ListLogRecords returns the records q selects, by ascending ID; empty for
-	// none.
+	// ListLogRecords returns the records q selects, by ascending ID, or by
+	// descending ID when q is Descending; empty for none.
 	//
 	// Returns:
 	//   - ErrInvalidArgument if q has no agent ID or no task UID.

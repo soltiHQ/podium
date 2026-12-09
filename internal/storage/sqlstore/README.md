@@ -281,8 +281,10 @@ transaction, and so are its reads.
 - **Logs.** A row of `podium_logs` per record, keyed by its ID, a `bigint` the
   store meta issues from 1 on: an ID or a sequence above the range of a `bigint`
   is refused. The row holds the record's agent and task UID, which the tail of a
-  task reads by (`ListLogRecords`, after an ID), its run, which an eviction
-  reads by, and its size, kind, stream and sequence, from which `ScanLogUsage`
+  task reads by (`ListLogRecords`, after an ID and before one, by ascending ID
+  or newest first, either way along the index `podium_logs_task`), its run,
+  which an eviction reads by, and its size, kind, stream and sequence, from
+  which `ScanLogUsage`
   counts the usage in one snapshot without reading a body. `AppendLogRecords`
   checks and encodes every record of a batch first, so that a refused batch
   writes nothing, and a record under the ID of a stored one replaces it
