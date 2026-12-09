@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+// TaskExecution renders a task of an agent with its runs. Cancel is offered for
+// a running or pending task that podium manages, one with a rollout.
 templ TaskExecution(agentID string, t restv1.AgentTask, runs []restv1.AgentTaskRun, p policy.AgentDetail) {
 	<div class="task-execution space-y-3">
 		<div class="flex items-center gap-2 flex-wrap"><span class="text-xs text-muted">Observed execution phase</span>@taskStatusBadge(t.Status)
@@ -26,7 +28,7 @@ templ TaskExecution(agentID string, t restv1.AgentTask, runs []restv1.AgentTaskR
 				@visual.KV("Exit code", fmt.Sprintf("%d", *t.ExitCode))
 			}
 		</dl>
-		if p.CanOperateTasks && (t.Status=="running" || t.Status=="pending") {
+		if p.CanOperateTasks && t.Rollout != nil && (t.Status=="running" || t.Status=="pending") {
 			@button.Button("Cancel task", "button", false, button.VariantDanger, false, templ.Attributes{"x-data": "", "x-on:click": modal.OpenEvent("cancel-" + t.UID)})
 			@modal.Confirm("cancel-"+t.UID, "Cancel task", "Request logical cancellation? Run history is retained. Cancellation records a logical request; physical process shutdown may complete later.", "Cancel task", routepath.ApiAgentTask(agentID, t.ID)+"/cancel", modal.MethodPost, modal.VariantDanger)
 		}

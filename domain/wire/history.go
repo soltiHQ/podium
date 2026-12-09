@@ -20,3 +20,17 @@ func ExecutionToREST(record *model.ExecutionRecord) restv1.ExecutionRecord {
 		SpecID: p.SpecID, SpecName: p.SpecName, SourceResourceVersion: p.SourceResourceVersion, CapturedAt: p.CapturedAt.UTC().Format(time.RFC3339Nano),
 	}
 }
+
+// ExecutionToTaskRun maps an archived run to a run of a task's detail. Every
+// archived run is finished.
+func ExecutionToTaskRun(record *model.ExecutionRecord) restv1.AgentTaskRun {
+	if record == nil {
+		return restv1.AgentTaskRun{}
+	}
+	p := record.Params()
+	return restv1.AgentTaskRun{
+		WorkloadAPIVersion: p.WorkloadAPIVersion, WorkloadKind: p.WorkloadKind, FinishedAtPresent: true,
+		Generation: p.Generation, StartedAt: p.StartedAtMs, FinishedAt: p.FinishedAtMs, Attempt: int(p.Attempt),
+		Status: p.Status, Error: p.Error, ExitCode: p.ExitCode,
+	}
+}

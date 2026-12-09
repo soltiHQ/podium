@@ -4,27 +4,45 @@ import (
 	"fmt"
  "encoding/hex"
  "net/url"
+ "time"
 
 	restv1 "github.com/soltiHQ/control-plane/api/rest/v1"
+	"github.com/soltiHQ/control-plane/internal/uikit/policy"
 	"github.com/soltiHQ/control-plane/internal/uikit/routepath"
 	"github.com/soltiHQ/control-plane/internal/uikit/htmx"
+	"github.com/soltiHQ/control-plane/ui/templates/component/button"
 	"github.com/soltiHQ/control-plane/ui/templates/component/card"
 	"github.com/soltiHQ/control-plane/ui/templates/component/form"
 	"github.com/soltiHQ/control-plane/ui/templates/component/list"
+	"github.com/soltiHQ/control-plane/ui/templates/component/modal"
 	"github.com/soltiHQ/control-plane/ui/templates/component/status"
 	"github.com/soltiHQ/control-plane/ui/templates/component/visual"
 	"github.com/soltiHQ/control-plane/ui/templates/jsexpr"
 )
 
-// Tasks renders the paginated task table for a specific agent.
-templ Tasks(agentID string, items []restv1.AgentTask, total int, q string, nextCursor string) {
+// pendingHint is how long the rollout of a task may stay pending, while its
+// agent is active, before the task says so.
+const pendingHint = 2 * time.Minute
+
+// TasksView is what the task panel of an agent shows besides the tasks: the
+// actions the viewer may take, whether the agent is active, and the time of the
+// render, which tell how long a rollout has been pending.
+type TasksView struct {
+	Policy policy.AgentDetail
+	Active bool
+	Now    time.Time
+}
+
+// Tasks renders the task panel of an agent: its tasks, a page at a time by
+// name, and its orphans apart.
+templ Tasks(agentID string, page restv1.AgentTaskList, orphans []restv1.AgentTask, q string, v TasksView) {
 	@card.Card("") {
 		@card.CardHeader() {
 			<h2 class={ visual.SectionLabel + " select-none" }>
 				Tasks
 			</h2>
 			<span class="text-[11px] text-muted tabular-nums">
-				{ fmt.Sprintf("%d", total) }
+				{ fmt.Sprintf("%d", page.Total) }
 			</span>
 		}
 
@@ -40,15 +58,16 @@ templ Tasks(agentID string, items []restv1.AgentTask, total int, q string, nextC
 				)
 			</div>
 
-			@TaskResults(agentID, items, total, q, nextCursor)
+			@TaskResults(agentID, page, orphans, q, v)
 		}
 	}
 }
 
-// TaskResults is the HTMX-swappable wrapper for task rows + pagination.
+// TaskResults is the HTMX-swappable wrapper for task rows + pagination, and
+// the orphans after them, which a next page does not repeat.
 // SSE and polling triggers live here (not on the outer panel) so that refreshes
 // replace only the results, leaving the search input untouched.
-templ TaskResults(agentID string, items []restv1.AgentTask, total int, q string, nextCursor string) {
+templ TaskResults(agentID string, page restv1.AgentTaskList, orphans []restv1.AgentTask, q string, v TasksView) {
 	<div
 		id="tasks-results"
 		hx-get={ routepath.ApiAgentTasks(agentID) }
@@ -59,26 +78,29 @@ templ TaskResults(agentID string, items []restv1.AgentTask, total int, q string,
 		hx-include="#tasks-search"
 	>
 		<div id="tasks-rows" class={ list.StripedClass }>
-			@TaskRows(agentID, items)
-			if nextCursor != "" {
-				@list.Sentinel("tasks-sentinel", tasksURL(agentID, q, nextCursor), "tasks-rows")
+			@TaskRows(agentID, page.Tasks, v)
+			if page.NextCursor != "" {
+				@list.Sentinel("tasks-sentinel", tasksURL(agentID, q, page.NextCursor), "tasks-rows")
 			}
 		</div>
+		if len(orphans) > 0 {
+			@OrphanTasks(agentID, orphans, v.Policy)
+		}
 	</div>
 }
 
 // TaskRows renders table rows for a slice of tasks.
-templ TaskRows(agentID string, items []restv1.AgentTask) {
+templ TaskRows(agentID string, items []restv1.AgentTask, v TasksView) {
 	if len(items) == 0 {
 		@status.NotFound("No tasks found")
 	} else {
 		for _, t := range items {
-			@taskRow(agentID, t)
+			@taskRow(agentID, t, v)
 		}
 	}
 }
 
-templ taskRow(agentID string, t restv1.AgentTask) {
+templ taskRow(agentID string, t restv1.AgentTask, v TasksView) {
 	<div class="px-5 py-3 space-y-1.5">
 		<div class="flex items-center justify-between gap-3">
 			<div class="flex items-center gap-2 min-w-0">
@@ -103,9 +125,65 @@ templ taskRow(agentID string, t restv1.AgentTask) {
 			</div>
 		}
 
+		if t.Rollout != nil {
+			<div class="flex items-center gap-2 flex-wrap">
+				@rolloutBadge(t.Rollout.Status)
+				if pendingTooLong(t, v) {
+					<span class="text-xs text-warning">Pending for more than 2 min while the agent is active.</span>
+				}
+			</div>
+			if t.Rollout.Error != "" {
+				<div class="text-xs text-danger/80 break-words leading-snug">
+					{ t.Rollout.Error }
+				</div>
+			}
+		}
+
 		<details id={ inspectorID(agentID,t.UID) } hx-preserve class="mt-2"><summary class="text-xs text-muted cursor-pointer hover:text-fg">Task details and run history</summary><div class="mt-3" hx-get={ routepath.ApiAgentTask(agentID,t.ID) } hx-target="this" hx-select=".task-execution" hx-trigger={ inspectorTrigger(agentID,t.UID) } hx-swap="innerHTML"><p class="text-xs text-muted">Loading task…</p></div></details>
  @TaskLogs(agentID, t.ID, t.UID)
 	</div>
+}
+
+// OrphanTasks lists the tasks on the agent that another store labelled: podium
+// does not manage them, and the agent keeps them until it is asked to delete
+// them, which a viewer who may operate tasks can do here.
+templ OrphanTasks(agentID string, orphans []restv1.AgentTask, p policy.AgentDetail) {
+	<section class="mt-6 space-y-3" aria-label="Orphaned tasks">
+		<div class="flex items-center justify-between gap-3">
+			<h3 class="text-sm font-medium text-fg">Orphaned tasks</h3>
+			if p.CanOperateTasks {
+				@button.Button("Delete orphaned tasks", "button", false, button.VariantDanger, false,
+					templ.Attributes{"x-data": "", "x-on:click": modal.OpenEvent(purgeOrphansModal)},
+				)
+			}
+		</div>
+		<p class="text-xs text-muted">These tasks carry the label of another podium store. Podium does not manage them, and they keep running on the agent until they are deleted.</p>
+		<div class={ list.StripedClass }>
+			for _, t := range orphans {
+				<div class="px-5 py-3 space-y-1.5">
+					<div class="flex items-center gap-2 min-w-0">
+						@taskStatusBadge(t.Status)
+						<span class="text-sm font-medium text-fg truncate">{ t.ID }</span>
+					</div>
+					<div class="text-[11px] font-mono text-muted tracking-wide truncate">{ t.UID }</div>
+					if t.StoreID != "" {
+						<div class="text-[11px] text-muted truncate">Store <span class="font-mono">{ t.StoreID }</span></div>
+					}
+				</div>
+			}
+		</div>
+	</section>
+	if p.CanOperateTasks {
+		@modal.Confirm(
+			purgeOrphansModal,
+			"Delete orphaned tasks",
+			"Delete the tasks of other stores from "+agentID+"? The agent deletes them at its next poll.",
+			"Delete",
+			routepath.ApiAgentOrphansPurge(agentID),
+			modal.MethodPost,
+			modal.VariantDanger,
+		)
+	}
 }
 
 templ taskStatusBadge(s string) {
@@ -129,6 +207,30 @@ templ taskStatusBadge(s string) {
 		default:
 			@visual.Badge(s, visual.VariantMuted)
 	}
+}
+
+// rolloutBadge shows the status of the rollout of a task.
+templ rolloutBadge(s string) {
+	switch s {
+		case "synced":
+			@visual.Badge("Rollout synced", visual.VariantSuccess)
+		case "pending":
+			@visual.Badge("Rollout pending", visual.VariantPrimary)
+		case "failed":
+			@visual.Badge("Rollout failed", visual.VariantDanger)
+		default:
+			@visual.Badge("Rollout "+s, visual.VariantMuted)
+	}
+}
+
+// pendingTooLong reports whether the rollout of t has been pending for more
+// than pendingHint while its agent is active.
+func pendingTooLong(t restv1.AgentTask, v TasksView) bool {
+	if !v.Active || t.Rollout == nil || t.Rollout.Status != "pending" {
+		return false
+	}
+	since, err := time.Parse(time.RFC3339, t.Rollout.PendingSince)
+	return err == nil && v.Now.Sub(since) > pendingHint
 }
 
 func tasksURL(agentID,q,cursor string) string {

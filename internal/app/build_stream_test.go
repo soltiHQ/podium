@@ -17,6 +17,7 @@ import (
 	"github.com/soltiHQ/control-plane/internal/auth/identity"
 	"github.com/soltiHQ/control-plane/internal/auth/kit"
 	"github.com/soltiHQ/control-plane/internal/auth/token/jwt"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/cluster/memory"
 	"github.com/soltiHQ/control-plane/internal/config"
 	"github.com/soltiHQ/control-plane/internal/event"
@@ -27,8 +28,8 @@ import (
 
 // Exercise the composition root, including persisted-session authorization and
 // real HTTP cancellation. Events and task logs must share the same IP budget,
-// streamsPerIP streams. The task log route answers 404 until agents report
-// tasks, after it took a slot, which it gives back.
+// streamsPerIP streams. The task log stream of an agent that does not exist
+// answers 404, after it took a slot, which it gives back.
 func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -75,7 +76,7 @@ func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 	}
 	allowed := tokenFor("allowed", []string{string(enum.AgentsGet)})
 	noPermission := tokenFor("no-permission", []string{string(enum.SpecsGet)})
-	handler := buildMainHandler(cfg, logger, svc, authModel, events, memory.NewLeadership(), nil, nil, nil)
+	handler, _ := buildMainHandler(cfg, logger, svc, authModel, events, changefeed.New(), memory.NewLeadership(), nil, nil, nil)
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: time.Second}}
@@ -172,8 +173,9 @@ func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 	t.Log("shared cap, authenticated/permission ordering, mixed events+logs, and release/reopen verified")
 }
 
-// The event stream re-checks authentication only, like its route.
-func TestEventStreamCheckMatchesItsRoute(t *testing.T) {
+// The task log stream re-checks AgentsGet, like its route; the event stream
+// re-checks authentication only, like its route.
+func TestStreamChecksMatchTheirRoutes(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.Default()
 	cfg.Auth.JWTSecret = strings.Repeat("stream-test-only-secret", 2)
@@ -198,11 +200,21 @@ func TestEventStreamCheckMatchesItsRoute(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	r = r.WithContext(transportctx.WithIdentity(r.Context(), &identity.Identity{UserID: "viewer", SessionID: "viewer-session"}))
 
-	events := eventStreamCheck(authModel, zerolog.Nop())
+	logs, events := streamChecks(authModel, zerolog.Nop())
 	if err = events(r); err != nil {
 		t.Fatalf("event stream re-check without AgentsGet: %v, want access", err)
 	}
 	if err = events(httptest.NewRequest(http.MethodGet, "/", nil)); !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatalf("event stream re-check without an identity: %v, want %v", err, auth.ErrUnauthorized)
+	}
+	if err = logs(r); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("log stream re-check without AgentsGet: %v, want %v", err, auth.ErrUnauthorized)
+	}
+	viewer.SetPermissions([]string{string(enum.SpecsGet), string(enum.AgentsGet)})
+	if err = store.UpsertUser(ctx, viewer); err != nil {
+		t.Fatal(err)
+	}
+	if err = logs(r); err != nil {
+		t.Fatalf("log stream re-check with AgentsGet: %v, want access", err)
 	}
 }

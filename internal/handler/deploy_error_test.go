@@ -104,10 +104,18 @@ type deployFixture struct {
 
 func newDeployFixture(t *testing.T) *deployFixture {
 	t.Helper()
-	store := inmemory.New()
-	if _, err := storage.EnsureStoreMeta(context.Background(), store, time.Now()); err != nil {
+	f := newDeployFixtureWithoutStoreMeta(t)
+	if _, err := storage.EnsureStoreMeta(context.Background(), f.store, time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	return f
+}
+
+// newDeployFixtureWithoutStoreMeta is newDeployFixture before the leader
+// created the store meta.
+func newDeployFixtureWithoutStoreMeta(t *testing.T) *deployFixture {
+	t.Helper()
+	store := inmemory.New()
 	saved, err := model.NewSpec("saved", "Saved spec", "lane")
 	if err != nil {
 		t.Fatal(err)
@@ -333,5 +341,42 @@ func TestPlanTokensFromIfMatch(t *testing.T) {
 		if (got == nil) != (tc.want == nil) || !slices.Equal(got, tc.want) {
 			t.Errorf("If-Match %q: %#v, want %#v", tc.values, got, tc.want)
 		}
+	}
+}
+
+// Without the store meta, which the leader creates, a deploy that acts on an
+// agent and the delete of a spec with rollouts cannot issue revisions: they
+// answer 503, not 204, and write nothing.
+func TestSpecWritesWithoutStoreMetaAreUnavailable(t *testing.T) {
+	f := newDeployFixtureWithoutStoreMeta(t)
+	if w := f.deploy(t); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("deploy: %d %s, want 503", w.Code, w.Body.String())
+	}
+	if got := f.rolloutAgents(t); len(got) != 0 {
+		t.Fatalf("the refused deploy wrote rollouts for %v", got)
+	}
+
+	ctx := context.Background()
+	ro, err := model.NewRollout("saved", "agent-a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.store.UpsertRollout(ctx, ro); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodDelete, "/api/v1/specs/saved", nil)
+	r.Header.Set("HX-Request", "true")
+	r.Header.Set("Accept", "application/json")
+	r = r.WithContext(transportctx.WithIdentity(r.Context(), &identity.Identity{UserID: "operator", Permissions: []enum.Permission{enum.SpecsDelete}}))
+	w := httptest.NewRecorder()
+	f.handler.ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("delete: %d %s, want 503", w.Code, w.Body.String())
+	}
+	if _, err = f.store.GetSpec(ctx, "saved"); err != nil {
+		t.Fatalf("the refused delete removed the spec: %v", err)
+	}
+	if got := f.rolloutAgents(t); !slices.Equal(got, []string{"agent-a"}) {
+		t.Fatalf("after the refused delete the rollouts are for %v, want agent-a", got)
 	}
 }

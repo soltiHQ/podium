@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/soltiHQ/control-plane/domain/enum"
+	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/event"
 	"github.com/soltiHQ/control-plane/internal/service/agent"
 	"github.com/soltiHQ/control-plane/internal/storage"
@@ -65,8 +68,14 @@ func (a *API) agentList(w http.ResponseWriter, r *http.Request, mode httpctx.Ren
 		response.Unavailable(w, r, mode)
 		return
 	}
+	storeID, err := a.storeID(r.Context())
+	if err != nil {
+		a.logger.Error().Err(err).Msg("agent list: store identity read failed")
+		response.Unavailable(w, r, mode)
+		return
+	}
 
-	items := mapSlice(res.Items, wire.AgentToREST)
+	items := mapSlice(res.Items, func(ag *model.Agent) restv1.Agent { return wire.AgentToREST(ag, storeID) })
 	response.OK(w, r, mode, &responder.View{
 		Data: restv1.ListAgentsResponse{
 			Items:      items,
@@ -76,6 +85,8 @@ func (a *API) agentList(w http.ResponseWriter, r *http.Request, mode httpctx.Ren
 	})
 }
 
+// agentDetails answers the agent with its orphans, the tasks on it that another
+// store labelled.
 func (a *API) agentDetails(w http.ResponseWriter, r *http.Request, mode httpctx.RenderMode, id string) {
 	ag, err := a.agentSVC.Get(r.Context(), id)
 	if err != nil {
@@ -85,8 +96,25 @@ func (a *API) agentDetails(w http.ResponseWriter, r *http.Request, mode httpctx.
 		response.FromError(w, r, mode, err)
 		return
 	}
+	storeID, err := a.storeID(r.Context())
+	if err != nil {
+		a.logger.Error().Err(err).Str("agent_id", id).Msg("agent get: store identity read failed")
+		response.FromError(w, r, mode, err)
+		return
+	}
+	tasks, err := a.agentSVC.Tasks(r.Context(), id)
+	if err != nil {
+		a.logger.Error().Err(err).Str("agent_id", id).Msg("agent get: task read failed")
+		response.FromError(w, r, mode, err)
+		return
+	}
 
-	apiAgent := wire.AgentToREST(ag)
+	apiAgent := wire.AgentToREST(ag, storeID)
+	for _, t := range tasks {
+		if orphaned(t, storeID) {
+			apiAgent.Orphans = append(apiAgent.Orphans, wire.AgentTaskToREST(t, nil))
+		}
+	}
 	response.OK(w, r, mode, &responder.View{
 		Data:      apiAgent,
 		Component: contentAgent.Detail(apiAgent, policy.BuildAgentDetail(a.identity(r))),
@@ -122,7 +150,7 @@ func (a *API) agentPatchLabels(w http.ResponseWriter, r *http.Request, mode http
 // agent ID, in one transaction, so it also drops the rollouts that lifecycle
 // deletion leaves with no row; 404 only when there is neither. Its credential and
 // its execution history stay, so an agent that still runs registers again at its
-// next sync, with no rollouts: reset its credential first to keep it out. Once
+// next poll, with no rollouts: reset its credential first to keep it out. Once
 // the delete is committed agent_removed records who deleted it, which is no
 // issue, and the agent's open agent_inactive and agent_disconnected issues are
 // closed, as a reconnect closes them.
@@ -200,21 +228,14 @@ func (a *API) agentResetCredential(w http.ResponseWriter, r *http.Request, mode 
 	response.OK(w, r, mode, &responder.View{Data: out})
 }
 
-// AgentTaskLogsStream streams the logs of a task of an agent. No task of an
-// agent is known until agents report them, so a task is not found.
-func (a *API) AgentTaskLogsStream(w http.ResponseWriter, r *http.Request) {
-	mode := httpctx.ModeFromRequest(r)
-	if r.PathValue("id") == "" || r.PathValue("taskID") == "" {
-		response.BadRequest(w, r, mode)
-		return
-	}
-	response.NotFound(w, r, mode)
-}
-
-// agentTasksList lists the tasks of an agent. No task of an agent is known
-// until agents report them, so the list of an agent that exists is empty.
+// agentTasksList lists the tasks the agent reported of this store, a page at a
+// time by name: limit of them after the name cursor, and the cursor of the next
+// page. A task of a rollout that podium manages carries it, and its slot is the
+// one of the rollout's manifest. The query filters by the exact slot and phase
+// (status). The page shows the agent's orphans apart; the list leaves them out.
 func (a *API) agentTasksList(w http.ResponseWriter, r *http.Request, mode httpctx.RenderMode, agentID string) {
-	if _, err := a.agentSVC.Get(r.Context(), agentID); err != nil {
+	ag, err := a.agentSVC.Get(r.Context(), agentID)
+	if err != nil {
 		if !errors.Is(err, storage.ErrNotFound) {
 			a.logger.Error().Err(err).
 				Str("agent_id", agentID).
@@ -223,9 +244,108 @@ func (a *API) agentTasksList(w http.ResponseWriter, r *http.Request, mode httpct
 		response.FromError(w, r, mode, err)
 		return
 	}
-	result := restv1.AgentTaskList{Tasks: []restv1.AgentTask{}}
+	mine, orphans, err := a.agentTasks(r.Context(), agentID)
+	if err != nil {
+		a.logger.Error().Err(err).Str("agent_id", agentID).Msg("agent tasks: read failed")
+		response.FromError(w, r, mode, err)
+		return
+	}
+
+	var (
+		query  = r.URL.Query()
+		slot   = query.Get("slot")
+		status = query.Get("status")
+		cursor = query.Get("cursor")
+		limit  = storage.NormalizeLimit(queryInt(r, "limit", 0))
+		page   = restv1.AgentTaskList{Tasks: []restv1.AgentTask{}}
+	)
+	for _, t := range mine {
+		if (slot != "" && t.Slot != slot) || (status != "" && t.Status != status) {
+			continue
+		}
+		page.Total++
+		switch {
+		case t.ID <= cursor:
+		case len(page.Tasks) == limit:
+			page.NextCursor = page.Tasks[limit-1].ID
+		default:
+			page.Tasks = append(page.Tasks, t)
+		}
+	}
 	response.OK(w, r, mode, &responder.View{
-		Data:      result,
-		Component: contentAgent.Tasks(agentID, result.Tasks, result.Total, r.URL.Query().Get("slot"), ""),
+		Data: page,
+		Component: contentAgent.Tasks(agentID, page, orphans, slot, contentAgent.TasksView{
+			Policy: policy.BuildAgentDetail(a.identity(r)),
+			Active: ag.Status() == enum.AgentStatusActive,
+			Now:    time.Now(),
+		}),
 	})
+}
+
+// AgentOrphansPurge asks the agent to delete its orphans, the tasks on it that
+// another store labelled, in its desired state at its next revision
+// (desired.Service.PurgeOrphans). An unknown agent is 404, and a store that
+// cannot issue revisions yet, without its store meta, 503.
+func (a *API) AgentOrphansPurge(w http.ResponseWriter, r *http.Request) {
+	mode := httpctx.ModeFromRequest(r)
+	agentID := r.PathValue("id")
+	if err := a.desiredSVC.PurgeOrphans(r.Context(), agentID); err != nil {
+		if !errors.Is(err, storage.ErrNotFound) {
+			a.failure(err).Str("agent_id", agentID).Msg("agent orphan purge failed")
+		}
+		response.FromError(w, r, mode, err)
+		return
+	}
+	a.logger.Info().Str("agent_id", agentID).Str("by", a.actor(r)).Msg("agent orphan purge requested")
+	htmx.Trigger(w, event.RefreshAgents)
+	a.hub.Notify(event.RefreshAgents)
+	response.NoContent(w, r)
+}
+
+// storeID returns the ID of this store, empty before its store meta exists.
+func (a *API) storeID(ctx context.Context) (string, error) {
+	id, err := a.desiredSVC.StoreID(ctx)
+	if errors.Is(err, storage.ErrNoStoreMeta) {
+		return "", nil
+	}
+	return id, err
+}
+
+// orphaned reports whether t is a task of another store than storeID; before
+// the store meta exists, with no store ID, no task is.
+func orphaned(t *model.AgentTask, storeID string) bool {
+	return storeID != "" && t.Orphan(storeID)
+}
+
+// agentTasks returns what the agent agentID reported, as REST tasks: the tasks
+// of this store, by name, each with the rollout that manages it, the agent's
+// rollout of the task's spec that holds a manifest, and apart the orphans.
+func (a *API) agentTasks(ctx context.Context, agentID string) (mine, orphans []restv1.AgentTask, err error) {
+	storeID, err := a.storeID(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	tasks, err := a.agentSVC.Tasks(ctx, agentID)
+	if err != nil {
+		return nil, nil, err
+	}
+	rollouts, err := a.specSVC.Rollouts(ctx, storage.RolloutQueryCriteria{AgentID: agentID})
+	if err != nil {
+		return nil, nil, err
+	}
+	managing := make(map[string]*model.Rollout, len(rollouts))
+	for _, ro := range rollouts {
+		if ro.Manifest() != nil {
+			managing[wire.TaskNameForSpec(ro.SpecID())] = ro
+		}
+	}
+	mine = make([]restv1.AgentTask, 0, len(tasks))
+	for _, t := range tasks {
+		if orphaned(t, storeID) {
+			orphans = append(orphans, wire.AgentTaskToREST(t, nil))
+			continue
+		}
+		mine = append(mine, wire.AgentTaskToREST(t, managing[t.Name()]))
+	}
+	return mine, orphans, nil
 }

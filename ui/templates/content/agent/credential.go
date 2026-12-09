@@ -12,6 +12,7 @@ const (
 	resetCredentialModal  = "reset-agent-credential"
 	credentialIssuedModal = "agent-credential-issued"
 	deleteAgentModal      = "delete-agent"
+	purgeOrphansModal     = "purge-agent-orphans"
 )
 
 // credentialIssuedForm makes the confirmation of a reset show the credential it

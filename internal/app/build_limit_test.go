@@ -12,6 +12,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/soltiHQ/control-plane/internal/auth/kit"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/cluster/memory"
 	"github.com/soltiHQ/control-plane/internal/config"
@@ -56,7 +57,8 @@ func mainHandlerOf(t *testing.T, cfg config.Config, store storage.Storage, logge
 	if closeHosts != nil {
 		t.Cleanup(closeHosts)
 	}
-	return buildMainHandler(cfg, logger, svc, authModel, events, leadership, resolver, forwardTLS, nil)
+	h, _ := buildMainHandler(cfg, logger, svc, authModel, events, changefeed.New(), leadership, resolver, forwardTLS, nil)
+	return h
 }
 
 // The main listener has no limit on failed authentication: its credentials

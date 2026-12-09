@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,12 +24,15 @@ import (
 	"github.com/soltiHQ/control-plane/internal/auth/identity"
 	"github.com/soltiHQ/control-plane/internal/auth/kit"
 	"github.com/soltiHQ/control-plane/internal/auth/rbac"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/event"
 	"github.com/soltiHQ/control-plane/internal/service/access"
 	"github.com/soltiHQ/control-plane/internal/service/agent"
 	clustersvc "github.com/soltiHQ/control-plane/internal/service/cluster"
 	"github.com/soltiHQ/control-plane/internal/service/credential"
+	"github.com/soltiHQ/control-plane/internal/service/desired"
 	"github.com/soltiHQ/control-plane/internal/service/history"
+	"github.com/soltiHQ/control-plane/internal/service/logs"
 	"github.com/soltiHQ/control-plane/internal/service/session"
 	"github.com/soltiHQ/control-plane/internal/service/spec"
 	"github.com/soltiHQ/control-plane/internal/service/user"
@@ -47,13 +51,18 @@ import (
 
 // apiFixture is the production API wiring over an in-memory store that holds
 // the built-in roles, as a raft node has it: with the cluster routes, over the
-// cluster administration that cluster plays. Requests carry the identity the
-// auth middleware would attach after AuthorizeAccess.
+// cluster administration that cluster plays. The store tells a change feed of
+// its commits, which the task log streams wait on. Requests carry the identity
+// the auth middleware would attach after AuthorizeAccess.
 type apiFixture struct {
 	store   *inmemory.Store
 	hub     *event.Hub
 	mux     *http.ServeMux
 	cluster *clusterAdmin
+	api     *API
+	logs    *logs.Service
+	// logsDenied fails the access re-check of the task log streams.
+	logsDenied atomic.Bool
 }
 
 func newAPIFixture(t *testing.T) *apiFixture {
@@ -73,7 +82,8 @@ func newAPIFixtureOver(t *testing.T, wrap func(storage.Storage) storage.Storage)
 func newAPIFixtureLogging(t *testing.T, wrap func(storage.Storage) storage.Storage, logger zerolog.Logger, agentOpts ...agent.Option) *apiFixture {
 	t.Helper()
 	ctx := context.Background()
-	store := inmemory.New()
+	feed := changefeed.New()
+	store := inmemory.New(inmemory.WithSink(feed.Notify))
 	for _, br := range enum.BuiltinRoles {
 		role, err := model.NewRole(br.ID, br.Name)
 		if err != nil {
@@ -100,22 +110,29 @@ func newAPIFixtureLogging(t *testing.T, wrap func(storage.Storage) storage.Stora
 	t.Cleanup(hub.Close)
 	streams := middleware.NewStreamLimiter(0, nil)
 	raft := newClusterAdmin()
-	api := NewAPI(logger,
+	f := &apiFixture{store: store, hub: hub, cluster: raft, logs: logs.New(st, logs.Config{}, nil)}
+	logAccess := func(*http.Request) error {
+		if f.logsDenied.Load() {
+			return auth.ErrUnauthorized
+		}
+		return nil
+	}
+	f.api = NewAPI(logger,
 		user.New(st, logger),
 		access.New(kit.New(st, auth.Config{JWTSecret: strings.Repeat("k", auth.MinJWTSecretLen)}, bcrypt.MinCost), st, logger),
 		session.New(st, logger),
 		credential.New(st, logger, bcrypt.MinCost),
 		agent.New(st, logger, agentOpts...),
 		spec.New(st, logger),
-		archive, hub, streams,
+		archive, desired.New(st, logger), f.logs, feed, hub, streams, logAccess,
 		WithCatalog(workload.New(st, logger)),
 		WithCluster(clustersvc.New(raft, logger, clustersvc.WithFingerprint(fixtureFingerprint))),
 	)
-	mux := http.NewServeMux()
-	api.Routes(mux, requireIdentity, nil)
+	f.mux = http.NewServeMux()
+	f.api.Routes(f.mux, requireIdentity, nil)
 	// app.buildMainHandler registers the event stream next to the API routes.
-	route.HandleFunc(mux, routepath.ApiEventStream, hub.SSEHandler(allowAccess), requireIdentity, middleware.StreamLimit(streams))
-	return &apiFixture{store: store, hub: hub, mux: mux, cluster: raft}
+	route.HandleFunc(f.mux, routepath.ApiEventStream, hub.SSEHandler(allowAccess), requireIdentity, middleware.StreamLimit(streams))
+	return f
 }
 
 // allowAccess is a stream access re-check that always passes.
@@ -264,6 +281,7 @@ var routePermissionMatrix = []routePermission{
 	{method: http.MethodGet, pattern: "/api/v1/agents/{id}/tasks/{taskID}", id: "agent-1", perms: []enum.Permission{enum.AgentsGet}},
 	{method: http.MethodPost, pattern: "/api/v1/agents/{id}/tasks/{taskID}/cancel", id: "agent-1", perms: []enum.Permission{enum.AgentsEdit}},
 	{method: http.MethodGet, pattern: "/api/v1/agents/{id}/tasks/{taskID}/logs/stream", id: "agent-1", perms: []enum.Permission{enum.AgentsGet}},
+	{method: http.MethodPost, pattern: "/api/v1/agents/{id}/orphans/purge", id: "agent-1", perms: []enum.Permission{enum.AgentsEdit}},
 	{method: http.MethodGet, pattern: "/api/v1/history", perms: []enum.Permission{enum.AgentsGet}},
 	{method: http.MethodGet, pattern: "/api/v1/specs", perms: []enum.Permission{enum.SpecsGet}},
 	{method: http.MethodPost, pattern: "/api/v1/specs", body: `{"name":"New spec","slot":"new-slot"}`, perms: []enum.Permission{enum.SpecsAdd}},

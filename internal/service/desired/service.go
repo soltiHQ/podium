@@ -88,6 +88,16 @@ func (s *Service) Read(ctx context.Context, agentID string) (*State, error) {
 	return nil, ErrInconsistent
 }
 
+// StoreID returns the ID of the store, whose label the tasks of every desired
+// state carry. A store without its store meta is storage.ErrNoStoreMeta.
+func (s *Service) StoreID(ctx context.Context) (string, error) {
+	meta, err := storage.RequireStoreMeta(ctx, s.store)
+	if err != nil {
+		return "", err
+	}
+	return meta.ID(), nil
+}
+
 // desiredTasks returns the manifests of rollouts, with their cancel epochs,
 // sorted by task name; a rollout without a manifest is left out.
 func desiredTasks(rollouts []*model.Rollout) []*agentv1.DesiredTask {

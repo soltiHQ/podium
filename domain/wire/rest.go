@@ -2,15 +2,19 @@ package wire
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	restv1 "github.com/soltiHQ/control-plane/api/rest/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 )
 
-// AgentToREST maps a domain Agent to its REST DTO.
-func AgentToREST(a *model.Agent) restv1.Agent {
+// AgentToREST maps a domain Agent to its REST DTO. storeID is the ID of this
+// store, empty before it has one: the agent is in sync when the revision it
+// applied is its current one, of this store.
+func AgentToREST(a *model.Agent, storeID string) restv1.Agent {
 	if a == nil {
 		return restv1.Agent{}
 	}
@@ -37,6 +41,73 @@ func AgentToREST(a *model.Agent) restv1.Agent {
 
 		Status:     a.Status().String(),
 		LastSeenAt: a.LastSeenAt().Format(time.RFC3339),
+
+		Revision:        a.Revision(),
+		AppliedRevision: a.AppliedRevision(),
+		InSync:          storeID != "" && a.AppliedStoreID() == storeID && a.AppliedRevision() == a.Revision(),
+	}
+}
+
+// AgentTaskToREST maps a task an agent reported to its REST DTO, with r, the
+// rollout of the task's spec on the agent, nil for a task podium does not
+// manage: the slot is the one of the manifest the rollout deployed.
+func AgentTaskToREST(t *model.AgentTask, r *model.Rollout) restv1.AgentTask {
+	if t == nil {
+		return restv1.AgentTask{}
+	}
+	st := t.Status()
+	out := restv1.AgentTask{
+		CreatedAt: t.CreatedAt().UnixMilli(),
+		UpdatedAt: t.ReportedAt().UnixMilli(),
+		Attempt:   int(st.GetAttempt()),
+
+		UID:                t.UID(),
+		Generation:         t.Generation(),
+		ObservedGeneration: st.GetObservedGeneration(),
+		ID:                 t.Name(),
+		Status:             taskPhaseString(st.GetPhase()),
+		Error:              st.GetError(),
+		StoreID:            t.StoreID(),
+
+		ExitCode:   st.ExitCode,
+		Conditions: make([]restv1.AgentTaskCondition, 0, len(st.GetConditions())),
+	}
+	for _, c := range st.GetConditions() {
+		at := c.GetLastTransitionTime()
+		out.Conditions = append(out.Conditions, restv1.AgentTaskCondition{
+			Type: c.GetType(), Status: conditionStatusString(c.GetStatus()), ObservedGeneration: c.GetObservedGeneration(),
+			LastTransitionTime: &at, Reason: c.GetReason(), Message: c.GetMessage(),
+		})
+	}
+	if r != nil {
+		out.Slot = r.Manifest().GetSpec().GetSlot()
+		entry := RolloutEntryToREST(r)
+		out.Rollout = &entry
+	}
+	return out
+}
+
+// taskPhaseString is the lowercase name of a task phase: TASK_PHASE_RUNNING is
+// "running".
+func taskPhaseString(p taskv1.TaskPhase) string {
+	return strings.ToLower(strings.TrimPrefix(p.String(), "TASK_PHASE_"))
+}
+
+// conditionStatusString is a condition status as the SDK names it: True, False
+// or Unknown, empty for none, and the number of a status this version does not
+// know.
+func conditionStatusString(s taskv1.ConditionStatus) string {
+	switch s {
+	case taskv1.ConditionStatus_CONDITION_STATUS_UNKNOWN:
+		return "Unknown"
+	case taskv1.ConditionStatus_CONDITION_STATUS_TRUE:
+		return "True"
+	case taskv1.ConditionStatus_CONDITION_STATUS_FALSE:
+		return "False"
+	case taskv1.ConditionStatus_CONDITION_STATUS_UNSPECIFIED:
+		return ""
+	default:
+		return s.String()
 	}
 }
 
@@ -186,6 +257,9 @@ func RolloutEntryToREST(ss *model.Rollout) restv1.RolloutEntry {
 	}
 	if !ss.LastSyncedAt().IsZero() {
 		out.LastSyncedAt = ss.LastSyncedAt().Format(time.RFC3339)
+	}
+	if ss.Status() == enum.SyncStatusPending && !ss.UpdatedAt().IsZero() {
+		out.PendingSince = ss.UpdatedAt().Format(time.RFC3339)
 	}
 	if ss.Error() != "" {
 		out.Error = ss.Error()

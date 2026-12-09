@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"fmt"
+
 	restv1 "github.com/soltiHQ/control-plane/api/rest/v1"
 	"github.com/soltiHQ/control-plane/internal/uikit/policy"
 	"github.com/soltiHQ/control-plane/internal/uikit/routepath"
@@ -40,6 +42,13 @@ templ Identity(a restv1.Agent, p policy.AgentDetail) {
 							if a.UptimeSeconds > 0 {
 								@visual.KV("Uptime", timeformat.Uptime(a.UptimeSeconds))
 							}
+							<div class="min-w-0">
+								<dt class={ visual.SectionLabel + " mb-0.5" }>Desired state</dt>
+								<dd class="flex items-center gap-2 flex-wrap">
+									@agentSyncBadge(a.InSync)
+									<span class="text-xs text-muted tabular-nums">{ fmt.Sprintf("revision %d · applied %d", a.Revision, a.AppliedRevision) }</span>
+								</dd>
+							</div>
 						</dl>
 					</div>
 
@@ -106,6 +115,16 @@ templ Identity(a restv1.Agent, p policy.AgentDetail) {
 	}
 	if p.CanDelete {
 		@deleteDialog(a)
+	}
+}
+
+// agentSyncBadge says whether the agent applied the current revision of its
+// desired state.
+templ agentSyncBadge(inSync bool) {
+	if inSync {
+		@visual.Badge("In sync", visual.VariantSuccess)
+	} else {
+		@visual.Badge("Out of sync", visual.VariantMuted)
 	}
 }
 

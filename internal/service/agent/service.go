@@ -211,6 +211,15 @@ func (s *Service) Get(ctx context.Context, id string) (*model.Agent, error) {
 	return s.store.GetAgent(ctx, id)
 }
 
+// Tasks returns the tasks the agent agentID reported, orphans included, sorted
+// by name: none for an agent that reported none.
+func (s *Service) Tasks(ctx context.Context, agentID string) ([]*model.AgentTask, error) {
+	if agentID == "" {
+		return nil, storage.ErrInvalidArgument
+	}
+	return s.store.ListAgentTasks(ctx, agentID)
+}
+
 // VerifyOrEnrollToken implements bearer auth for an agent: trust on first use,
 // or enrollment by derived token when an enrollment secret is set.
 //

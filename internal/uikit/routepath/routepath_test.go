@@ -34,6 +34,7 @@ func TestEveryIDHelperEscapesItsSegment(t *testing.T) {
 		{"ApiAgentLabels", ApiAgentLabels, "/api/v1/agents/{id}/labels"},
 		{"ApiAgentTasks", ApiAgentTasks, "/api/v1/agents/{id}/tasks"},
 		{"ApiAgentCredential", ApiAgentCredential, "/api/v1/agents/{id}/credential"},
+		{"ApiAgentOrphansPurge", ApiAgentOrphansPurge, "/api/v1/agents/{id}/orphans/purge"},
 		{"PageSpecInfoByID", PageSpecInfoByID, "/specs/info/{id}"},
 		{"PageSpecEditByID", PageSpecEditByID, "/specs/edit/{id}"},
 		{"ApiSpecByID", ApiSpecByID, "/api/v1/specs/{id}"},

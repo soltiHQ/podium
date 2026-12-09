@@ -163,3 +163,20 @@ func TestDeleteConfirmationListsWhatGoesAndStays(t *testing.T) {
 		t.Errorf("the confirmation lists %d items, want 4 (two that go, two that stay)", got)
 	}
 }
+
+// The dialogs of the reset and the delete describe agents that poll podium:
+// an agent registers again at its next poll, its polls are refused after a
+// reset, and podium calls no agent nor keeps its endpoint.
+func TestOperatorDialogsDescribeAgentsThatPoll(t *testing.T) {
+	markup := html.UnescapeString(renderDetail(t, "agent-1", policy.AgentDetail{CanResetCredential: true, CanDelete: true}))
+	for _, want := range []string{"registers again at its next poll", "its polls are refused"} {
+		if !strings.Contains(markup, want) {
+			t.Errorf("the dialogs lack %q", want)
+		}
+	}
+	for _, stale := range []string{"endpoint", "next sync", "syncs", "calls to it"} {
+		if strings.Contains(markup, stale) {
+			t.Errorf("the dialogs still say %q", stale)
+		}
+	}
+}

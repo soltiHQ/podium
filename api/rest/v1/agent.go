@@ -15,6 +15,18 @@ type Agent struct {
 	Platform   string `json:"platform"`
 	Status     string `json:"status"`
 	LastSeenAt string `json:"last_seen_at,omitempty"`
+
+	// Revision is the revision of the agent's desired state, and
+	// AppliedRevision the one the agent last reported it applied. InSync holds
+	// when the agent applied the current revision of this store; never before
+	// the store has its identity.
+	Revision        uint64 `json:"revision"`
+	AppliedRevision uint64 `json:"applied_revision"`
+	InSync          bool   `json:"in_sync"`
+
+	// Orphans are the tasks on the agent that another store labelled. GET
+	// /api/v1/agents/{id} lists them; the list of agents leaves them out.
+	Orphans []AgentTask `json:"orphans,omitempty"`
 }
 
 // ListAgentsResponse is a cursor-paginated list of agents (next_cursor).

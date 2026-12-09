@@ -9,8 +9,8 @@ handler/
 ├── handler.go             package documentation
 ├── api.go                 API — constructor, route registration, permissions and roles lists, JSON body decoding
 ├── api_users.go           API — users, their passwords and sessions
-├── api_agents.go          API — agents, labels, credential reset, task list and the task log stream
-├── api_agent_task.go      API — task detail and cancel
+├── api_agents.go          API — agents, labels, credential reset, the task list and the orphan purge
+├── api_agent_task.go      API — task detail, cancel and the task log stream
 ├── api_history.go         API — run history
 ├── api_specs.go           API — specs and deploy
 ├── api_spec_placement.go  API — the placement preview and its plan token
@@ -26,7 +26,7 @@ handler/
 
 | Handler | Transport | Constructor | Dependencies |
 | -- | -- | -- | -- |
-| `API` | HTTP | `NewAPI` | user, access, session, credential, agent, spec, history services + proxy.Pool, event hub, log hub, stream limiter, log stream access check; the cluster service in raft mode (`WithCluster`) |
+| `API` | HTTP | `NewAPI` | user, access, session, credential, agent, spec, history, desired-state and task log services + change feed, event hub, stream limiter, log stream access check; the cluster service in raft mode (`WithCluster`) |
 | `HTTPDiscovery` | HTTP | `NewHTTPDiscovery` | agent service, event hub, discovery limiter, sync buckets, client IP resolver |
 | `GRPCDiscovery` | gRPC | `NewGRPCDiscovery` | agent service, event hub, discovery limiter, sync buckets, client IP resolver (raft mode) |
 | `UI` | HTTP | `NewUI` | access + spec services, event hub, client IP resolver, cookie Secure policy |
@@ -42,7 +42,7 @@ mux (http.ServeMux)
 │
 ├── API.Routes(mux, auth, _, common...)
 │     auth enforced at mux level, permissions per-method inside handler;
-│     the task detail, cancel and log stream routes take theirs at registration
+│     the task detail, cancel, log stream and orphan purge routes take theirs at registration
 │
 ├── UI.Routes(mux, auth, optionalAuth, perm, common...)
 │     perm(enum.Permission) added per-route at mux level; optionalAuth guards /logout
@@ -164,6 +164,7 @@ of the mutation:
 | GET | `/api/v1/agents/{id}/tasks/{taskID}` | `AgentsGet` |
 | POST | `/api/v1/agents/{id}/tasks/{taskID}/cancel` | `AgentsEdit` |
 | GET | `/api/v1/agents/{id}/tasks/{taskID}/logs/stream` | `AgentsGet` |
+| POST | `/api/v1/agents/{id}/orphans/purge` | `AgentsEdit` |
 | GET | `/api/v1/history` | `AgentsGet` |
 
 `POST /api/v1/agents/{id}/credential` (no body) issues the agent a new
@@ -234,10 +235,9 @@ open `agent_inactive` and `agent_disconnected` issues, as a reconnect does,
 recording `issue_closed` by the actor when it closed one. `agent_removed` is no
 issue kind, so the dashboard lists an operator's delete in its activity only;
 lifecycle's deletion records `agent_deleted`, which stays an issue. An agent
-that still runs registers again at its next sync with its credential, as a new
-agent with no labels and no rollouts (`TestDeletedAgentReturnsWithoutRollouts`).
-To keep it out, reset its credential first: its old token is then refused, and
-only the new one brings it back.
+that still runs registers again at its next poll with its credential, as a new
+agent with no labels and no rollouts. To keep it out, reset its credential
+first: its old token is then refused, and only the new one brings it back.
 
 Both are leader writes. A follower forwards the reset like any write
 (`TestResetThroughFollowerForwards`, in `internal/app`); no test sends the
@@ -255,17 +255,60 @@ to the Admin role only, and such a user needs both to keep counting as an
 administrator. `AgentsEdit` gives neither action.
 
 The task log stream and the event stream (see "Other") run their route's access
-check again every keepalive interval (15s), whether they wrote or not: the
-session is live, the user enabled and, for task logs, still holds `AgentsGet`.
-`app` builds both checks from the session service with `middleware.Recheck`. A
-failed check, or one that cannot be made (a storage error), ends the stream:
-within one check period of a revocation, plus at most one blocked write (up to
-30s). `EventSource` then reconnects through authentication and gets 401 or 403,
-or 503 if the store is unavailable. Before every write a stream sets its write
-deadline 30s ahead, so `http.write_timeout` ends no healthy stream. The deadline
-drops a client whose write blocks, that is, whose buffers are full. On a quiet
-stream the small keepalives can fit into the buffers for a long time, so a
-reader that stopped reading is not guaranteed to be dropped at 30s.
+check again every keepalive interval, 5s for task logs (`changefeed.Recheck`)
+and 15s for events, whether they wrote or not: the session is live, the user
+enabled and, for task logs, still holds `AgentsGet`. `app` builds both checks
+from the session service with `middleware.Recheck`. A failed check, or one that
+cannot be made (a storage error), ends the stream: within one check period of a
+revocation, plus at most one blocked write (two keepalive intervals).
+`EventSource` then reconnects through authentication and gets 401 or 403, or 503
+if the store is unavailable. Before every write a stream sets its write deadline
+two keepalive intervals ahead, so `http.write_timeout` ends no healthy stream.
+The deadline drops a client whose write blocks, that is, whose buffers are full.
+On a quiet stream the small keepalives can fit into the buffers for a long time,
+so a reader that stopped reading is not guaranteed to be dropped then. Both
+streams end as the UI listener starts to shut down (`handler.API.Drain` for task
+logs).
+
+#### Tasks, runs and logs
+
+The agent views read the store alone: what agents reported (`Report`,
+`UploadLogs`) and what podium deployed to them.
+
+- `GET /api/v1/agents/{id}` adds the agent's sync state: `revision`, the
+  revision of its desired state, `applied_revision`, the one it last reported it
+  applied, and `in_sync`, true when it applied the current revision of this
+  store; never before the store has its identity. `orphans` lists the tasks on
+  the agent that another store labelled. `GET /api/v1/agents` gives the sync
+  state and leaves `orphans` out.
+- `GET /api/v1/agents/{id}/tasks` lists the tasks the agent reported of this
+  store, by name: `limit` per page (default 100, at most 500), after the name
+  `cursor`, with the `next_cursor` of the following page and the `total` of all
+  that match. `slot` and `status` (the execution phase) filter by exact value. A
+  task that podium manages, one of a rollout of the agent that holds a manifest,
+  carries the `rollout`, with `pending_since` while it is pending, and the slot
+  of its manifest. The page shows the orphans apart, with the purge for
+  `AgentsEdit`, and says when a rollout stays pending for more than 2 min while
+  the agent is active.
+- `GET /api/v1/agents/{id}/tasks/{taskID}` answers `{task, runs}`: the task as
+  the agent reported it and the newest 50 runs of it the archive holds, of the
+  agent, the task's name and its UID.
+- `POST /api/v1/agents/{id}/tasks/{taskID}/cancel` raises the cancel epoch of
+  the agent's rollout of the task (`desired.Service.CancelTask`), which the
+  agent applies from its next poll: 204 with `HX-Trigger`, 404 for a task podium
+  does not manage and an unknown agent, 503 before the store has its identity.
+- `POST /api/v1/agents/{id}/orphans/purge` asks the agent, in its desired state
+  at the next revision, to delete its orphans (`desired.Service.PurgeOrphans`):
+  204, 404 for an unknown agent, 503 before the store has its identity.
+- `GET /api/v1/agents/{id}/tasks/{taskID}/logs/stream` sends, as Server-Sent
+  Events, the stored records of one incarnation of the task, `task_uid` or the
+  one the agent last reported, after the record named by `Last-Event-ID` (as
+  `EventSource` reconnects) or else `after_id`, then the records appended while
+  it is open. Each frame is `id: <record ID>` and
+  `data: <protojson agentv1.LogRecord>`. It watches the agent's logs
+  (`changefeed.LogsKey`) before each read and reads again at least every
+  `changefeed.Recheck`. 404 for an unknown agent, or without `task_uid` a task
+  the agent did not report; 400 for an ID that is no record ID.
 
 ### Specs `/api/v1/specs`
 

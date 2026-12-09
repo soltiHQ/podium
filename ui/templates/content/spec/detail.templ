@@ -22,7 +22,7 @@ import (
 //
 // Header behaviour:
 //   - Soft-delete mode (`DeletionRequested=true`, which an earlier version
-//     set) hides the actions and shows a "Deleting…" badge.
+//     set) shows a "Deleting…" badge and, of the actions, Delete alone.
 //   - Drift mode (`DirtyForRollout=true`) surfaces an "apply pending"
 //     badge + a banner nudging the user to click Deploy.
 templ Detail(ts restv1.RolloutSpec, p policy.SpecDetail) {
@@ -40,6 +40,9 @@ templ Detail(ts restv1.RolloutSpec, p policy.SpecDetail) {
 						@visual.Badge(fmt.Sprintf("gen %d", ts.Generation), visual.VariantMuted)
 						if ts.DeletionRequested {
 							@visual.Badge("Deleting…", visual.VariantDanger)
+							if p.CanDelete {
+								@deleteButton()
+							}
 						} else {
 							if ts.DirtyForRollout {
 								@visual.Badge("apply pending", visual.VariantPrimary)
@@ -58,11 +61,7 @@ templ Detail(ts restv1.RolloutSpec, p policy.SpecDetail) {
 								}
 							}
 							if p.CanDelete {
-								@button.Button("Delete", "button", false, button.VariantDanger, false,
-									templ.Attributes{"x-data": "", "x-on:click": modal.OpenEvent("delete-spec")},
-								) {
-									@asset.Icon("delete")
-								}
+								@deleteButton()
 							}
 						}
 					</div>
@@ -152,6 +151,15 @@ templ Detail(ts restv1.RolloutSpec, p policy.SpecDetail) {
 			modal.MethodDelete,
 			modal.VariantDanger,
 		)
+	}
+}
+
+// deleteButton opens the confirmation of the spec's delete.
+templ deleteButton() {
+	@button.Button("Delete", "button", false, button.VariantDanger, false,
+		templ.Attributes{"x-data": "", "x-on:click": modal.OpenEvent("delete-spec")},
+	) {
+		@asset.Icon("delete")
 	}
 }
 

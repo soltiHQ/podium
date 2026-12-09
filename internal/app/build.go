@@ -489,24 +489,26 @@ func logCredentialSweep(logger zerolog.Logger, res agent.CredentialSweep, secret
 // to the leader with forwardTLS, see [leaderOptions]. The cluster routes exist
 // only with a cluster service, which a raft node alone has. m counts and times
 // every request the listener answers, outside the other middleware, and counts
-// the logins and the writes a follower forwards; nil records nothing.
-func buildMainHandler(cfg config.Config, logger zerolog.Logger, svc services, authModel *kit.Auth, eventHub *event.Hub, leadership cluster.Leadership, resolver *clientip.Resolver, forwardTLS *tls.Config, m *metrics.Metrics) http.Handler {
+// the logins and the writes a follower forwards; nil records nothing. The task
+// log streams wait on feed, which the store tells of its commits; the API it
+// returns ends them (handler.API.Drain).
+func buildMainHandler(cfg config.Config, logger zerolog.Logger, svc services, authModel *kit.Auth, eventHub *event.Hub, feed *changefeed.Feed, leadership cluster.Leadership, resolver *clientip.Resolver, forwardTLS *tls.Config, m *metrics.Metrics) (http.Handler, *handler.API) {
 	apiOpts := []handler.APIOption{handler.WithCatalog(svc.workload)}
 	if svc.cluster != nil {
 		apiOpts = append(apiOpts, handler.WithCluster(svc.cluster))
 	}
 	var (
-		secure        = cookieSecure(cfg.Auth.CookieSecure, resolver)
-		streamLimit   = middleware.NewStreamLimiter(streamsPerIP, resolver)
-		eventAccess   = eventStreamCheck(authModel, logger)
-		apiHandler    = handler.NewAPI(logger, svc.user, svc.access, svc.session, svc.credential, svc.agent, svc.spec, svc.history, eventHub, streamLimit, apiOpts...)
-		authMW        = middleware.Auth(authModel.Verifier, authModel.Session, secure, logger)
-		optAuthMW     = middleware.OptionalAuth(authModel.Verifier, authModel.Session, secure, logger)
-		uiHandler     = handler.NewUI(logger, svc.access, svc.spec, eventHub, resolver, secure)
-		staticHandler = handler.NewStatic(logger)
-		logMW         = middleware.Logger(logger)
-		ridMW         = middleware.RequestID()
-		mux           = http.NewServeMux()
+		secure                 = cookieSecure(cfg.Auth.CookieSecure, resolver)
+		streamLimit            = middleware.NewStreamLimiter(streamsPerIP, resolver)
+		logAccess, eventAccess = streamChecks(authModel, logger)
+		apiHandler             = handler.NewAPI(logger, svc.user, svc.access, svc.session, svc.credential, svc.agent, svc.spec, svc.history, svc.desired, svc.logs, feed, eventHub, streamLimit, logAccess, apiOpts...)
+		authMW                 = middleware.Auth(authModel.Verifier, authModel.Session, secure, logger)
+		optAuthMW              = middleware.OptionalAuth(authModel.Verifier, authModel.Session, secure, logger)
+		uiHandler              = handler.NewUI(logger, svc.access, svc.spec, eventHub, resolver, secure)
+		staticHandler          = handler.NewStatic(logger)
+		logMW                  = middleware.Logger(logger)
+		ridMW                  = middleware.RequestID()
+		mux                    = http.NewServeMux()
 
 		permMW = route.PermMW(func(p enum.Permission) route.BaseMW {
 			return middleware.RequirePermission(p)
@@ -536,18 +538,19 @@ func buildMainHandler(cfg config.Config, logger zerolog.Logger, svc services, au
 	h = middleware.CORS(cfg.CORS)(h)
 	h = middleware.Recovery(logger)(h)
 	h = m.HTTP("ui")(h)
-	return h
+	return h, apiHandler
 }
 
 // streamsPerIP caps the concurrent long-lived streams of one client IP: the
 // event stream and the task log streams.
 const streamsPerIP = 10
 
-// eventStreamCheck returns the access re-check of the event stream, built on the
-// session service Auth uses: it needs authentication only, like its route. The
+// streamChecks returns the access re-checks of the two long-lived streams, built
+// on the session service Auth uses: the task log stream needs AgentsGet, like
+// its route; the event stream needs authentication only, like its route. Each
 // stream runs its check every keepalive interval and ends when it fails.
-func eventStreamCheck(authModel *kit.Auth, logger zerolog.Logger) func(*http.Request) error {
-	return middleware.Recheck(authModel.Session, "", logger)
+func streamChecks(authModel *kit.Auth, logger zerolog.Logger) (logs, events func(*http.Request) error) {
+	return middleware.Recheck(authModel.Session, enum.AgentsGet, logger), middleware.Recheck(authModel.Session, "", logger)
 }
 
 // cookieSecure decides whether the auth and device cookies of a response carry

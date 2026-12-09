@@ -291,7 +291,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 	grpcHealth := newGRPCHealth(ready)
 	m.StoreFailed(func() bool { return ready.failure != nil && ready.failure() != nil })
 
-	mainHandler := buildMainHandler(cfg, logger, svc, authModel, eventHub, leadership, resolver, forwardTLS, m)
+	mainHandler, apiHandler := buildMainHandler(cfg, logger, svc, authModel, eventHub, feed, leadership, resolver, forwardTLS, m)
 	httpCfg := cfg.HTTP
 	httpCfg.TLSConfig = serverTLS
 	// The streams end as the UI listener starts to shut down, so that one that
@@ -301,6 +301,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		ready.shuttingDown.Store(true)
 		grpcHealth.sync()
 		eventHub.Close()
+		apiHandler.Drain()
 	}
 	httpRunner, err := httpserver.New(httpCfg, logger, mainHandler)
 	if err != nil {
