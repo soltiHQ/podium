@@ -127,7 +127,7 @@ other labels take the fixed values below.
 | `podium_agent_log_bytes_total` | counter | none | Bytes of task log records this node took in from agents and stored, a record's line and 64 each, records sent again included. |
 | `podium_logins_total` | counter | `outcome` (`ok`, `failed`, `limited`) | UI login attempts that reached the login service (`access.Service.Login`); `failed` is a wrong subject or password, a user without permissions, and any other error, an empty subject or password included, `limited` an attempt the login limiter refused. |
 | `podium_agents` | gauge | `status` (`active`, `inactive`, `disconnected`) | Agents in this node's store, read at scrape. |
-| `podium_rollouts` | gauge | `status` (`pending`, `synced`, `drift`, `failed`, `unknown`) | Rollouts in this node's store, read at scrape. |
+| `podium_rollouts` | gauge | `status` (`pending`, `synced`, `failed`) | Rollouts in this node's store, read at scrape. |
 | `podium_store_commit_duration_seconds` | histogram | `backend` (`raft`) | A raft write from proposal to answer, which only the leader makes. Buckets from 0.5 ms to 1 s. The memory and database backends have none. |
 | `podium_store_failed` | gauge | none | 1 while the store has failed, as `/readyz` reports `storage failed`: on the database backend, while the last ping of the primary failed; 0 otherwise, and always on memory and raft. |
 | `podium_forwarded_writes_total` | counter | `server` (`ui`, `grpc`) | Writes a follower sent to the leader, by the listener they came in on, the heartbeat of each agent poll included, whatever the leader answered, one it could not reach included, which the agent service's outcomes count as `unavailable` too. Raft followers and the database backend's; memory forwards nothing. |

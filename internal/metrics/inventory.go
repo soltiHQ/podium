@@ -14,8 +14,10 @@ import (
 const inventoryTimeout = 5 * time.Second
 
 var (
-	agentStatuses   = []enum.AgentStatus{enum.AgentStatusActive, enum.AgentStatusInactive, enum.AgentStatusDisconnected}
-	rolloutStatuses = []enum.SyncStatus{enum.SyncStatusPending, enum.SyncStatusSynced, enum.SyncStatusDrift, enum.SyncStatusFailed, enum.SyncStatusUnknown}
+	agentStatuses = []enum.AgentStatus{enum.AgentStatusActive, enum.AgentStatusInactive, enum.AgentStatusDisconnected}
+	// The statuses a rollout takes under agent pull: drift and unknown are left
+	// in the enum for rows stored before it, and have no series.
+	rolloutStatuses = []enum.SyncStatus{enum.SyncStatusPending, enum.SyncStatusSynced, enum.SyncStatusFailed}
 
 	agentsDesc = prometheus.NewDesc("podium_agents",
 		"Agents in this node's store by status, read at scrape; a raft follower reads its local replica.", []string{"status"}, nil)

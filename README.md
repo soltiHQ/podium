@@ -641,7 +641,7 @@ No label carries an agent, user, spec, task or session ID, or a token.
 | `podium_agent_log_bytes_total` | counter | none | Bytes of task log records taken in from agents and stored, a record's line and 64 each. |
 | `podium_logins_total` | counter | `outcome` (`ok`, `failed`, `limited`) | Login attempts in the web UI. |
 | `podium_agents` | gauge | `status` (`active`, `inactive`, `disconnected`) | Agents in this node's store, counted at scrape. |
-| `podium_rollouts` | gauge | `status` (`pending`, `synced`, `drift`, `failed`, `unknown`) | Rollouts in this node's store, counted at scrape. |
+| `podium_rollouts` | gauge | `status` (`pending`, `synced`, `failed`) | Rollouts in this node's store, counted at scrape. |
 | `podium_store_commit_duration_seconds` | histogram | `backend` (`raft`) | A raft write from its proposal to its answer, which only the leader makes. |
 | `podium_store_failed` | gauge | none | 1 while the store has failed, as `/readyz` reports `storage failed`; only the database backend's can. |
 | `podium_forwarded_writes_total` | counter | `server` (`ui`, `grpc`) | Writes a follower sent to the leader. |

@@ -82,7 +82,7 @@ func (a *API) Dashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var synced, pending, failed, drift int
+	var synced, pending, failed int
 	for _, r := range rollouts {
 		switch r.Status() {
 		case enum.SyncStatusSynced:
@@ -91,8 +91,6 @@ func (a *API) Dashboard(w http.ResponseWriter, r *http.Request) {
 			pending++
 		case enum.SyncStatusFailed:
 			failed++
-		case enum.SyncStatusDrift:
-			drift++
 		}
 	}
 
@@ -108,7 +106,6 @@ func (a *API) Dashboard(w http.ResponseWriter, r *http.Request) {
 		SyncedRollouts:     synced,
 		PendingRollouts:    pending,
 		FailedRollouts:     failed,
-		DriftRollouts:      drift,
 
 		Events: readable(viewer, a.hub.RecentEvents(dashboardScan), dashboardFeed),
 		Issues: contentHome.GroupIssues(readable(viewer, a.hub.RecentIssues(dashboardScan), dashboardScan)),

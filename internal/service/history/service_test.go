@@ -74,6 +74,7 @@ type countedStore struct {
 	counting
 	transactions int
 	failure      error // fails each transaction before it runs
+	rollback     error // fails each transaction after its work, which rolls back
 	landed       error // fails each transaction after it committed, as a timeout does whose write still lands
 }
 
@@ -82,7 +83,12 @@ func (s *countedStore) WithTx(ctx context.Context, fn func(storage.Storage) erro
 	if s.failure != nil {
 		return s.failure
 	}
-	err := s.Storage.WithTx(ctx, func(tx storage.Storage) error { return fn(counting{tx, s.scans}) })
+	err := s.Storage.WithTx(ctx, func(tx storage.Storage) error {
+		if err := fn(counting{tx, s.scans}); err != nil {
+			return err
+		}
+		return s.rollback
+	})
 	if err == nil && s.landed != nil {
 		return s.landed
 	}
@@ -130,16 +136,73 @@ func captured(t *testing.T, attempt int, at time.Time) *model.ExecutionRecord {
 	return record
 }
 
-// write commits the given attempts of the archive's task, captured when the
-// service's clock reads, as one write.
-func write(ctx context.Context, t *testing.T, svc *Service, attempts ...int) (CaptureResult, error) {
+// written is what a write did: the attempts it added, those it found archived
+// already, and the rows retention pruned.
+type written struct {
+	Added, Existing, Pruned int
+}
+
+// write archives the given attempts of the archive's task, captured when the
+// service's clock reads, as one write (writeRecords).
+func write(ctx context.Context, t *testing.T, svc *Service, attempts ...int) (written, error) {
 	t.Helper()
 	at := svc.now()
 	records := make([]*model.ExecutionRecord, 0, len(attempts))
 	for _, attempt := range attempts {
 		records = append(records, captured(t, attempt, at))
 	}
-	return svc.commit(ctx, records, CaptureResult{})
+	return writeRecords(ctx, t, svc, records...)
+}
+
+// writeRecords archives records as a report does: with RecordInTx in a transaction of
+// the service's store, followed by Resume when that transaction fails after
+// RecordInTx ran, as report.Service.Apply does. What it did is told by the rows
+// before and after it, read past the passes the store counts.
+func writeRecords(ctx context.Context, t *testing.T, svc *Service, records ...*model.ExecutionRecord) (written, error) {
+	t.Helper()
+	before := archived(t, svc.store)
+	ran := false
+	err := svc.store.WithTx(ctx, func(tx storage.Storage) error {
+		ran = true
+		return svc.RecordInTx(ctx, tx, records)
+	})
+	if err != nil {
+		if ran {
+			svc.Resume()
+		}
+		return written{}, err
+	}
+	var w written
+	for _, r := range records {
+		if before[r.ID()] {
+			w.Existing++
+		} else {
+			w.Added++
+		}
+	}
+	w.Pruned = len(before) + w.Added - len(archived(t, svc.store))
+	return w, nil
+}
+
+// archived returns the IDs of the rows of s, read past the passes that a
+// countedStore counts.
+func archived(t *testing.T, s storage.Storage) map[string]bool {
+	t.Helper()
+	if c, ok := s.(*countedStore); ok {
+		s = c.counting.Storage
+	}
+	ids := make(map[string]bool)
+	for _, row := range all(t, s) {
+		ids[row.ID()] = true
+	}
+	return ids
+}
+
+// recordAlone archives records with RecordInTx in a transaction of the store
+// under s, outside its counters, so that writes may run at once: what a report
+// does, without a test's helpers, which may not fail a test from a goroutine.
+func recordAlone(ctx context.Context, svc *Service, s *countedStore, records ...*model.ExecutionRecord) error {
+	return s.counting.Storage.WithTx(ctx, func(tx storage.Storage) error { return svc.RecordInTx(ctx, tx, records) })
 }
 
 func all(t *testing.T, s storage.Storage) []*model.ExecutionRecord {
@@ -152,8 +215,8 @@ func all(t *testing.T, s storage.Storage) []*model.ExecutionRecord {
 }
 
 // A write archives each attempt once: writing it again adds nothing and keeps
-// the time it was first captured, and an idle archive is not written again.
-func TestCommitArchivesOnceAndKeepsTheFirstCapture(t *testing.T) {
+// the time it was first captured, and an idle archive is not pruned.
+func TestWriteArchivesOnceAndKeepsTheFirstCapture(t *testing.T) {
 	svc, store := newService(t, Config{})
 	result, err := write(context.Background(), t, svc, 1, 3)
 	if err != nil || result.Added != 2 || store.transactions != 1 {
@@ -166,15 +229,16 @@ func TestCommitArchivesOnceAndKeepsTheFirstCapture(t *testing.T) {
 	first := rows[0].Params()
 	svc.now = func() time.Time { return time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC) }
 	result, err = write(context.Background(), t, svc, 1, 3)
-	if err != nil || result.Added != 0 || result.Existing != 2 || store.transactions != 1 {
-		t.Fatalf("repeat rewrote archive %+v %v tx=%d", result, err, store.transactions)
+	if err != nil || result.Added != 0 || result.Existing != 2 {
+		t.Fatalf("repeat rewrote archive %+v %v", result, err)
 	}
 	got, _ := store.GetExecution(context.Background(), rows[0].ID())
 	if !got.CapturedAt().Equal(first.CapturedAt) {
 		t.Fatal("first observation renewed")
 	}
-	if pruned, err := svc.Prune(context.Background()); err != nil || pruned != 0 || store.transactions != 1 {
-		t.Fatal("idle retention wrote a snapshot")
+	opened := store.transactions
+	if pruned, err := svc.Prune(context.Background()); err != nil || pruned != 0 || store.transactions != opened {
+		t.Fatal("idle retention opened a transaction")
 	}
 }
 
@@ -407,10 +471,10 @@ func TestPruneScansOnceWhenALimitIsCrossed(t *testing.T) {
 	}
 }
 
-func TestCommitScansOnlyWhenALimitIsCrossed(t *testing.T) {
+func TestWriteScansOnlyWhenALimitIsCrossed(t *testing.T) {
 	ctx := context.Background()
 	svc, s := newService(t, Config{MaxRecords: 3})
-	capture := func(hour int, attempts ...int) CaptureResult {
+	capture := func(hour int, attempts ...int) written {
 		t.Helper()
 		svc.now = func() time.Time { return time.Date(2026, 10, 2, hour, 0, 0, 0, time.UTC) }
 		result, err := write(ctx, t, svc, attempts...)
@@ -436,7 +500,7 @@ func TestCommitScansOnlyWhenALimitIsCrossed(t *testing.T) {
 	}
 }
 
-func TestCommitEnforcesEveryLimitInItsTransaction(t *testing.T) {
+func TestWriteEnforcesEveryLimitInItsTransaction(t *testing.T) {
 	for _, limit := range []string{"age", "count", "bytes"} {
 		t.Run(limit, func(t *testing.T) {
 			ctx := context.Background()
@@ -473,12 +537,12 @@ func TestCommitEnforcesEveryLimitInItsTransaction(t *testing.T) {
 	}
 }
 
-func TestCommitDropsARowThatIsPastRetentionAtOnce(t *testing.T) {
+func TestWriteDropsARowThatIsPastRetentionAtOnce(t *testing.T) {
 	svc, s := newService(t, Config{Retention: time.Hour})
 	// The row was captured two hours before the write judges it.
 	t0 := svc.now()
 	svc.now = func() time.Time { return t0.Add(2 * time.Hour) }
-	result, err := svc.commit(context.Background(), []*model.ExecutionRecord{captured(t, 1, t0)}, CaptureResult{})
+	result, err := writeRecords(context.Background(), t, svc, captured(t, 1, t0))
 	if err != nil || result.Added != 1 || result.Pruned != 1 || len(all(t, s)) != 0 {
 		t.Fatalf("capture %+v: %v", result, err)
 	}
@@ -530,7 +594,8 @@ func TestFailedTransactionMarksCountersStale(t *testing.T) {
 		scans   int64               // the passes it makes over the rows
 		opened  int                 // the transactions it opens
 	}{
-		{name: "write fails before it runs", inject: func(s *countedStore) { s.failure = failure }, capture: true, scans: 1},
+		{name: "write fails before it runs", inject: func(s *countedStore) { s.failure = failure }, capture: true},
+		{name: "write rolls back", inject: func(s *countedStore) { s.rollback = failure }, capture: true, scans: 1},
 		{name: "write commits, then fails", inject: func(s *countedStore) { s.landed = failure }, capture: true, scans: 1},
 		{name: "prune fails before it runs", inject: func(s *countedStore) { s.failure = failure }, due: true, removed: 2, scans: 2, opened: 1},
 		{name: "prune commits, then fails", inject: func(s *countedStore) { s.landed = failure }, due: true, scans: 1},
@@ -558,8 +623,9 @@ func TestFailedTransactionMarksCountersStale(t *testing.T) {
 			if !errors.Is(err, failure) {
 				t.Fatalf("the failure was not reported: %v", err)
 			}
-			// Whether the write landed or not, the service cannot tell: it counts again.
-			s.failure, s.landed = nil, nil
+			// Whether the write landed or not, the service cannot tell once it ran: it
+			// counts again. A write that never ran changed nothing.
+			s.failure, s.rollback, s.landed = nil, nil, nil
 			s.scans.Store(0)
 			before := s.transactions
 			if n, err := svc.Prune(ctx); err != nil || n != tc.removed || s.scans.Load() != tc.scans || s.transactions-before != tc.opened {
@@ -587,73 +653,62 @@ func TestFailedCountLeavesCountersStale(t *testing.T) {
 	}
 }
 
+// A Prune waits for the gate only as long as its context lasts, and a wait cut
+// short changes nothing. A write never waits for it: RecordInTx only tries it
+// (TestRecordInTxDoesNotWaitForRetention).
 func TestDeadlineEndsTheWaitForTheGate(t *testing.T) {
-	cases := []struct {
-		name string
-		call func(context.Context, *Service) error
-	}{
-		{"prune", func(ctx context.Context, svc *Service) error {
-			_, err := svc.Prune(ctx)
-			return err
-		}},
-		{"write", func(ctx context.Context, svc *Service) error {
-			_, err := write(ctx, t, svc, 3)
-			return err
-		}},
+	ctx := context.Background()
+	svc, s := newService(t, Config{})
+	put(t, s, 1, svc.now().Add(-time.Hour))
+	put(t, s, 2, svc.now().Add(-2*time.Hour))
+	if _, err := svc.Prune(ctx); err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			svc, s := newService(t, Config{})
-			put(t, s, 1, svc.now().Add(-time.Hour))
-			put(t, s, 2, svc.now().Add(-2*time.Hour))
-			if _, err := svc.Prune(ctx); err != nil {
-				t.Fatal(err)
-			}
-			counted, stored := held(svc), kept(all(t, s))
+	counted, stored := held(svc), kept(all(t, s))
 
-			// A commit that never ends holds the gate.
-			if err := svc.gate.Acquire(ctx, 1); err != nil {
-				t.Fatal(err)
-			}
-			holding := true
-			release := func() {
-				if holding {
-					holding = false
-					svc.gate.Release(1)
-				}
-			}
-			defer release()
-			short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-			defer cancel()
-			scans, opened := s.scans.Load(), s.transactions
-			done := make(chan error, 1)
-			go func() { done <- tc.call(short, svc) }()
-			select {
-			case err := <-done:
-				if !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("returned %v, want its deadline", err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("kept waiting for the gate long after its deadline")
-			}
-			release()
+	// A commit that never ends holds the gate.
+	if err := svc.gate.Acquire(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	holding := true
+	release := func() {
+		if holding {
+			holding = false
+			svc.gate.Release(1)
+		}
+	}
+	defer release()
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	scans, opened := s.scans.Load(), s.transactions
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.Prune(short)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("returned %v, want its deadline", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("kept waiting for the gate long after its deadline")
+	}
+	release()
 
-			// A wait that was cut short changed nothing, so the counters are still exact.
-			if s.scans.Load() != scans || s.transactions != opened {
-				t.Fatalf("the call read %d passes and opened %d transactions", s.scans.Load()-scans, s.transactions-opened)
-			}
-			if got := held(svc); !sameUsage(got, counted) {
-				t.Fatalf("counters %+v, were %+v", got, counted)
-			}
-			if got := kept(all(t, s)); !slices.Equal(got, stored) {
-				t.Fatalf("store holds %v, held %v", got, stored)
-			}
-			s.scans.Store(0)
-			if n, err := svc.Prune(ctx); err != nil || n != 0 || s.scans.Load() != 0 {
-				t.Fatalf("prune after the wait removed %d rows in %d passes: %v", n, s.scans.Load(), err)
-			}
-		})
+	// A wait that was cut short changed nothing, so the counters are still exact.
+	if s.scans.Load() != scans || s.transactions != opened {
+		t.Fatalf("the call read %d passes and opened %d transactions", s.scans.Load()-scans, s.transactions-opened)
+	}
+	if got := held(svc); !sameUsage(got, counted) {
+		t.Fatalf("counters %+v, were %+v", got, counted)
+	}
+	if got := kept(all(t, s)); !slices.Equal(got, stored) {
+		t.Fatalf("store holds %v, held %v", got, stored)
+	}
+	s.scans.Store(0)
+	if n, err := svc.Prune(ctx); err != nil || n != 0 || s.scans.Load() != 0 {
+		t.Fatalf("prune after the wait removed %d rows in %d passes: %v", n, s.scans.Load(), err)
 	}
 }
 
@@ -713,7 +768,6 @@ func TestRetentionHoldsAndCountersStayExactAcrossRandomHistories(t *testing.T) {
 		for step := range 30 {
 			// The clock mostly moves on; now and then it goes back, as a skewed one does.
 			clock = clock.Add(time.Duration(rng.IntN(5)-1) * 30 * time.Minute)
-			enforced := true
 			if rng.IntN(3) == 0 {
 				after := retained(cfg, reference, clock)
 				n, err := svc.Prune(ctx)
@@ -740,14 +794,12 @@ func TestRetentionHoldsAndCountersStayExactAcrossRandomHistories(t *testing.T) {
 				if err != nil {
 					t.Fatalf("seed %d step %d: %v", seed, step, err)
 				}
-				pruned := 0
-				if len(incoming) > 0 {
-					after := retained(cfg, append(slices.Clone(reference), incoming...), clock)
-					pruned = len(reference) + len(incoming) - len(after)
-					reference = after
-				}
-				// A write of rows all archived already writes nothing, so judges nothing.
-				enforced = len(incoming) > 0
+				// Every write judges the archive at its time, one of rows all archived
+				// already included: RecordInTx enforces retention in the report's
+				// transaction.
+				after := retained(cfg, append(slices.Clone(reference), incoming...), clock)
+				pruned := len(reference) + len(incoming) - len(after)
+				reference = after
 				if result.Added != len(incoming) || result.Existing != len(runs)-len(incoming) || result.Pruned != pruned {
 					t.Fatalf("seed %d step %d: write %+v, reference added %d existing %d pruned %d", seed, step, result, len(incoming), len(runs)-len(incoming), pruned)
 				}
@@ -759,9 +811,6 @@ func TestRetentionHoldsAndCountersStayExactAcrossRandomHistories(t *testing.T) {
 			if !sameUsage(held(svc), truth(t, s)) {
 				t.Fatalf("seed %d step %d: counters %+v, store %+v", seed, step, held(svc), truth(t, s))
 			}
-			if !enforced {
-				continue
-			}
 			got := truth(t, s)
 			if got.rows > cfg.MaxRecords || got.bytes > cfg.MaxBytes || (got.rows > 0 && got.oldest.Before(clock.Add(-cfg.Retention))) {
 				t.Fatalf("seed %d step %d: %d rows, %d bytes, oldest %v kept at %v under %+v", seed, step, len(rows), got.bytes, got.oldest, clock, cfg)
@@ -770,7 +819,7 @@ func TestRetentionHoldsAndCountersStayExactAcrossRandomHistories(t *testing.T) {
 	}
 }
 
-func TestConcurrentCommitsKeepCountersExact(t *testing.T) {
+func TestConcurrentWritesKeepCountersExact(t *testing.T) {
 	ctx := context.Background()
 	const writers, each, limit = 8, 25, 40
 	svc, s := newService(t, Config{MaxRecords: limit})
@@ -786,7 +835,7 @@ func TestConcurrentCommitsKeepCountersExact(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				if _, err := svc.commit(ctx, []*model.ExecutionRecord{record}, CaptureResult{}); err != nil {
+				if err := recordAlone(ctx, svc, s, record); err != nil {
 					t.Error(err)
 					return
 				}
@@ -821,7 +870,7 @@ func TestResumeRacingDecisionsKeepsCountersExact(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				if _, err := svc.commit(ctx, []*model.ExecutionRecord{record}, CaptureResult{}); err != nil {
+				if err := recordAlone(ctx, svc, s, record); err != nil {
 					t.Error(err)
 					return
 				}

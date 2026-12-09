@@ -396,9 +396,14 @@ func TestInventoryIsReadAtScrape(t *testing.T) {
 			t.Errorf("%s agents: %v, want %v", status, v, want)
 		}
 	}
-	for status, want := range map[string]float64{"pending": 0, "synced": 0, "drift": 0, "failed": 1, "unknown": 0} {
+	for status, want := range map[string]float64{"pending": 0, "synced": 0, "failed": 1} {
 		if v, ok := e.value("podium_rollouts", map[string]string{"status": status}); !ok || v != want {
 			t.Errorf("%s rollouts: %v, %v; want %v", status, v, ok, want)
+		}
+	}
+	for _, status := range []string{"drift", "unknown"} {
+		if v, ok := e.value("podium_rollouts", map[string]string{"status": status}); ok {
+			t.Errorf("%s rollouts: %v, a series of a status no rollout takes any more", status, v)
 		}
 	}
 

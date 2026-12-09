@@ -52,10 +52,10 @@ func (u usage) exceeds(cfg Config, now time.Time) bool {
 // Retention weighs the archive by counters instead of reading it: a pass over the
 // rows happens only when a limit is crossed. A counter that is off would leave a
 // limit unenforced, so the service skips a pass only while the counters are
-// exact: one pass counts the store, and from then on only the transactions of this
-// service that committed change it. They stop being exact when a transaction of
-// the service fails, as it may still have landed, and when Resume reports that
-// another node may have written. The next decision counts again.
+// exact: one pass counts the store, and from then on only Prune and RecordInTx
+// change it. They stop being exact when a Prune fails, as it may still have
+// landed, and when Resume reports that another node may have written, or that a
+// caller's transaction with RecordInTx failed. The next decision counts again.
 //
 // There must be one Service per store. The counters know of the writes of their
 // own Service only, so a second one over the same store would under-count
@@ -66,9 +66,10 @@ type Service struct {
 	now   func() time.Time
 
 	// gate orders each retention decision and each write with the counters they
-	// read and move. A write holds it across its transaction, as the stores run one
-	// transaction at a time anyway. A caller waits for it as long as its ctx lasts,
-	// so a write on a deadline gives up on a stuck commit and changes nothing.
+	// read and move. Prune holds it across its transaction, as the stores run one
+	// transaction at a time anyway, and waits for it as long as its ctx lasts, so
+	// a Prune on a deadline gives up on a stuck commit and changes nothing.
+	// RecordInTx, inside its caller's transaction, only tries it.
 	gate  *semaphore.Weighted
 	usage usage
 	exact bool // usage is what the store holds
@@ -112,77 +113,15 @@ func (s *Service) Get(ctx context.Context, id string) (*model.ExecutionRecord, e
 	return s.store.GetExecution(ctx, id)
 }
 
-// commit inserts records not yet archived and enforces retention, in one
-// transaction. result carries the caller's counts; commit adds what it added,
-// found archived and pruned.
-func (s *Service) commit(ctx context.Context, records []*model.ExecutionRecord, result CaptureResult) (CaptureResult, error) {
-	pending := make([]*model.ExecutionRecord, 0, len(records))
-	for _, record := range records {
-		_, err := s.store.GetExecution(ctx, record.ID())
-		if err == nil {
-			result.Existing++
-			continue
-		}
-		if !errors.Is(err, storage.ErrNotFound) {
-			return result, err
-		}
-		pending = append(pending, record)
-	}
-	if len(pending) == 0 {
-		return result, ctx.Err()
-	}
-	if err := s.gate.Acquire(ctx, 1); err != nil {
-		return result, err
-	}
-	defer s.gate.Release(1)
-	if err := s.seed(ctx); err != nil {
-		return result, err
-	}
-	var added, pruned int
-	var after usage
-	now := s.now()
-	err := s.store.WithTx(ctx, func(tx storage.Storage) error {
-		added, pruned, after = 0, 0, s.usage
-		for _, record := range pending {
-			if _, err := tx.GetExecution(ctx, record.ID()); err == nil {
-				continue
-			} else if !errors.Is(err, storage.ErrNotFound) {
-				return err
-			}
-			if err := tx.UpsertExecution(ctx, record); err != nil {
-				return err
-			}
-			after.add(record)
-			added++
-		}
-		if !after.exceeds(s.cfg, now) {
-			return nil
-		}
-		var err error
-		pruned, after, err = s.evict(ctx, tx, now)
-		return err
-	})
-	if err != nil {
-		// The write may have landed whatever the error says, as when a deadline
-		// passes while the store commits.
-		s.exact = false
-		return result, err
-	}
-	s.usage = after
-	result.Added = added
-	result.Pruned = pruned
-	return result, nil
-}
-
 // RecordInTx archives recs, terminal attempts not archived yet, within tx, a
 // write transaction of the caller on the service's store, and enforces
-// retention in it, as the service's own writes do: through tx alone, as the
-// store excludes every other read and write until tx ends. A record archived
-// already, as one a report sends again, is skipped. Retention holds the gate of
-// the counters across its own transaction, which waits for tx: RecordInTx does
-// not wait for the gate then, and archives without the retention pass, which
-// the next decision makes once it counted the archive again. The counters move
-// as if tx commits: a caller whose transaction fails calls Resume.
+// retention in it, as Prune does: through tx alone, as the store excludes every
+// other read and write until tx ends. A record archived already, as one a
+// report sends again, is skipped. Retention holds the gate of the counters
+// across its own transaction, which waits for tx: RecordInTx does not wait for
+// the gate then, and archives without the retention pass, which the next
+// decision makes once it counted the archive again. The counters move as if tx
+// commits: a caller whose transaction fails calls Resume.
 func (s *Service) RecordInTx(ctx context.Context, tx storage.Storage, recs []*model.ExecutionRecord) error {
 	if len(recs) == 0 {
 		return nil

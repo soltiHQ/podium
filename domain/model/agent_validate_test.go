@@ -29,8 +29,8 @@ func TestValidateAgentIDRejectsUnsafeCharacters(t *testing.T) {
 // passes, or one over it, which is refused with the field named. The runner and
 // the workload that break a limit come second, to show the index in the name.
 // No byte limit is below the SDK's own (a label key and an api_version of 317
-// bytes), because the SDK treats a refusal as permanent; the counts are caps that
-// the SDK does not have.
+// bytes), because a refused poll is refused again at every poll until the agent
+// changes; the counts are caps that the SDK does not have.
 func TestNewAgentFromEnforcesCapabilityLimits(t *testing.T) {
 	text := func(n int) string { return strings.Repeat("x", n) }
 	// labels builds entries with distinct zero-padded keys of exactly keyBytes.

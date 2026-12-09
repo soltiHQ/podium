@@ -9,9 +9,3 @@ type ListQuery struct {
 	Cursor   string
 	Criteria storage.ExecutionQueryCriteria
 }
-
-// CaptureResult counts what a write of terminal attempts did: the attempts it
-// added, the ones it found archived already, and the rows retention pruned.
-type CaptureResult struct {
-	Added, Existing, Pruned int
-}

@@ -18,7 +18,7 @@ import (
 	"github.com/soltiHQ/control-plane/internal/workloadschema"
 )
 
-// OfferedSchema is one schema an agent sends with a sync: the fingerprint it
+// OfferedSchema is one schema an agent sends with a poll: the fingerprint it
 // claims for it and the schema bytes.
 type OfferedSchema struct {
 	Fingerprint string
@@ -60,7 +60,7 @@ type declaredSchema struct {
 	apiVersion, kind string
 }
 
-// Exchange is the schema exchange of one sync. It stores each offered schema
+// Exchange is the schema exchange of one poll. It stores each offered schema
 // that the agent declares in declared, that is at most MaxSchemaBytes, whose
 // fingerprint is the one it is offered under and that compiles, under the
 // workload type that declares it (the first agent to offer a fingerprint
@@ -69,10 +69,10 @@ type declaredSchema struct {
 // offered schema is logged with the agent ID and dropped. It returns the
 // fingerprints in declared that the catalog does not hold and that this podium
 // does not refuse, sorted and without duplicates, for the agent to send on its
-// next sync.
+// next poll.
 //
-// It never fails the sync: a store error is logged and its fingerprint stays
-// wanted. A sync that offers nothing new only reads, and reads nothing for a
+// It never fails the poll: a store error is logged and its fingerprint stays
+// wanted. A poll that offers nothing new only reads, and reads nothing for a
 // refused fingerprint. What the agent sent reaches the logs only in fields, cut.
 func (s *Service) Exchange(ctx context.Context, agentID string, declared []model.RunnerCapability, offered []OfferedSchema) []string {
 	decl := make(map[string]declaredSchema)
@@ -189,7 +189,7 @@ func (s *Service) reject(agentID, fingerprint, reason string) {
 }
 
 // capText cuts s to at most limit bytes on a UTF-8 boundary, and ends a cut
-// text with a marker, as proxy.CapAgentText does for an agent's error.
+// text with a marker, as model.CapAgentText does for an agent's error.
 func capText(s string, limit int) string {
 	if len(s) <= limit {
 		return s
