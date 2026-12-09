@@ -63,6 +63,7 @@ type changes struct {
 	failed   []failure // the rollouts that turned Failed
 	skipped  int       // the entries of the report left out
 	archived bool      // whether runs went to the archive, whose counters moved
+	older    uint64    // the applied revision podium holds, when the report is older: left out whole
 }
 
 // failure is a rollout that turned Failed, for the issue it records.
@@ -87,7 +88,11 @@ type failure struct {
 //     spec of the task's rollout, the agent's name and the time of the report.
 //
 // A report of another store records only what the agent applied: the rest is
-// of that store. The text the agent reports is bounded: a task's error and the
+// of that store. A report of the store the agent applied last whose applied
+// revision is below the one podium holds is older than the agent's last, as
+// one a follower sends again after a leader handover that lands after the
+// agent's next report: it is left out whole, and logged. The text the agent
+// reports is bounded: a task's error and the
 // refusal of a manifest to model.ExecutionErrorMaxBytes, and the reason a
 // rollout keeps to model.MaxAgentTextBytes. An entry that cannot be stored, a
 // task without a name or a run the archive refuses, is left out and logged.
@@ -114,6 +119,10 @@ func (s *Service) Apply(ctx context.Context, agentID string, r *agentv1.ReportRe
 			s.history.Resume()
 		}
 		return err
+	}
+	if c.older > 0 {
+		s.logger.Info().Str("agent_id", agentID).Uint64("applied_revision", r.GetAppliedRevision()).Uint64("held_revision", c.older).
+			Msg("report: older than the agent's last, left out")
 	}
 	if c.skipped > 0 {
 		s.logger.Warn().Str("agent_id", agentID).Int("skipped", c.skipped).Msg("report: entries left out: a task without a name, or a run the archive refuses")
@@ -142,6 +151,10 @@ func (s *Service) apply(ctx context.Context, tx storage.Storage, agentID string,
 	meta, err := storage.RequireStoreMeta(ctx, tx)
 	if err != nil {
 		return err
+	}
+	if a.AppliedStoreID() == r.GetStoreId() && r.GetAppliedRevision() < a.AppliedRevision() {
+		c.older = a.AppliedRevision()
+		return nil
 	}
 	written := false
 	if a.AppliedStoreID() != r.GetStoreId() || a.AppliedRevision() != r.GetAppliedRevision() {

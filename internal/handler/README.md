@@ -656,12 +656,16 @@ refused the manifest or the task's `Reconciled` condition is false, and `synced`
 once the agent's controller processed the task's generation; it is `pending`
 otherwise and before, and a full report sets every rollout with a manifest,
 whose task it may not list. A report of another store records only what the
-agent applied (`TestReportFromAnotherStoreIsIgnored`). A task's error and a
-refused manifest are cut to 32 KiB, a rollout's reason to 4 KiB, each on a UTF-8
-boundary; an entry that cannot be stored, a task without a name or a run the
-archive refuses, is left out and logged. A report sent again changes nothing
-more, so a follower may forward it again after a handover. Each rollout that
-turned failed records a `sync_failed` issue.
+agent applied (`TestReportFromAnotherStoreIsIgnored`). A report of the store the
+agent applied last whose applied revision is below the one podium holds is older
+than the agent's last, as one a follower forwards again after a handover that
+lands after the agent's next report: it is left out whole, and logged at INFO
+(`TestApplyIgnoresAnOlderReportOfTheStore` in `internal/service/report`). A
+task's error and a refused manifest are cut to 32 KiB, a rollout's reason to 4
+KiB, each on a UTF-8 boundary; an entry that cannot be stored, a task without a
+name or a run the archive refuses, is left out and logged. A report sent again
+changes nothing more, so a follower may forward it again after a handover. Each
+rollout that turned failed records a `sync_failed` issue.
 
 **UploadLogs.** The leader keeps the records of the tasks it knows of the agent,
 those of its rollouts and those it reported, and drops the rest. The bytes go

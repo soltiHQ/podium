@@ -378,6 +378,59 @@ func TestFullReportReplacesTasksAndOrphans(t *testing.T) {
 	}
 }
 
+// A report of the agent's store whose applied revision is below the one podium
+// holds is older than the agent's last, as one a follower sends again after a
+// leader handover, which lands after the agent's next report: it is left out
+// whole. The applied revision does not go down, the tasks it reports and the
+// stored ones its full list leaves out stay as they are, the rollout keeps its
+// status, and neither its runs nor the end of the purge are taken in. A report
+// at the revision podium holds is taken in.
+func TestApplyIgnoresAnOlderReportOfTheStore(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	name := f.deployed(t, "spec-1", 2, 7)
+	a := f.agent(t)
+	a.SetPurgeOrphans(true)
+	if err := f.store.UpsertAgent(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	current := &agentv1.TaskReport{Name: name, Uid: "uid-new", Generation: 3, Status: reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)}
+	f.apply(t, &agentv1.ReportRequest{
+		AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 8, Tasks: []*agentv1.TaskReport{current},
+	})
+	pulses := f.hub.Subscribe(t.Context())
+
+	f.apply(t, &agentv1.ReportRequest{
+		AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 7, Full: true,
+		Tasks: []*agentv1.TaskReport{{Name: "older", Uid: "uid-older", Generation: 1}, {Name: name, ApplyError: "refused at revision 7"}},
+		Runs:  []*agentv1.RunReport{finished(name, 1, taskv1.TaskPhase_TASK_PHASE_FAILED)},
+	})
+
+	if a := f.agent(t); a.AppliedRevision() != 8 || a.AppliedStoreID() != f.meta.ID() || !a.PurgeOrphans() {
+		t.Fatalf("agent applied %d of %q, purge %v; want 8 of the store, the purge still asked for", a.AppliedRevision(), a.AppliedStoreID(), a.PurgeOrphans())
+	}
+	tasks := f.tasks(t)
+	if len(tasks) != 1 || tasks[name] == nil || tasks[name].UID() != "uid-new" || tasks[name].ApplyError() != "" {
+		t.Fatalf("tasks after the older report: %v, want the one the agent's last report gave", tasks)
+	}
+	if r := f.rollout(t, "spec-1"); r.Status() != enum.SyncStatusSynced {
+		t.Fatalf("rollout %s %q after the older report, want it left synced", r.Status(), r.Error())
+	}
+	if rows, err := storage.AllExecutions(ctx, f.store, nil); err != nil || len(rows) != 0 {
+		t.Fatalf("the older report archived %d runs: %v", len(rows), err)
+	}
+	if got := pulsed(pulses); len(got) != 0 {
+		t.Fatalf("pulses %v after the older report, want none", got)
+	}
+
+	f.apply(t, &agentv1.ReportRequest{
+		AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 8, Tasks: []*agentv1.TaskReport{{Name: "next", Uid: "uid-next", Generation: 1}},
+	})
+	if tasks := f.tasks(t); tasks["next"] == nil {
+		t.Fatalf("tasks after a report at the revision podium holds: %v, want next among them", tasks)
+	}
+}
+
 // A report of another store, which the agent applied before this store's
 // desired state reached it, records what the agent applied and nothing else:
 // no task, no rollout status and no run.
