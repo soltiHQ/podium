@@ -289,7 +289,10 @@ The agent views read the store alone: what agents reported (`Report`,
   of its manifest. The page shows apart the rollouts of the agent whose task it
   has not reported, with their status and error, and the orphans, with the purge
   for `AgentsEdit`; it says when a rollout stays pending for more than 2 min
-  while the agent is active.
+  while the agent is active. A failed rollout without a manifest, as the upgrade
+  to agent pull leaves one with undeployed edits or a manifest it cannot build,
+  is shown the same way, with its error, by its task's name
+  (`TestAgentTasksListShowsFailedRolloutsWithoutAManifest`).
 - `GET /api/v1/agents/{id}/tasks/{taskID}` answers `{task, runs}`: the task as
   the agent reported it and the newest 50 runs of it the archive holds, of the
   agent, the task's name and its UID.

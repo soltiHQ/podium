@@ -253,6 +253,68 @@ func TestAgentTasksListShowsRolloutsTheAgentHasNotReported(t *testing.T) {
 	}
 }
 
+// A rollout without a manifest is in no desired state: the upgrade to agent
+// pull leaves one whose spec was edited since its last deploy, or whose
+// manifest it cannot build, failed with why. The page lists such a failed
+// rollout with those the agent has not reported, by its task's name, with its
+// status and its error, and a task the agent reports under that name carries
+// it. A rollout without a manifest that did not fail is not listed.
+func TestAgentTasksListShowsFailedRolloutsWithoutAManifest(t *testing.T) {
+	f := newAPIFixture(t)
+	storeID := f.withStoreMeta(t)
+	f.putAgent(t, "agent-1")
+	rollout := func(specID string, failure string) string {
+		t.Helper()
+		ro, err := model.NewRollout(specID, "agent-1", 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if failure != "" {
+			ro.MarkFailed(failure)
+		}
+		if err := f.store.UpsertRollout(context.Background(), ro); err != nil {
+			t.Fatal(err)
+		}
+		return wire.TaskNameForSpec(specID)
+	}
+	const edited = "deployed before the agent pull upgrade with undeployed edits; deploy the spec to resume"
+	const unbuildable = "deployed before the agent pull upgrade, and its spec's manifest cannot be built: no runner"
+	failed := rollout("spec-edited", edited)
+	reported := rollout("spec-unbuildable", unbuildable)
+	f.reportTask(t, "agent-1", reported, "uid-1", storeID, taskv1.TaskPhase_TASK_PHASE_RUNNING)
+	quiet := rollout("spec-quiet", "")
+	viewer := &identity.Identity{UserID: "viewer", Permissions: []enum.Permission{enum.AgentsGet}}
+	const target = "/api/v1/agents/agent-1/tasks"
+
+	list := getJSON[restv1.AgentTaskList](t, f, target, viewer)
+	if got := taskNames(list.Tasks); !slices.Equal(got, []string{reported}) {
+		t.Fatalf("tasks %v, want the reported %s alone", got, reported)
+	}
+	if ro := list.Tasks[0].Rollout; ro == nil || ro.Status != "failed" || ro.Error != unbuildable {
+		t.Errorf("the reported task's rollout: %+v, want the failed one with its error", ro)
+	}
+
+	page := f.render(t, target, viewer)
+	at := strings.Index(page, `aria-label="Deployed tasks not reported"`)
+	if at < 0 {
+		t.Fatalf("no block of the rollouts the agent has not reported in %s", page)
+	}
+	block := page[at:]
+	if end := strings.Index(block, "</section>"); end >= 0 {
+		block = block[:end]
+	}
+	for _, want := range []string{failed, "Rollout failed", edited} {
+		if !strings.Contains(block, want) {
+			t.Errorf("the block lacks %q", want)
+		}
+	}
+	for _, unwanted := range []string{quiet, reported} {
+		if strings.Contains(block, unwanted) {
+			t.Errorf("the block lists %s", unwanted)
+		}
+	}
+}
+
 // The detail of a task is the task as the agent reported it, with its rollout,
 // and the runs the archive holds of the agent, the task's name and its UID: not
 // those of an earlier incarnation, of another task or of another agent.

@@ -323,8 +323,9 @@ func orphaned(t *model.AgentTask, storeID string) bool {
 // taskViews is what the store holds of the tasks of an agent, as REST tasks:
 // mine, the tasks it reported of this store, by name, each with the rollout
 // that manages it, the agent's rollout of the task's spec that holds a
-// manifest; orphans, the tasks of other stores; and unreported, by task name,
-// the managing rollouts whose task it has not reported.
+// manifest, or failed without one, as the upgrade to agent pull leaves one, so
+// that its error shows; orphans, the tasks of other stores; and unreported, by
+// task name, the managing rollouts whose task it has not reported.
 type taskViews struct {
 	mine, orphans, unreported []restv1.AgentTask
 }
@@ -345,7 +346,7 @@ func (a *API) agentTasks(ctx context.Context, agentID string) (taskViews, error)
 	}
 	managing := make(map[string]*model.Rollout, len(rollouts))
 	for _, ro := range rollouts {
-		if ro.Manifest() != nil {
+		if ro.Manifest() != nil || ro.Status() == enum.SyncStatusFailed {
 			managing[wire.TaskNameForSpec(ro.SpecID())] = ro
 		}
 	}

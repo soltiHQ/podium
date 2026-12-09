@@ -135,9 +135,10 @@ templ taskRow(agentID string, t restv1.AgentTask, v TasksView) {
 }
 
 // UnreportedTasks lists the rollouts of the agent whose task it has not
-// reported, deployed and not applied, or refused: each with the task's slot and
-// name and the rollout's status, its error, and the hint of a rollout pending
-// for too long.
+// reported, deployed and not applied, refused, or failed without a manifest, as
+// the upgrade to agent pull leaves one: each with the task's slot and name, or
+// its name alone without a manifest, and the rollout's status, its error, and
+// the hint of a rollout pending for too long.
 templ UnreportedTasks(tasks []restv1.AgentTask, v TasksView) {
 	<section class="mt-6 space-y-3" aria-label="Deployed tasks not reported">
 		<h3 class="text-sm font-medium text-fg">Deployed, not reported</h3>
