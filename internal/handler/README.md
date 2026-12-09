@@ -16,7 +16,7 @@ handler/
 ├── api_spec_placement.go  API — the placement preview and its plan token
 ├── api_dashboard.go       API — the dashboard and issue dismissal
 ├── api_cluster.go         API — the cluster status and membership routes of a raft node
-├── discovery.go           HTTPDiscovery + GRPCDiscovery — agent heartbeat / sync
+├── agentapi.go            AgentAPI — solti.agent.v1.AgentService: Poll, Report, UploadLogs
 ├── ui.go                  UI — full-page HTML renders (login, dashboard, detail pages)
 ├── ui_history.go          UI — the history page
 └── static.go              Static — embedded file serving (CSS, JS, images)
@@ -27,13 +27,14 @@ handler/
 | Handler | Transport | Constructor | Dependencies |
 | -- | -- | -- | -- |
 | `API` | HTTP | `NewAPI` | user, access, session, credential, agent, spec, history, desired-state and task log services + change feed, event hub, stream limiter, log stream access check; the cluster service in raft mode (`WithCluster`) |
-| `HTTPDiscovery` | HTTP | `NewHTTPDiscovery` | agent service, event hub, discovery limiter, sync buckets, client IP resolver |
-| `GRPCDiscovery` | gRPC | `NewGRPCDiscovery` | agent service, event hub, discovery limiter, sync buckets, client IP resolver (raft mode) |
+| `AgentAPI` | gRPC | `NewAgentAPI` | agent, desired-state, report and task log services, change feed, workload catalog, leadership, forwarder (raft and database modes), agent limiter, client IP resolver (raft and database modes), whether agent auth is required; the event hub (`UseHub`) and the metrics (`Observe`) |
 | `UI` | HTTP | `NewUI` | access + spec services, event hub, client IP resolver, cookie Secure policy |
 | `Static` | HTTP | `NewStatic` | embedded `ui.Static` filesystem |
 
 All constructors panic on nil dependencies — fail-fast at startup. The client IP
-resolver is the exception: nil means no trusted proxies.
+resolver is the exception: nil means no trusted proxies; so are the agent API's
+forwarder, nil in memory, which always leads, and workload catalog, nil wanting
+no schema.
 
 ## Route registration
 
@@ -47,9 +48,11 @@ mux (http.ServeMux)
 ├── UI.Routes(mux, auth, optionalAuth, perm, common...)
 │     perm(enum.Permission) added per-route at mux level; optionalAuth guards /logout
 │
-├── HTTPDiscovery.Sync  ← registered by app on the discovery listener's own mux (no Routes method)
-│
 └── Static.Routes(mux)  ← no middleware
+
+grpc.Server
+│
+└── AgentAPI  ← registered by app on the gRPC listener (agentv1.RegisterAgentServiceServer), next to grpc.health.v1
 ```
 
 ## Middleware model
@@ -169,9 +172,8 @@ of the mutation:
 
 `POST /api/v1/agents/{id}/credential` (no body) issues the agent a new
 credential in place of the one it holds, in one transaction. From its commit
-discovery refuses the old token (401 / `Unauthenticated`), and podium's calls to
-the agent present the new one, so the old token ends in both directions at once
-(`TestResetCredentialRevokesBothDirections`). The new credential keeps the
+podium refuses the old token on every call of the agent (`Unauthenticated`)
+(`TestResetCredentialRevokesTheOldToken`). The new credential keeps the
 enrollment time.
 
 - With an enrollment secret set it is a derived credential (see
@@ -198,10 +200,10 @@ enrollment time.
   (`TestResetWithoutSecretIssuesRandomToken`). The answer has no `generation`,
   and nothing derives that token again.
 - 404 when the ID has no credential, with or without an agent row. 409 while
-  `agent_auth.require` is false, where podium checks and presents no token, so
-  there is nothing to reset and nothing changes (`TestResetRefusals`). 409 too
-  for a derived credential at the last generation (4294967295): the next would
-  wrap around to 0, the token its agent ID enrolls with.
+  `agent_auth.require` is false, where podium checks no token, so there is
+  nothing to reset and nothing changes (`TestResetRefusals`). 409 too for a
+  derived credential at the last generation (4294967295): the next would wrap
+  around to 0, the token its agent ID enrolls with.
 
 No response, event or log other than this answer holds the token. The answer
 carries `Cache-Control: no-store`; the event `agent_credential_reset` holds the
@@ -211,33 +213,28 @@ as every stored token is kept, replicated in raft mode and in backups; a derived
 credential holds no token. A token that was not kept is replaced by another
 reset.
 
-Once the reset is committed, the node that served it, the leader in a raft
-cluster since followers forward the write, closes its pooled gRPC connection to
-the agent (`Pool.Forget`); a call in flight on it fails, a log stream included.
-That is all it closes: an HTTP agent's open log stream (SSE), and the pooled
-connections of the followers with the log streams open on them, keep running. No
-pool keeps a token, so every new call to the agent, on any node that holds the
-reset, carries the new token. The agent has to be given the new token: until it
-is, podium refuses its syncs, and the calls podium makes to it carry a token
-that it does not hold.
+The agent has to be given the new token: until it is, podium refuses its polls,
+reports and log uploads.
 
-`DELETE /api/v1/agents/{id}` removes the agent's row, if it has one, and every
-rollout of the agent ID in one transaction, so that it never loses one and keeps
-the other (`TestDeleteIsAtomic` in `internal/service/agent`). An agent that
-lifecycle deleted has no row and keeps its rollouts (see
-`internal/server/README.md`): its delete drops them
+`DELETE /api/v1/agents/{id}` removes the agent's row, if it has one, every
+rollout of the agent ID and every task it reported, orphans included, in one
+transaction, so that it never loses one and keeps the other
+(`TestDeleteIsAtomic` and `TestDeleteDropsReportedTasks` in
+`internal/service/agent`). An agent that lifecycle deleted has no row and keeps
+its rollouts (see `internal/server/README.md`): its delete drops them
 (`TestDeleteDropsTheRolloutsOfAnAgentWithoutARow`). Its credential and its
 execution history stay. It answers 204 with `HX-Redirect: /agents`, and 404 only
 when the ID has neither a row nor a rollout. Once the delete is committed it
-closes the serving node's pooled gRPC connection to the agent the same way,
 records `agent_removed` with the actor and the agent ID, and closes the agent's
 open `agent_inactive` and `agent_disconnected` issues, as a reconnect does,
 recording `issue_closed` by the actor when it closed one. `agent_removed` is no
 issue kind, so the dashboard lists an operator's delete in its activity only;
 lifecycle's deletion records `agent_deleted`, which stays an issue. An agent
 that still runs registers again at its next poll with its credential, as a new
-agent with no labels and no rollouts. To keep it out, reset its credential
-first: its old token is then refused, and only the new one brings it back.
+agent with no labels and no rollouts: its desired state then holds no task, and
+the agent deletes the tasks this store labelled. To keep it out, reset its
+credential first: its old token is then refused, and only the new one brings it
+back.
 
 Both are leader writes. A follower forwards the reset like any write
 (`TestResetThroughFollowerForwards`, in `internal/app`); no test sends the
@@ -327,19 +324,15 @@ The agent views read the store alone: what agents reported (`Report`,
 The placement answers its plan token twice: as `plan_token` and as
 `ETag: "<token>"`. The token is the lowercase hex of the first 16 bytes of
 SHA-256 over the spec ID, version and generation and, sorted by agent ID, each
-target's ID, whether it exists in discovery and is eligible, the runner Deploy
+target's ID, whether it is a registered agent and is eligible, the runner Deploy
 would use and the action on its rollout: `install` (no rollout yet) or `update`
 (the rollout exists; Deploy brings it to the current generation). Agents that
-keep only a rollout to uninstall are not part of it: an agent that leaves the
-targets already changes it. It is computed, never stored, and leaves out
-`checked_at`, heartbeat observations and the sync state of rollouts (status,
-task, observed generation), so neither a heartbeat nor a sync changes it. Nor
-does a completed uninstall, for an agent that is no longer targeted. An agent
-targeted again before its uninstall completes (its labels restored, say) is an
-`update` step until the uninstall drops its rollout, then an `install` step:
-that completion changes the token, one 412. A spec save changes it, through the
-version, even when generation stays, and so does another deploy that created
-rollouts.
+hold only a rollout Deploy deletes, as they are no longer targeted, are not part
+of it: an agent that leaves the targets already changes it. It is computed,
+never stored, and leaves out `checked_at`, heartbeat observations and the state
+of rollouts (status, observed generation), so neither a poll nor a report
+changes it. A spec save changes it, through the version, even when generation
+stays, and so does another deploy that created rollouts.
 
 Deploy takes the token as `If-Match`, read as RFC 9110 lists over every
 `If-Match` header: strong entity tags, each with or without its quotes. When the
@@ -526,20 +519,20 @@ JSON Schema per type, and podium validates a spec's body against those schemas.
 podium has no built-in kinds: whatever an agent runs is an ordinary
 agent-declared type, which the SDK rework brings.
 
-**Discovery.** Each declared type carries `schema_fingerprint` (agent proto
-`WorkloadType`, field 3): empty, or exactly 64 lowercase hex characters, with at
-most 256 distinct fingerprints across all the runners of a sync. Anything else
-is refused as any invalid capability is, see "Discovery endpoint" below. podium
-answers the fingerprints it lacks with `SyncResponse.want_schemas` (field 4).
-The agent's next sync sends them in `SyncRequest.schemas` (field 14,
+**The schema exchange.** Each declared type carries `schema_fingerprint` (agent
+proto `WorkloadType`, field 3): empty, or exactly 64 lowercase hex characters,
+with at most 256 distinct fingerprints across all the runners of a poll.
+Anything else is refused as any invalid capability is, see "Agent service"
+below. podium answers the fingerprints it lacks with `PollResponse.want_schemas`
+(field 4). The agent's next poll sends them in `PollRequest.schemas` (field 9,
 `WorkloadSchema{fingerprint, schema}`), only for fingerprints declared in that
-same request. podium recomputes each fingerprint and rejects a mismatch.
-Heartbeats carry fingerprints only. A schema is stored once per fingerprint and
-kept after no agent declares it. A whole SyncRequest stays within 256 KiB, so an
-agent sends as many requested schemas as fit and the rest in later syncs. Over
-HTTP the JSON carries the schema bytes as base64, a third larger, so only about
-two 64 KiB schemas fit in one sync, three over gRPC; a request over 256 KiB is
-refused whole, its heartbeat included (HTTP 413, gRPC `ResourceExhausted`).
+same request (`TestPollExchangesWorkloadSchemas`). podium recomputes each
+fingerprint and rejects a mismatch. Other polls carry fingerprints only. A
+schema is stored once per fingerprint and kept after no agent declares it. A
+whole encoded poll stays within 256 KiB (`MaxPollBytes`), so an agent sends as
+many requested schemas as fit, three 64 KiB schemas at most, and the rest in
+later polls; a poll over 256 KiB is refused whole, its heartbeat included
+(`InvalidArgument`).
 
 A group-less `api_version` (such as `v1`) is a valid type, and two types may
 share one fingerprint when their canonical schemas are identical.
@@ -574,7 +567,7 @@ Each target gets one of these:
 | Target reason | Meaning |
 | -- | -- |
 | `compatible_runner` | The evaluated runner is compatible; `selected_runner` names it. |
-| `missing_agent` | The explicit target is not in discovery. |
+| `missing_agent` | The explicit target is not a registered agent. |
 | `inventory_unknown` | The agent has reported no runners. |
 | `workload_unsupported` | No runner declares the spec's exact type. |
 | `runner_labels_mismatch` | A runner declares the type, but none matches the runner labels. |
@@ -584,68 +577,148 @@ A target whose fingerprint differs from the spec's is not compatible. Deploy
 refuses incompatible targets, and `inventory_unknown` ones, with 409
 `Deployment blocked: a target cannot take this workload (<codes>). Review the placement preview.`
 
-The sync runner checks each target the same way before every push, whether it
-pushes a new generation, retries one or reinstalls a task the agent lost. A
-target that is no longer compatible since the deploy (its schema, its runners or
-their labels changed) gets no call: its rollout is marked failed with
-`target not compatible: <reason>` and the runner's detail, and is retried as any
-failed push is. A task the agent still runs is not touched and keeps its
-generation; one the agent lost, as when it restarts on a version whose schema
-refuses the body, is not reinstalled.
+Placement is checked at Deploy only. A target that is no longer compatible since
+the deploy (its schema, its runners or their labels changed) keeps the deployed
+manifest in its desired state: the agent decides, and a manifest it refuses
+comes back in its report as an apply error, which marks the rollout failed with
+the agent's reason (see "Agent service").
 
-## Discovery endpoint
+## Agent service
 
-A sync also carries the agents' workload type fingerprints and, when podium
-asked, their schemas: see "Workload types and schemas" above.
+Agents call `solti.agent.v1.AgentService` on the gRPC listener (`grpc.addr`,
+`:50051`), each call with its bearer token; podium opens no connection to an
+agent. `AgentAPI` (`agentapi.go`) serves the three calls:
 
-| Transport | Method | Path / RPC |
+| RPC | Served on | What it carries |
 | -- | -- | -- |
-| HTTP | POST | `/api/v1/discovery/sync` |
-| gRPC | `DiscoverService/Sync` | proto-defined |
+| `Poll` | every replica; its heartbeat on the leader | The agent's heartbeat, which describes it, and the long-poll of its desired state. |
+| `Report` | the leader | What the agent observed of its tasks, their finished runs, and the revision it applied. |
+| `UploadLogs` | the leader | The captured output of the agent's tasks, in batches. |
 
-Both parse the agent heartbeat payload and call `model.NewAgentFrom`, which
-checks its field limits before anything is enrolled or charged. They then look
-at the bucket of the agent ID (`syncOverRate`, see "Sync rate" below), verify
-the token (`verifyAgentToken`) when agent auth is required, charge the sync to
-the bucket (`chargeSync`), and call `agentSVC.Upsert`. The capability fields
-have limits of their own: at most 64 runners, each name at most 128 bytes; per
-runner at most 256 labels (key at most 317 bytes, value at most 1024 bytes) and
-at most 256 workloads (`api_version` at most 317 bytes, `kind` at most 128
-bytes, `schema_fingerprint` empty or 64 lowercase hex characters); across all
-runners at most 256 distinct schema fingerprints. Data that breaks one is
-answered 400 / `InvalidArgument` naming the field (such as
-`agent capabilities.runners[1].name exceeds 128 bytes`), with nothing enrolled
-or stored (`TestCapabilityCapsRefuseOversizedFields`). The SDK treats a 400 as
-permanent. No byte limit that refuses is below the SDK's own: there a label key
-is a qualified name, an optional DNS prefix of at most 253 bytes, a slash and a
-name of at most 63, and an `api_version` is a CRD group of at most 253 bytes, a
-slash and a version of at most 63, so both are 317 bytes at most; the contract
-fixes a fingerprint as 64 lowercase hex characters. The four counts are below
-what the SDK lets an agent send, since it sets none: an agent with more than 64
-runners, more than 256 labels or 256 workloads in one, or more than 256 distinct
-schema fingerprints, gets that 400. A sync with the longest key and
-`api_version` the SDK allows and the counts at the caps is stored whole
-(`TestCapabilityCapsAcceptWhatTheSDKSends`). `os`, `arch` and `platform` are not
-refused for their length: each is cut to 256 bytes on a rune boundary
-(`TestLongPlatformFieldsAreCut`). The limits are not applied to rows already
-stored. The upsert reports what the sync changed in the stored row
-(`agent.UpsertResult`), and discovery sends the `agent_update` refresh pulse
-only when the sync gave the UI pages something new: a **visible change**, that
-is, a new agent or a different status, name, endpoint, labels or capabilities,
-or a **reconnect**, that is, a new agent, an agent that was not active, or one
-that reports less uptime than its stored row (`model.Agent.ReconnectedSince`,
-the rule that also re-arms failed rollouts). A heartbeat that moves only the
-time of the sync and the uptime sends none. The hub coalesces the pulses it does
-send (`events.coalesce`).
+A message is at most 64 MiB, which a full report of hundreds of tasks may take,
+and the headers of a call at most 16 KiB: gRPC refuses a call past either before
+the handler sees it (`TestAgentListenerCapsHeaders` in `internal/app`). An
+encoded poll, its schemas included, is at most 256 KiB (`MaxPollBytes`), and an
+upload at most 1 MiB (`MaxUploadLogsBytes`): past its cap the call is
+`InvalidArgument` (`TestAgentCallsOverTheirLimitsAreInvalid`).
 
-With agent auth required, the first sync of an unknown agent ID enrolls the
-token it presents (trust on first use) and sets the endpoint podium calls; every
-later sync of that ID must present the same token. With an enrollment secret
-(`SOLTI_AGENT_AUTH_ENROLL_SECRET`, held by the agent service as
-`agent.WithEnrollSecret`), the first sync enrolls only the token derived for
+**Poll.** The poll is validated first, then refused while the agent's poll
+budget is empty (see "Budgets" below). The leader checks the token, enrolling a
+new agent ID (see "Authentication" below), charges the budget, writes the
+heartbeat (`agent.Service.Heartbeat`), records the agent's events and takes in
+its schemas (`TestPollEnrollsAndReturnsDesired`). A follower sends the poll to
+the leader for that (`interceptor.Forwarder.Call`), marked `x-podium-forwarded`,
+and gives the agent the leader's error as it is; the leader answers a marked
+poll at once, with the schemas it wants (`TestForwardedPollAnswersAtOnce`), and
+a marked poll that reaches a node that does not lead goes no further. A follower
+that knows no leader, or cannot reach it, answers `Unavailable` with a
+`RetryInfo` of 2 s (`TestPollOnAFollowerWithoutALeaderIsUnavailable`).
+
+The replica then reads the agent's desired state (`desired.Service.Read`) and
+answers with it once the store is not the one the agent applied (`store_id`), or
+its revision is above the one the agent applied (`applied_revision`): a replica
+that lags never sends a state older than the agent has
+(`TestPollNeverSendsOlderRevision`, `TestPollAfterStoreChangeSendsAtOnce`).
+Until then the poll waits for a change of the agent's revision
+(`changefeed.RevKey`, `TestPollReturnsOnRevisionChange`), and reads again at
+least every 5 s (`changefeed.Recheck`), 25 s in all (`PollWait`,
+`TestPollWaitsAndTimesOutAt25s`); then it answers without a desired state. A
+follower that does not hold the agent's row yet waits for it as for a change; on
+the leader a row that is gone, as an operator deleted it, answers `Unavailable`,
+and the next poll registers the agent again. As the gRPC listener starts to shut
+down, every poll that waits answers at once (`AgentAPI.Drain`,
+`TestDrainAnswersWaitingPolls`).
+
+The desired state is the manifests deployed to the agent, each labelled
+`solti.io/managed-by=podium.<store ID>`, with each task's cancel epoch and
+whether to delete the tasks another store labelled (the orphans), at the agent's
+revision. Every change of it, a deploy, a target dropped, a spec deleted, a
+cancel or a purge, takes the store's next revision in the transaction that makes
+it, and so does an agent's new row: revisions never repeat in a store, an agent
+deleted and enrolled again included. The store identity, 32 lowercase hex
+characters, is created on the first leadership term (the `bootstrap` runner), or
+at start in memory; a poll before it answers `Unavailable` with a `RetryInfo` of
+2 s (`TestPollWithoutStoreMetaIsUnavailableWithRetryInfo`), and so does a read
+that saw the agent's revision change five times in a row.
+
+**Report.** The leader takes in the report (`report.Service.Apply`) in one
+transaction: the revision the agent applied, of the store it names, and when
+that is this store, the tasks it reports, its orphans when the report is full,
+the status of the rollout of each task it names, and its finished runs, which go
+to the archive of history (`TestReportUpdatesTasksRolloutsAndHistory`). A task
+reported deleted goes, and a full report deletes the stored tasks and orphans it
+does not list, and ends a purge it no longer needs
+(`TestFullReportReplacesOrphansAndClearsPurge`). Once the agent applied the
+rollout's revision, a rollout is `failed` with the agent's reason when the agent
+refused the manifest or the task's `Reconciled` condition is false, and `synced`
+once the agent's controller processed the task's generation; it is `pending`
+otherwise and before, and a full report sets every rollout with a manifest,
+whose task it may not list. A report of another store records only what the
+agent applied (`TestReportFromAnotherStoreIsIgnored`). A task's error and a
+refused manifest are cut to 32 KiB, a rollout's reason to 4 KiB, each on a UTF-8
+boundary; an entry that cannot be stored, a task without a name or a run the
+archive refuses, is left out and logged. A report sent again changes nothing
+more, so a follower may forward it again after a handover. Each rollout that
+turned failed records a `sync_failed` issue.
+
+**UploadLogs.** The leader keeps the records of the tasks it knows of the agent,
+those of its rollouts and those it reported, and drops the rest. The bytes go
+through the leader's ingest rate, `history.logs.ingest_rate` a second with a
+burst of one second's worth: a batch over it is `ResourceExhausted`, with the
+`RetryInfo` of when it fits (`TestUploadLogsOverIngestRateIsThrottled`). The
+logs service stores the rest, within `history.logs.*`, and drops the records it
+holds already, so a batch sent again stores nothing twice
+(`TestUploadLogsStoresAndWakesTail`). `podium_agent_log_bytes_total` counts the
+bytes taken in.
+
+A report or a log upload of an agent without a row, as one deleted while it ran,
+answers `Unavailable` with a `RetryInfo` of 2 s until its next poll registers it
+again (`TestWritesOfAnUnregisteredAgentAreRetried`); without a token it is
+`Unauthenticated` (`TestReportAndUploadNeedAnAuthenticatedAgent`).
+
+### Validation and events
+
+`model.NewAgentFrom` checks the fields of a poll before anything is enrolled or
+charged. The capability fields have limits of their own: at most 64 runners,
+each name at most 128 bytes; per runner at most 256 labels (key at most 317
+bytes, value at most 1024 bytes) and at most 256 workloads (`api_version` at
+most 317 bytes, `kind` at most 128 bytes, `schema_fingerprint` empty or 64
+lowercase hex characters); across all runners at most 256 distinct schema
+fingerprints. Data that breaks one is answered `InvalidArgument` naming the
+field (such as `agent capabilities.runners[1].name exceeds 128 bytes`), with
+nothing enrolled or stored (`TestNewAgentFromEnforcesCapabilityLimits` in
+`domain/model`). Nothing in a refused poll changes until the agent does, so its
+every poll is refused, and no byte limit that refuses is below the SDK's own:
+there a label key is a qualified name, an optional DNS prefix of at most 253
+bytes, a slash and a name of at most 63, and an `api_version` is a CRD group of
+at most 253 bytes, a slash and a version of at most 63, so both are 317 bytes at
+most; the contract fixes a fingerprint as 64 lowercase hex characters. The four
+counts are below what the SDK lets an agent send, since it sets none. `os`,
+`arch` and `platform` are not refused for their length: each is cut to 256 bytes
+on a rune boundary (`TestNewAgentFromCutsPlatformFields`). The limits are not
+applied to rows already stored.
+
+The heartbeat reports what the poll changed in the stored row
+(`agent.UpsertResult`), and the API sends the `agent_update` refresh pulse only
+when the poll gave the UI pages something new: a **visible change**, that is, a
+new agent or a different status, name, labels or capabilities, or a
+**reconnect**, that is, a new agent, an agent that was not active, or one that
+reports less uptime than its stored row (`model.Agent.ReconnectedSince`). A
+heartbeat that moves only the time of the poll and the uptime sends none. The
+hub coalesces the pulses it does send (`events.coalesce`). A connection of a new
+agent, or of one that was not active, records `agent_connected`, which closes
+the agent's open `agent_inactive` and `agent_disconnected` issues.
+
+### Authentication
+
+With agent auth required, the first poll of an unknown agent ID enrolls the
+token it presents (trust on first use); every later call of that ID must present
+the same token (`TestPollWrongTokenIsUnauthenticated`). With an enrollment
+secret (`SOLTI_AGENT_AUTH_ENROLL_SECRET`, held by the agent service as
+`agent.WithEnrollSecret`), the first poll enrolls only the token derived for
 that ID at generation 0 (`agent.DeriveToken`, printed by `podium agent-token`),
 as a derived credential, which stores no token: any other token is an
-`ErrEnrollRefused`, an `ErrUnauthenticated` like a wrong one, so 401 /
+`ErrEnrollRefused`, an `ErrUnauthenticated` like a wrong one, so
 `Unauthenticated`, nothing stored, one failure for the limiter, and a WARN with
 the agent ID and the client IP, never the token. A known ID is checked against
 its credential: a stored token, of an agent that enrolled without the secret or
@@ -655,8 +728,9 @@ derives for its generation. With the secret set, a stored token that it derives
 at generation 0 becomes a derived credential in the transaction of the check,
 and a derived credential of another secret that presents the token of the
 current secret for its generation, as an agent re-provisioned under it does,
-moves to the current secret. Any other sync of a derived credential with no
-secret set, or of another secret than the current one, is refused as an
+moves to the current secret (`TestReprovisionedAgentMovesToTheCurrentSecret` in
+`internal/service/agent`). Any other call of a derived credential with no secret
+set, or of another secret than the current one, is refused as an
 `agent.DerivedCredentialError`, an `ErrUnauthenticated` too, with one failure
 for the limiter and a WARN with the agent ID, the client IP and the error's
 text. The text says the credential derives from another enrollment secret, or
@@ -665,18 +739,13 @@ it derives from set again; with a secret set, the token that
 `podium agent-token --generation` prints under it; and a reset of the credential
 (`POST /api/v1/agents/{id}/credential`), which issues a stored token while none
 is set and a derived one under the current secret otherwise
-(`TestChangedSecretRefusesDerivedAgentClearly`); the agent service's token
-lookup for the agent's calls fails with the same error, so podium makes no call
-to it. The agent routes that would call it answer as for their other failures:
-`GET /api/v1/agents/{id}/tasks` with 503 and an ERROR line that holds the error,
-the task detail and cancel with 409 (`errkind` classifies the error as
-`FailedPrecondition`), and the log stream with 503 and a WARN line that holds
-it. Without a secret, only the network or client certificates keep other hosts
-from enrolling new IDs (see `internal/config`, "Agent authentication" and
-"Enrollment secret"). A token over 1024 bytes (`model.AgentTokenMaxBytes`) is
-refused first, with HTTP 400 `Agent token is too long.` / gRPC
+(`TestDerivedCredentialNeedsItsSecret` in `internal/service/agent`). Without a
+secret, only the network keeps other hosts from enrolling new IDs (see
+`internal/config`, "Agent authentication" and "Enrollment secret").
+
+A token over 1024 bytes (`model.AgentTokenMaxBytes`) is refused first, with
 `InvalidArgument`, and counts as no failure; `VerifyOrEnrollToken` never enrolls
-one either, while stored credentials load whatever their length. Then each sync
+one either, while stored credentials load whatever their length. Then each call
 reserves an attempt on the pair (client IP, agent ID) before its token check
 (`verifyAgentToken`), so checks in flight count like failures; a missing or
 wrong token turns the attempt into a failure, any other outcome releases it. A
@@ -684,82 +753,67 @@ missing token is also logged at WARN with the agent ID and the ways out; with an
 enrollment secret they name `podium agent-token`, not
 `agent_auth.require=false`. Only attempts the limiter admits log, so each WARN,
 the one of a derived credential podium cannot use included, comes at most
-`auth.rate_attempts` times per `auth.rate_window` for a pair. Both transports
-share one limiter, so failures over HTTP count toward gRPC and back.
-`auth.rate_attempts` failures block that pair for `auth.rate_window`: HTTP
-answers 429, gRPC `ResourceExhausted`. There is no per-IP limit, so agents
-behind one egress IP (NAT, Kubernetes) never block each other. HTTP takes the
-client IP from `trusted_proxies`, and in raft mode from the hosts of the raft
-configuration too. gRPC takes it from the `x-forwarded-for` metadata of those
-hosts in raft mode, where a follower forwards a sync to the leader with the
-agent's address in it (`grpcClientIP`), and uses the peer address on the memory
-backend.
+`auth.rate_attempts` times per `auth.rate_window` for a pair.
+`auth.rate_attempts` failures block that pair for `auth.rate_window`, with
+`ResourceExhausted`; the other agents of its IP keep working
+(`TestPollBlocksOnlyTheFailingAgent`). There is no per-IP limit, so agents
+behind one egress IP (NAT, Kubernetes) never block each other. The client IP is
+the peer's, and in raft mode and in the database mode, from a member that
+forwarded the call, or a peer of `trusted_proxies`, the right-most entry of its
+`x-forwarded-for` metadata that the resolver does not trust (`grpcClientIP`); a
+follower forwards the agent's calls to the leader with the agent's address in
+it.
 
-A sync whose token check or upsert fails on the store is answered 503 / with the
+A call whose token check or write fails on the store is answered with the
 error's gRPC code, and logged at ERROR, but for a leadership error
 (`cluster.IsLeadershipError`): a leader that lost its leadership while it served
-the sync, or a deposed leader whose check of the leadership failed. That is a
-routing condition, as for the API's writes: it is logged at WARN, and answered
-with the leader's address when one is known, over HTTP a 503 with `X-Leader`
-(`response.StoreFailed`), over gRPC an `Unavailable` with the `x-leader` hint
-and the mark that makes `UnaryLogger` log the call at WARN too, once
-(`interceptor.HintLeader`; `TestDiscoveryAnswersLeadershipErrorsWithTheLeader`).
+the call, or a deposed leader whose check of the leadership failed. That is a
+routing condition, as for the API's writes: it is answered `Unavailable` with a
+`RetryInfo` of 2 s, the `x-leader` hint when the leader is known, and the mark
+that makes `UnaryLogger` log the call at WARN, once (`interceptor.HintLeader`).
+A store that cannot serve yet (`storage.ErrUnavailable`), as one without its
+store identity, answers `Unavailable` with a `RetryInfo` of 2 s too.
 
-### Sync rate
+### Budgets
 
-Each agent ID has a bucket of 10 syncs, refilled one per second
-(`NewSyncBuckets`; the numbers are constants, with no configuration keys). It is
-used twice, for each sync that passed the payload checks. `syncOverRate` looks
-at it before the token check, without taking from it: a sync that finds it empty
-is refused at once, whatever token it carries, so a flood of syncs for a
-throttled agent opens no transaction
-(`TestThrottledAgentIsRefusedBeforeTheTokenCheck`,
-`TestLimitedSyncWritesNothing`) and makes no failure for the failure limiter.
-`chargeSync` takes the token after the token check, before the agent is written,
-so a sync with a wrong token, no token or an invalid payload takes nothing from
-the bucket of the agent whose ID it carries
-(`TestWrongTokenDoesNotDrainTheBucket`), and the sync that enrolls an ID is
-charged one token like any other (`TestEnrollingSyncIsChargedOneToken`). The
-look can race a concurrent sync, so a sync that found a token may be refused at
-the charge, with nothing written
-(`TestSyncThatPassedThePeekMayBeRefusedAtTheCharge`); thirty concurrent syncs of
-one agent land 10 all the same (`TestSyncBurstIsLimitedPerAgent`). A sync over
-the rate is answered 429 with `Retry-After: 1` over HTTP
-(`response.TooManyRequests`) or `ResourceExhausted` over gRPC, and writes
-nothing, though the body read and the validation came first. `HTTPDiscovery` and
-`GRPCDiscovery` take the same buckets
-(`TestDiscoveryTransportsShareTheSyncBudget`), so an agent has one budget
-whichever transport it uses, and with `agent_auth.require=false` the rate still
-applies.
+Each agent ID has a budget per call, in memory: 10 polls, refilled one a second;
+20 reports, refilled one per 500 ms; 40 log uploads, refilled one per 250 ms.
+The numbers are constants, with no configuration keys. A budget is used twice
+for each call that passed the payload checks. The call first looks at it before
+the token check, without taking from it: a call that finds it empty is refused
+at once, whatever token it carries, so a flood of calls for a throttled agent
+opens no transaction and makes no failure for the failure limiter. The call
+takes from it after the token check, before anything is written, so a call with
+a wrong token, no token or an invalid payload takes nothing from the budget of
+the agent whose ID it carries. The look can race a concurrent call, so a call
+that found the budget open may be refused when it takes, with nothing written. A
+call over its budget is answered `ResourceExhausted` with a `RetryInfo` of the
+refill (`status.Throttled`, `TestAgentCallsOverTheirBudgetAreThrottled`), and
+writes nothing. With `agent_auth.require=false` the budgets still apply.
 
 Refusing before the token check shows the throttling state of an agent ID to a
-caller that has not authenticated: a wrong token for an agent whose bucket is
-empty gets 429, and one for an agent with tokens left gets 401 and takes nothing
-from the bucket. Nobody can drain a bucket that way, since only a sync that
-passed the token check takes a token. The WARN of the next paragraph can be
-caused by such a caller too: it names the agent ID, not who sent the sync.
+caller that has not authenticated: a wrong token for an agent whose budget is
+empty gets `ResourceExhausted`, and one for an agent with calls left gets
+`Unauthenticated` and takes nothing from the budget. Nobody can drain a budget
+that way, since only a call that passed the token check takes from it. The WARN
+of the next paragraph can be caused by such a caller too: it names the agent ID,
+not who sent the call.
 
 The refusal logs one WARN with the agent ID, the first time for an ID and then
-at most once a minute for it, whichever of the two steps refused; the log never
-holds a token. The access loggers record each refused call at DEBUG, one line
-each, instead of the WARN of a 4xx or the ERROR of a failed gRPC call. That is
-the level of the lines, not their number: `log.level` defaults to `info`, which
-drops those lines; at `debug` a DEBUG line is written like any other, and an
-agent that keeps syncing writes one for each refused sync
-(`TestThrottledSyncsAreLoggedAtDebug` counts them). The 429 carries
-`Retry-After` (`response.TooManyRequests`), the gRPC status carries `RetryInfo`
-(`status.Throttled`), and `Logger` and `UnaryLogger` take either for a throttle,
-whichever node wrote it, so a follower that forwards a sync logs the leader's
-refusal at DEBUG too (`TestAccessLogOfAForwardedThrottleIsDebug`,
-`TestUnaryLoggerLogsAThrottleAtDebug`). The other refusals keep their levels: a
-wrong token, and the 429 / `ResourceExhausted` of the failure limiter.
+at most once a minute for it; the log never holds a token. The access logger
+records each refused call at DEBUG, instead of the ERROR of a failed gRPC call:
+`UnaryLogger` takes a `RetryInfo` for a throttle, whichever node wrote it, so a
+follower that forwards a write logs the leader's refusal at DEBUG too
+(`TestUnaryLoggerLogsAThrottleAtDebug`). That is the level of the lines, not
+their number: `log.level` defaults to `info`, which drops those lines. The other
+refusals keep their levels: a wrong token, and the `ResourceExhausted` of the
+failure limiter.
 
-The buckets are in memory, on the node that runs the handlers: in raft mode the
-leader, where a follower forwards a sync, so the new leader counts from its own
-after a failover, and a restart clears them. A bucket that was not used for 10
-minutes is dropped, and a look at a bucket is no use of it. The handlers read
-the time from a `clock` field that the tests replace, so a refill is never
-waited for.
+The budgets live on the node that serves the call: the polls on every node, and
+on the leader for the heartbeat a follower forwards as well, the reports and the
+log uploads on the leader, where a follower forwards them. A new leader counts
+from its own after a failover, and a restart clears them. A budget that was not
+used for 10 minutes is dropped, and a look at a budget is no use of it.
 
 ## UI pages
 
@@ -789,8 +843,7 @@ either failure is logged at ERROR.
 
 ## Response pattern
 
-The API, UI and HTTP discovery handlers detect render mode via
-`httpctx.ModeFromRequest(r)`:
+The API and UI handlers detect render mode via `httpctx.ModeFromRequest(r)`:
 
 - **JSON** — returns `responder.View.Data` as JSON
 - **HTML** — renders `responder.View.Component` (templ)

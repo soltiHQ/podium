@@ -25,10 +25,10 @@ import (
 const configRequest byte = 0xF0
 
 // configAnswerVersion is the first byte of the answer to a configRequest: the
-// version of its format. Version 1 is that byte, then the digests of the five
-// groups in their order (auth, agent auth, proxies, CORS, agent TLS), 32 bytes
-// each.
-const configAnswerVersion byte = 1
+// version of its format. Version 2 is that byte, then the digests of the four
+// groups in their order (auth, agent auth, proxies, CORS), 32 bytes each;
+// version 1 had a fifth group, agent TLS.
+const configAnswerVersion byte = 2
 
 // configAnswerSize is the size of an answer of configAnswerVersion.
 const configAnswerSize = 1 + cluster.GroupCount*sha256.Size

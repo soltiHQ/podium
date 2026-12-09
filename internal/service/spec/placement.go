@@ -107,7 +107,7 @@ const (
 )
 
 // deployStep is one agent of a plan: whether Deploy targets it, whether a target
-// exists in discovery and is eligible, the runner the plan selects for it and
+// is a registered agent and is eligible, the runner the plan selects for it and
 // the action on its rollout (nil for an install).
 type deployStep struct {
 	agentID  string
@@ -392,7 +392,7 @@ func planTarget(a *model.Agent, ts *model.Spec, now time.Time, cmp *schemaCompat
 
 // blocked is the targets that stop a deploy.
 type blocked struct {
-	// missing are agents absent from discovery.
+	// missing are targets that are no registered agent.
 	missing []string
 	// unsupported are agents with no runner for the workload type or its labels.
 	unsupported []string

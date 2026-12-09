@@ -103,9 +103,9 @@ func TestWalkPanicsOnATypeNoVariableCanSet(t *testing.T) {
 // variable: Walk panics, naming the variable and both settings.
 func TestWalkPanicsOnTwoSettingsOfOneVariable(t *testing.T) {
 	type httpSection struct {
-		DiscoveryAddr string `yaml:"discovery_addr"`
+		OpsAddr string `yaml:"ops_addr"`
 	}
-	type discoverySection struct {
+	type opsSection struct {
 		Addr string `yaml:"addr"`
 	}
 	for _, tc := range []struct {
@@ -114,14 +114,14 @@ func TestWalkPanicsOnTwoSettingsOfOneVariable(t *testing.T) {
 		want []string
 	}{
 		{"derived names", &struct {
-			HTTP      httpSection      `yaml:"http"`
-			Discovery discoverySection `yaml:"http_discovery"`
-		}{}, []string{"APP_HTTP_DISCOVERY_ADDR", "http.discovery_addr", "http_discovery.addr"}},
+			HTTP httpSection `yaml:"http"`
+			Ops  opsSection  `yaml:"http_ops"`
+		}{}, []string{"APP_HTTP_OPS_ADDR", "http.ops_addr", "http_ops.addr"}},
 		// An env-only setting's key is derived from its variable.
 		{"an env-only name", &struct {
-			Discovery discoverySection `yaml:"http_discovery"`
-			Secret    string           `yaml:"-" env:"APP_HTTP_DISCOVERY_ADDR"`
-		}{}, []string{"APP_HTTP_DISCOVERY_ADDR", "http_discovery.addr", "http_discovery_addr"}},
+			Ops    opsSection `yaml:"http_ops"`
+			Secret string     `yaml:"-" env:"APP_HTTP_OPS_ADDR"`
+		}{}, []string{"APP_HTTP_OPS_ADDR", "http_ops.addr", "http_ops_addr"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			defer func() {

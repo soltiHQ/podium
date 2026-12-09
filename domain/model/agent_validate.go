@@ -8,7 +8,7 @@ import (
 	"github.com/soltiHQ/control-plane/domain"
 )
 
-// Limits for agent-supplied discovery fields.
+// Limits for the agent-supplied fields of a poll.
 const (
 	agentIDMaxBytes            = 128
 	agentNameMaxBytes          = 256
@@ -17,23 +17,23 @@ const (
 	agentMetadataValueMaxBytes = 1024
 )
 
-// Limits for the platform and capability fields of a discovery payload: os,
-// arch and platform, and the runners with their names, labels and workloads.
+// Limits for the platform and capability fields of a poll: os, arch and
+// platform, and the runners with their names, labels and workloads.
 //
-// The SDK treats a refusal, HTTP 400 or gRPC InvalidArgument, as permanent, so
-// no byte limit here that refuses is below the SDK's own. A label key there is a
-// qualified name, an optional DNS prefix of at most 253 bytes, a slash and a name
-// of at most 63; an api_version is a CRD group of at most 253 bytes, a slash and
-// a version of at most 63; both are 317 at most. Its runner names, label values
-// and kinds are 63 at most, below the limits here. The counts are another
-// matter: the SDK sets none, so the caps on runners, labels and workloads are
-// below what it lets an agent send, and an agent over them gets a 400 that the
-// SDK does not retry. A schema fingerprint is empty or the lowercase hex of a
-// sha256 digest, as the contract fixes it, and the fingerprints of all the
-// runners are at most agentFingerprintsMax distinct ones: each unknown one costs
-// discovery a lookup on every sync and stays in the catalog. os, arch and
-// platform are cut to their limit, never refused: on Linux, os is the
-// PRETTY_NAME of the host's os-release, which the SDK does not bound.
+// A refusal, gRPC InvalidArgument, refuses every poll of the agent, as nothing
+// in it changes until the agent does, so no byte limit here that refuses is
+// below the SDK's own. A label key there is a qualified name, an optional DNS
+// prefix of at most 253 bytes, a slash and a name of at most 63; an api_version
+// is a CRD group of at most 253 bytes, a slash and a version of at most 63; both
+// are 317 at most. Its runner names, label values and kinds are 63 at most,
+// below the limits here. The counts are another matter: the SDK sets none, so
+// the caps on runners, labels and workloads are below what it lets an agent
+// send, and an agent over them is refused at every poll. A schema fingerprint is
+// empty or the lowercase hex of a sha256 digest, as the contract fixes it, and
+// the fingerprints of all the runners are at most agentFingerprintsMax distinct
+// ones: each unknown one costs a lookup on every poll and stays in the catalog.
+// os, arch and platform are cut to their limit, never refused: on Linux, os is
+// the PRETTY_NAME of the host's os-release, which the SDK does not bound.
 const (
 	agentPlatformMaxBytes           = 256 // os, arch and platform are cut to this, each
 	agentRunnersMax                 = 64
@@ -96,10 +96,10 @@ func cutUTF8(s string, limit int) string {
 	return s[:limit]
 }
 
-// validateCapabilities bounds the runner inventory of a discovery payload: the
-// runners, per runner its name, labels and workloads, and the distinct schema
-// fingerprints of them all. A refusal names the field, as the SDK's SyncRequest
-// does, with the index of the runner or the workload.
+// validateCapabilities bounds the runner inventory of a poll: the runners, per
+// runner its name, labels and workloads, and the distinct schema fingerprints of
+// them all. A refusal names the field, as the poll's capabilities do, with the
+// index of the runner or the workload.
 func validateCapabilities(runners []RunnerCapability) error {
 	if len(runners) > agentRunnersMax {
 		return fmt.Errorf("%w: agent capabilities exceed %d runners", domain.ErrInvalidArgument, agentRunnersMax)

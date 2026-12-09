@@ -36,12 +36,12 @@ const (
 	// history, logs, agent-credentials and bootstrap.
 	leaderOnlyRunners = 5
 	// failoverAgents agents have their labels written through the apps, each
-	// every failoverSyncEvery: often enough together that a write reaches a
+	// every failoverWriteEvery: often enough together that a write reaches a
 	// replica soon after the takeover.
-	failoverAgents    = 9
-	failoverSyncEvery = 400 * time.Millisecond
-	// forwardedSyncs is the series of the UI writes a follower forwarded.
-	forwardedSyncs = `podium_forwarded_writes_total{server="ui"}`
+	failoverAgents     = 9
+	failoverWriteEvery = 400 * time.Millisecond
+	// forwardedWrites is the series of the UI writes a follower forwarded.
+	forwardedWrites = `podium_forwarded_writes_total{server="ui"}`
 	// workEndTolerance is how much later than the step-down's bound the
 	// leader-only work of the cut-off leader may end: the step-down cancels the
 	// work's contexts at its deadline, and the runners then return once they
@@ -217,10 +217,10 @@ func (p *dbProxy) close() {
 	p.done.Wait()
 }
 
-// syncAttempt is one write of the labels of a simulated agent: the app it was
+// labelWrite is one write of the labels of a simulated agent: the app it was
 // sent to, the sequence it carried, when it was sent and answered, and the
 // status of the answer, 0 when none came.
-type syncAttempt struct {
+type labelWrite struct {
 	via            *clusterNode
 	seq            int64
 	sent, answered time.Time
@@ -229,7 +229,7 @@ type syncAttempt struct {
 
 // agentLoad is the simulated agents of TestDatabaseFailoverUnderLoad. Each has
 // its labels written over the UI listener, one write at a time, every
-// failoverSyncEvery, through the apps in turn, as a load balancer would spread
+// failoverWriteEvery, through the apps in turn, as a load balancer would spread
 // them: its k-th write carries k as its label seq, which the store keeps, so
 // that the stored label says which of its writes landed last. The agents'
 // writes are spread over the interval.
@@ -240,14 +240,14 @@ type agentLoad struct {
 
 	mu sync.Mutex
 	// attempts are each agent's writes, in order.
-	attempts [][]syncAttempt
+	attempts [][]labelWrite
 }
 
 // startAgentLoad stores failoverAgents agents through leader and starts writing
 // their labels through nodes, until halt, or the end of the test.
 func startAgentLoad(t *testing.T, leader *clusterNode, nodes []*clusterNode) *agentLoad {
 	t.Helper()
-	l := &agentLoad{stop: make(chan struct{}), attempts: make([][]syncAttempt, failoverAgents)}
+	l := &agentLoad{stop: make(chan struct{}), attempts: make([][]labelWrite, failoverAgents)}
 	client := &http.Client{Timeout: 10 * time.Second}
 	token := bearerFor(t, leader.app, leader.cfg, "label-writer", enum.AgentsEdit)
 	var done sync.WaitGroup
@@ -267,9 +267,9 @@ func startAgentLoad(t *testing.T, leader *clusterNode, nodes []*clusterNode) *ag
 			select {
 			case <-l.stop:
 				return
-			case <-time.After(time.Duration(a) * failoverSyncEvery / failoverAgents):
+			case <-time.After(time.Duration(a) * failoverWriteEvery / failoverAgents):
 			}
-			tick := time.NewTicker(failoverSyncEvery)
+			tick := time.NewTicker(failoverWriteEvery)
 			defer tick.Stop()
 			for seq := int64(1); ; seq++ {
 				attempt := labelThrough(client, nodes[(a+int(seq))%len(nodes)], token, id, seq)
@@ -294,8 +294,8 @@ func startAgentLoad(t *testing.T, leader *clusterNode, nodes []*clusterNode) *ag
 
 // labelThrough writes the label seq of agent id, sequence seq, through via's UI
 // listener, with token.
-func labelThrough(client *http.Client, via *clusterNode, token, id string, seq int64) syncAttempt {
-	attempt := syncAttempt{via: via, seq: seq, sent: time.Now()}
+func labelThrough(client *http.Client, via *clusterNode, token, id string, seq int64) labelWrite {
+	attempt := labelWrite{via: via, seq: seq, sent: time.Now()}
 	body := fmt.Sprintf(`{"seq":"%d"}`, seq)
 	r, err := http.NewRequest(http.MethodPut, "http://"+via.cfg.HTTP.Addr+"/api/v1/agents/"+id+"/labels", strings.NewReader(body))
 	if err != nil {
@@ -315,10 +315,10 @@ func labelThrough(client *http.Client, via *clusterNode, token, id string, seq i
 }
 
 // snapshot returns a copy of every agent's writes so far.
-func (l *agentLoad) snapshot() [][]syncAttempt {
+func (l *agentLoad) snapshot() [][]labelWrite {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	out := make([][]syncAttempt, len(l.attempts))
+	out := make([][]labelWrite, len(l.attempts))
 	for a, attempts := range l.attempts {
 		out[a] = slices.Clone(attempts)
 	}
@@ -326,7 +326,7 @@ func (l *agentLoad) snapshot() [][]syncAttempt {
 }
 
 // every reports whether each agent has a write that ok holds for.
-func (l *agentLoad) every(ok func(syncAttempt) bool) bool {
+func (l *agentLoad) every(ok func(labelWrite) bool) bool {
 	for _, attempts := range l.snapshot() {
 		if !slices.ContainsFunc(attempts, ok) {
 			return false
@@ -336,7 +336,7 @@ func (l *agentLoad) every(ok func(syncAttempt) bool) bool {
 }
 
 // answeredOK reports whether at answered 204 a write sent after since.
-func answeredOK(at syncAttempt, since time.Time) bool {
+func answeredOK(at labelWrite, since time.Time) bool {
 	return at.status == http.StatusNoContent && at.sent.After(since)
 }
 
@@ -429,14 +429,14 @@ func TestDatabaseFailoverUnderLoad(t *testing.T) {
 	load := startAgentLoad(t, old, nodes)
 	waitFor(t, 10*time.Second, "every agent's writes answered 204 twice", func() bool {
 		for _, attempts := range load.snapshot() {
-			if ok := slices.DeleteFunc(attempts, func(at syncAttempt) bool { return at.status != http.StatusNoContent }); len(ok) < 2 {
+			if ok := slices.DeleteFunc(attempts, func(at labelWrite) bool { return at.status != http.StatusNoContent }); len(ok) < 2 {
 				return false
 			}
 		}
 		return true
 	})
 	for _, f := range followers {
-		if v, ok := series(scrapeOps(t, f.app.ops.Addr()), forwardedSyncs); !ok || v < 1 {
+		if v, ok := series(scrapeOps(t, f.app.ops.Addr()), forwardedWrites); !ok || v < 1 {
 			t.Fatalf("%s forwarded %v UI writes before the cut, %v; want one at least", f.id, v, ok)
 		}
 	}
@@ -500,19 +500,19 @@ func TestDatabaseFailoverUnderLoad(t *testing.T) {
 	next, rest := databaseLeader(t, survivors)
 	tookOver := time.Now()
 	via := rest[0]
-	forwardedAtTakeover, _ := series(scrapeOps(t, via.app.ops.Addr()), forwardedSyncs)
+	forwardedAtTakeover, _ := series(scrapeOps(t, via.app.ops.Addr()), forwardedWrites)
 	waitFor(t, 10*time.Second, "every agent's write sent after the takeover answered 204, one through "+via.id, func() bool {
-		sentAfter := func(at syncAttempt) bool { return answeredOK(at, tookOver) }
-		through := func(at syncAttempt) bool { return at.via == via && answeredOK(at, tookOver) }
+		sentAfter := func(at labelWrite) bool { return answeredOK(at, tookOver) }
+		through := func(at labelWrite) bool { return at.via == via && answeredOK(at, tookOver) }
 		return load.every(sentAfter) && slices.ContainsFunc(slices.Concat(load.snapshot()...), through)
 	})
 	load.halt()
-	if v, ok := series(scrapeOps(t, via.app.ops.Addr()), forwardedSyncs); !ok || v <= forwardedAtTakeover {
+	if v, ok := series(scrapeOps(t, via.app.ops.Addr()), forwardedWrites); !ok || v <= forwardedAtTakeover {
 		t.Errorf("%s forwarded %v UI writes, %v, and %v at the takeover: want more, to %s", via.id, v, ok, forwardedAtTakeover, next.id)
 	}
 
 	attempts := load.snapshot()
-	var first syncAttempt
+	var first labelWrite
 	for _, at := range slices.Concat(attempts...) {
 		if !answeredOK(at, cut) {
 			continue

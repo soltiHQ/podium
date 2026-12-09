@@ -25,11 +25,11 @@ import (
 // imports the store. The numbers and how they were taken are in the README's
 // "Performance".
 
-// listings is how many filtered listings a sub-benchmark of BenchmarkAgentSyncs
-// times, once its syncs are timed.
+// listings is how many filtered listings a sub-benchmark of BenchmarkAgentPolls
+// times, once its polls are timed.
 const listings = 20
 
-// benchBackends are the backends BenchmarkAgentSyncs compares: the SQL store on
+// benchBackends are the backends BenchmarkAgentPolls compares: the SQL store on
 // Postgres, fenced as in the database mode, and the in-memory store of the
 // memory mode.
 var benchBackends = []struct {
@@ -86,18 +86,18 @@ func fencedPostgres(b *testing.B) storage.Storage {
 	return store
 }
 
-// BenchmarkAgentSyncs measures, on each backend, with the P2a fixture of
-// storagetest at 100, 1000 and 5000 agents, the sync of an enrolled agent as
-// discovery runs it: verify its token, a write transaction that writes nothing
-// while the token matches, read the agent, then upsert it, a write transaction.
-// Discovery serves them one write transaction at a time per replica, behind the
-// store's gate, so the benchmark runs them in turn. It reports the syncs a
-// second (syncs/s), the median and the 99th percentile of one
-// (storagetest.Measure: p50-ms, p99-ms), and, once the syncs are timed, the
+// BenchmarkAgentPolls measures, on each backend, with the P2a fixture of
+// storagetest at 100, 1000 and 5000 agents, the heartbeat of an enrolled
+// agent's poll as the leader writes it: verify its token, a write transaction
+// that writes nothing while the token matches, read the agent, then write its
+// heartbeat, a write transaction. The leader serves them one write transaction
+// at a time, behind the store's gate, so the benchmark runs them in turn. It
+// reports the polls a second (polls/s), the median and the 99th percentile of
+// one (storagetest.Measure: p50-ms, p99-ms), and, once the polls are timed, the
 // median of listings filtered listings as the UI's agent search runs them,
 // through the factory's criteria, each a search for the ID of one agent, which
 // matches that agent alone, so that the listing reads every row (list-p50-ms).
-func BenchmarkAgentSyncs(b *testing.B) {
+func BenchmarkAgentPolls(b *testing.B) {
 	for _, backend := range benchBackends {
 		for _, n := range []int{100, 1000, 5000} {
 			b.Run(fmt.Sprintf("%s/%d", backend.name, n), func(b *testing.B) {
@@ -125,7 +125,7 @@ func BenchmarkAgentSyncs(b *testing.B) {
 					_, err = svc.Heartbeat(ctx, agent.HeartbeatInput{Agent: a})
 					return err
 				})
-				b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "syncs/s")
+				b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "polls/s")
 				b.ReportMetric(listingLatency(b, svc, storagetest.AgentID(n/2)), "list-p50-ms")
 			})
 		}

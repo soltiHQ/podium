@@ -86,13 +86,13 @@ vars:
   # skip in ci/golang/test.
   postgres_test_packages: ./internal/storage/sqlstore/... ./internal/cluster/database/... ./internal/handler/
   # The flags of the first invocation: CI runs its tests with the race detector.
-  # BenchmarkAgentSyncs takes its numbers through it without the race detector,
+  # BenchmarkAgentPolls takes its numbers through it without the race detector,
   # with flags of its own (internal/storage/sqlstore/README.md).
   postgres_test_flags: -race -count=1 -timeout=10m
   # The second invocation of ci/golang/test/postgres: packages whose other tests
-  # run in ci/golang/test, where internal/app is near 60 s under -race, so that
-  # only their Postgres tests run here, those whose names postgres_app_test_run
-  # matches, with the flags postgres_app_test_flags.
+  # run in ci/golang/test, so that only their Postgres tests run here, those
+  # whose names postgres_app_test_run matches, with the flags
+  # postgres_app_test_flags.
   postgres_app_test_packages: ./internal/app/ ./cmd/...
   postgres_app_test_run: '^(TestDatabase|TestTwoReplicasForwardWrites$|TestBootstrapNeedsPassword$|TestMigrateCommand$|TestDropSchemaCommand$|TestPollOnFollowerForwardsHeartbeatAndWaitsLocally$|TestFollowerForwardsReportAndUploadLogs$)'
   postgres_app_test_flags: -race -count=1 -timeout=10m

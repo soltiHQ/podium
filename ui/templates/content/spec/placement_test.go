@@ -44,7 +44,7 @@ func TestPlacementMakesUnknownInventoryAndEmptyTargetsExplicit(t *testing.T) {
 	}
 }
 
-func TestPlacementEscapesDiscoveryLabelsAndNames(t *testing.T) {
+func TestPlacementEscapesAgentLabelsAndNames(t *testing.T) {
 	html := renderPlacement(t, restv1.SpecPlacement{Targets: []restv1.PlacementTarget{{AgentName: "<script>", Exists: true, Runners: []restv1.PlacementRunner{{Name: "<script>", Labels: map[string]string{"key": "<script>"}}}}}})
 	if strings.Contains(html, "<script>") || !strings.Contains(html, "&lt;script&gt;") {
 		t.Fatal(html)

@@ -340,7 +340,7 @@ func (a *API) specDeploy(w http.ResponseWriter, r *http.Request, mode httpctx.Re
 		var unknown *spec.UnknownTargetsError
 		if errors.As(err, &unknown) {
 			a.logger.Warn().Str("spec", id).Strs("missing_agents", unknown.Agents).Msg("spec deploy rejected")
-			response.BadRequestMsg(w, r, mode, "Deployment blocked: a target agent is missing from discovery. Review the placement preview.")
+			response.BadRequestMsg(w, r, mode, "Deployment blocked: a target agent is not registered. Review the placement preview.")
 			return
 		}
 		if !errors.Is(err, storage.ErrNotFound) {

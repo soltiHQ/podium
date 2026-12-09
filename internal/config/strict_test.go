@@ -38,7 +38,7 @@ func TestUnknownKeyFailsWithPathAndLine(t *testing.T) {
 		{
 			name: "top level",
 			body: "# settings\nlisten: 1\n",
-			want: `config: %s:2: unknown key "listen" (known: agent_auth, auth, cluster, cors, events, grpc, history, http, lifecycle, log, ops, server, tls, triggers, trusted_proxies)`,
+			want: `config: %s:2: unknown key "listen" (known: agent_auth, auth, cluster, cors, events, grpc, history, http, lifecycle, log, ops, server, streams, tls, triggers, trusted_proxies)`,
 		},
 		{
 			name: "nested",
@@ -246,6 +246,7 @@ func TestEnvNamesFollowYAMLPaths(t *testing.T) {
 		"SOLTI_HTTP_READ_HEADER_TIMEOUT", "SOLTI_GRPC_ADDR", "SOLTI_CLUSTER_RAFT_TLS_CA_FILE",
 		"SOLTI_CLUSTER_DATABASE_URL", "SOLTI_CLUSTER_DATABASE_REPLICA_URL", "SOLTI_CLUSTER_DATABASE_MIGRATE",
 		"SOLTI_TRUSTED_PROXIES", "SOLTI_AGENT_AUTH_ENROLL_SECRET", "SOLTI_BOOTSTRAP_ADMIN_PASSWORD",
+		"SOLTI_STREAMS_MAX_PER_IP",
 	} {
 		if !slices.ContainsFunc(all, func(l leaf) bool { return l.env == name }) {
 			t.Errorf("no setting is read from %s", name)
@@ -291,8 +292,8 @@ func TestEnvNamesFollowYAMLPaths(t *testing.T) {
 }
 
 // No two settings share a variable: keys that hold "_" could join to one name,
-// as http.discovery_addr would with http_discovery.addr, and that one variable
-// would then set both.
+// as http.ops_addr would with http_ops.addr, and that one variable would then
+// set both.
 func TestEveryVariableCarriesOneSetting(t *testing.T) {
 	cfg := Default()
 	owner := make(map[string]string)
@@ -345,6 +346,8 @@ func TestUnknownSoltiEnv(t *testing.T) {
 		{name: "SOLTI_HTPP_ADDR", suggest: "SOLTI_HTTP_ADDR"},
 		{name: "SOLTI_CONTROL_PLANE"},
 		{name: "SOLTI_AGENT_ADVERTISE_URL"},
+		{name: "SOLTI_PODIUM"},
+		{name: "SOLTI_AGENT_TOKEN"},
 		{name: "SOLTI_CONTAINERD_ENDPOINT"},
 		{name: "SOLTI_METRICS_ADDR"},
 		{name: "SOLTI_TASK_ENV"},
@@ -474,6 +477,11 @@ func TestEverySectionValidatedAtLoad(t *testing.T) {
 	}
 	cfg := Default()
 	for _, section := range append(settings.Sections(&cfg), "trusted_proxies") {
+		// streams.max_per_ip, the section's one setting, takes any integer: 0 or
+		// less turns the cap off.
+		if section == "streams" {
+			continue
+		}
 		if !slices.ContainsFunc(rows, func(r struct{ section, env, value string }) bool { return r.section == section }) {
 			t.Errorf("no row for the %s section", section)
 		}
@@ -533,21 +541,40 @@ func TestStandaloneSettingsRefused(t *testing.T) {
 }
 
 // The settings of the removed push path fail loading: the HTTP discovery
-// listener, the sync runner, the log streams and the history collector's
-// budgets. A removed section is the unknown key, as cluster.standalone is; a
-// removed setting of a section that stays, history.collector, is the key itself.
+// listener, the sync runner, the log fan-out's buffer, the history collector's
+// budgets and the agents' PKI, podium's client side and the agents' CA. A
+// removed section is the unknown key, as cluster.standalone is; a removed
+// setting of a section that stays is the key itself.
 func TestRemovedKeyFailsLoading(t *testing.T) {
 	for _, tc := range []struct{ name, body, key string }{
 		{"http_discovery.addr", "http_discovery:\n  addr: :8082\n", "http_discovery"},
 		{"sync.tick_interval", "sync:\n  tick_interval: 2s\n", "sync"},
-		{"streams.subscriber_buffer", "streams:\n  subscriber_buffer: 64\n", "streams"},
+		{"streams.subscriber_buffer", "streams:\n  subscriber_buffer: 64\n", "streams.subscriber_buffer"},
 		{"history.collector.page_size", "history:\n  collector:\n    page_size: 256\n", "history.collector.page_size"},
+		{"tls.client.ca_file", "tls:\n  client:\n    ca_file: /etc/solti/tls/agents-ca.crt\n", "tls.client"},
+		{"tls.server.client_ca_file", "tls:\n  server:\n    client_ca_file: /etc/solti/tls/agents-ca.crt\n", "tls.server.client_ca_file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeConfig(t, tc.body)
 			_, err := load("")
 			if err == nil || !strings.Contains(err.Error(), `unknown key "`+tc.key+`"`) {
 				t.Fatalf("error = %v, want an unknown key %q", err, tc.key)
+			}
+		})
+	}
+}
+
+// The variables of the removed agents' PKI, under the tls prefix, and of the
+// removed log fan-out buffer, under the streams prefix, fail loading.
+func TestRemovedVariableFailsLoading(t *testing.T) {
+	for _, name := range []string{"SOLTI_TLS_CLIENT_CA_FILE", "SOLTI_TLS_SERVER_CLIENT_CA_FILE", "SOLTI_STREAMS_SUBSCRIBER_BUFFER"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("CONFIG_PATH", "")
+			t.Setenv("SOLTI_AUTH_JWT_SECRET", strings.Repeat("x", 32))
+			t.Setenv(name, "64")
+			_, err := load("")
+			if want := "unknown environment variable " + name; err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %v, want %q", err, want)
 			}
 		})
 	}

@@ -300,7 +300,7 @@ func TestDerivedCredentialNeedsItsSecret(t *testing.T) {
 }
 
 // An agent re-provisioned under the current secret, with the token that podium
-// agent-token prints for its generation, syncs again: its credential moves to
+// agent-token prints for its generation, polls again: its credential moves to
 // the current secret, at the same generation, in the transaction that checks
 // it, and that token works from then on. The token of the old secret no longer
 // works. A generation that resets raised above 0 is kept as well.
@@ -346,10 +346,10 @@ func TestReprovisionedAgentMovesToTheCurrentSecret(t *testing.T) {
 
 // With the secret set, a stored token that is the generation-0 token of its
 // agent ID, which an older version stored, becomes a derived credential when
-// the agent syncs with it, in the transaction that checks it: the token is no
+// the agent calls with it, in the transaction that checks it: the token is no
 // longer stored, and the agent keeps working. Another stored token stays
 // stored, and so does a derivable one while no secret is set.
-func TestStoredTokenThatDerivesBecomesDerivedAtSync(t *testing.T) {
+func TestStoredTokenThatDerivesBecomesDerivedAtTheNextCall(t *testing.T) {
 	ctx := context.Background()
 	store := inmemory.New()
 	logger := zerolog.New(io.Discard)
@@ -385,16 +385,16 @@ func TestStoredTokenThatDerivesBecomesDerivedAtSync(t *testing.T) {
 	}
 	upgraded, err := store.GetAgentCredential(ctx, "agent-1")
 	if err != nil || !upgraded.Derived() || upgraded.Generation() != 0 || hex.EncodeToString(upgraded.SecretID()) != secretIDA || upgraded.Token() != "" {
-		t.Fatalf("agent-1 after its sync: %v, want derived at 0 under %s with no token", err, secretIDA)
+		t.Fatalf("agent-1 after its call: %v, want derived at 0 under %s with no token", err, secretIDA)
 	}
 	if !upgraded.CreatedAt().Equal(created) {
 		t.Fatalf("agent-1's enrollment time moved: %v, want %v", upgraded.CreatedAt(), created)
 	}
 	if cred, err := store.GetAgentCredential(ctx, "agent-2"); err != nil || cred.Derived() || cred.Token() != "legacy-token" {
-		t.Fatalf("agent-2 after its sync: %v, want it stored with its token", err)
+		t.Fatalf("agent-2 after its call: %v, want it stored with its token", err)
 	}
 	if err := withA.VerifyOrEnrollToken(ctx, "agent-1", tokenA1); err != nil {
-		t.Fatalf("agent-1 syncing again: %v", err)
+		t.Fatalf("agent-1 calling again: %v", err)
 	}
 }
 

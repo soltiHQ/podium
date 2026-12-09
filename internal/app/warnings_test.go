@@ -138,19 +138,6 @@ func TestNewWarnsWhoCanRegisterAgents(t *testing.T) {
 	}
 }
 
-// The agents' gRPC listener asks for no client certificate, so a client CA
-// keeps no host out of enrollment: with agent auth on and no enrollment
-// secret, startup warns whatever tls.server.client_ca_file says.
-func TestOpenEnrollmentWarningIgnoresClientCertificates(t *testing.T) {
-	cfg := config.Default()
-	cfg.TLS.Server.ClientCAFile = "agents-ca.pem"
-	var logs bytes.Buffer
-	warnOpenEnrollment(zerolog.New(&logs), cfg)
-	if warnings := enrollmentWarnings(t, logs.Bytes()); len(warnings) != 1 || warnings[0]["message"] != openEnrollmentWarning {
-		t.Fatalf("enrollment warnings with a client CA: %v, want %q", warnings, openEnrollmentWarning)
-	}
-}
-
 // An enrollment secret keeps hosts without a derived token out of enrollment:
 // with agent auth on there is nothing to warn about. With agent auth off the
 // secret does nothing, and the warning says so.

@@ -21,6 +21,7 @@ import (
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/config/settings"
 	"github.com/soltiHQ/control-plane/internal/event"
+	"github.com/soltiHQ/control-plane/internal/handler"
 	"github.com/soltiHQ/control-plane/internal/server"
 	"github.com/soltiHQ/control-plane/internal/server/runner/grpcserver"
 	historyrunner "github.com/soltiHQ/control-plane/internal/server/runner/history"
@@ -41,13 +42,12 @@ const (
 )
 
 // TLSConfig groups the control-plane's TLS settings: the server identity used by
-// the HTTP and gRPC listeners, the client identity used when dialing agents, and
-// how a follower checks the leader it forwards writes to. All are opt-in — empty
-// means plaintext, and a follower that forwards over TLS, with tls.server set,
-// checks the leader with tls.client, for the leader's host.
+// the HTTP and gRPC listeners, and how a follower checks the leader it forwards
+// writes to. Both are opt-in — empty means plaintext, and a follower that
+// forwards over TLS, with tls.server set, checks the leader against the system
+// roots, for the leader's host.
 type TLSConfig struct {
 	Server  tlsconf.ServerConfig  `yaml:"server"`
-	Client  tlsconf.ClientConfig  `yaml:"client"`
 	Forward tlsconf.ForwardConfig `yaml:"forward"`
 }
 
@@ -138,8 +138,8 @@ func (c LogConfig) Validate() error {
 	return nil
 }
 
-// HistoryConfig separates durable retention from bounded collection, and
-// bounds the task logs.
+// HistoryConfig bounds the archive of finished runs and the task logs;
+// Collector sets how often the leader prunes both.
 type HistoryConfig struct {
 	Archive   history.Config       `yaml:"archive"`
 	Collector historyrunner.Config `yaml:"collector"`
@@ -148,20 +148,21 @@ type HistoryConfig struct {
 
 // Config holds the full application configuration.
 type Config struct {
-	History   HistoryConfig         `yaml:"history"`
-	HTTP      httpserver.Config     `yaml:"http"`
-	GRPC      grpcserver.Config     `yaml:"grpc"`
-	Ops       ops.Config            `yaml:"ops"`
-	Lifecycle lifecycle.Config      `yaml:"lifecycle"`
-	Triggers  htmx.Config           `yaml:"triggers"`
-	Server    server.Config         `yaml:"server"`
-	Auth      auth.Config           `yaml:"auth"`
-	CORS      middleware.CORSConfig `yaml:"cors"`
-	Cluster   cluster.Config        `yaml:"cluster"`
-	Events    event.Config          `yaml:"events"`
-	TLS       TLSConfig             `yaml:"tls"`
-	AgentAuth AgentAuthConfig       `yaml:"agent_auth"`
-	Log       LogConfig             `yaml:"log"`
+	History   HistoryConfig            `yaml:"history"`
+	HTTP      httpserver.Config        `yaml:"http"`
+	GRPC      grpcserver.Config        `yaml:"grpc"`
+	Ops       ops.Config               `yaml:"ops"`
+	Lifecycle lifecycle.Config         `yaml:"lifecycle"`
+	Triggers  htmx.Config              `yaml:"triggers"`
+	Server    server.Config            `yaml:"server"`
+	Auth      auth.Config              `yaml:"auth"`
+	CORS      middleware.CORSConfig    `yaml:"cors"`
+	Cluster   cluster.Config           `yaml:"cluster"`
+	Events    event.Config             `yaml:"events"`
+	Streams   middleware.StreamsConfig `yaml:"streams"`
+	TLS       TLSConfig                `yaml:"tls"`
+	AgentAuth AgentAuthConfig          `yaml:"agent_auth"`
+	Log       LogConfig                `yaml:"log"`
 
 	// TrustedProxies lists the reverse proxies (IP addresses or CIDR prefixes)
 	// whose X-Forwarded-For and X-Forwarded-Proto headers are believed.
@@ -189,6 +190,7 @@ func Default() Config {
 		Cluster:   cluster.DefaultConfig(),
 		Events:    event.DefaultConfig(),
 		History:   HistoryConfig{Archive: history.DefaultConfig(), Collector: historyrunner.DefaultConfig(), Logs: logs.DefaultConfig()},
+		Streams:   middleware.StreamsConfig{MaxPerIP: 10},
 		AgentAuth: AgentAuthConfig{Require: true},
 		Log:       LogConfig{Level: "info", Format: "json"},
 	}
@@ -209,6 +211,9 @@ func (c Config) validate(checkCluster func(cluster.Config) error) error {
 		return fmt.Errorf("config.ops: %w", err)
 	}
 	if err := c.Lifecycle.Validate(); err != nil {
+		return fmt.Errorf("config.lifecycle: %w", err)
+	}
+	if err := c.Lifecycle.CheckPollWait(handler.PollWait); err != nil {
 		return fmt.Errorf("config.lifecycle: %w", err)
 	}
 	if err := c.Triggers.Validate(); err != nil {
@@ -246,9 +251,6 @@ func (c Config) validate(checkCluster func(cluster.Config) error) error {
 	}
 	if err := c.TLS.Server.Validate(); err != nil {
 		return fmt.Errorf("config.tls.server: %w", err)
-	}
-	if err := c.TLS.Client.Validate(); err != nil {
-		return fmt.Errorf("config.tls.client: %w", err)
 	}
 	if err := c.TLS.Forward.Validate(); err != nil {
 		return fmt.Errorf("config.tls.forward: %w", err)

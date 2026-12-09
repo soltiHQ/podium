@@ -139,7 +139,7 @@ func TestRollout_ProtoRoundtrip(t *testing.T) {
 }
 
 // A stored credential decodes whatever the length of its token: the 1024-byte
-// cap applies when discovery enrolls a token, never when a replica replays or
+// cap applies when a poll enrolls a token, never when a replica replays or
 // restores one an older version stored.
 func TestAgentCredentialFromProtoKeepsLongTokens(t *testing.T) {
 	token := strings.Repeat("t", 4096)

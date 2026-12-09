@@ -167,7 +167,7 @@ func cloneCapabilities(c []RunnerCapability) []RunnerCapability {
 // Status returns the agent's lifecycle status.
 func (a *Agent) Status() enum.AgentStatus { return a.status }
 
-// LastSeenAt returns the timestamp of the agent's last successful sync.
+// LastSeenAt returns the timestamp of the agent's last successful poll.
 func (a *Agent) LastSeenAt() time.Time { return a.lastSeenAt }
 
 // MarkStatus transitions the agent's lifecycle status.
@@ -182,14 +182,14 @@ func (a *Agent) MarkStatus(s enum.AgentStatus) {
 // ReconnectedSince reports whether this row of the agent shows a reconnect
 // since an earlier row that had status and uptimeSeconds: the agent is active
 // after that row was not, or its uptime went down because it restarted. Only a
-// sync makes an agent active, so the first clause means it synced again.
+// poll makes an agent active, so the first clause means it polled again.
 func (a *Agent) ReconnectedSince(status enum.AgentStatus, uptimeSeconds int64) bool {
 	return (status != enum.AgentStatusActive && a.status == enum.AgentStatusActive) || a.uptimeSeconds < uptimeSeconds
 }
 
 // ChangedVisiblySince reports whether this row of the agent differs from an
-// earlier row in a field operators watch and a sync can change: status, name,
-// labels or capabilities. The sync time and the uptime move with every sync, so
+// earlier row in a field operators watch and a poll can change: status, name,
+// labels or capabilities. The poll time and the uptime move with every poll, so
 // they are no change. With no earlier row, the agent is new, which is a change.
 func (a *Agent) ChangedVisiblySince(earlier *Agent) bool {
 	return earlier == nil ||

@@ -225,7 +225,7 @@ func TestResetAfterAStoredInterludeRevivesNoGeneration(t *testing.T) {
 			t.Fatalf("reset under secret A: %+v %v, want generation %d", issued, err, step.generation)
 		}
 		if err := withA.VerifyOrEnrollToken(ctx, "agent-1", step.token); err != nil {
-			t.Fatalf("sync at generation %d: %v", step.generation, err)
+			t.Fatalf("call at generation %d: %v", step.generation, err)
 		}
 	}
 
@@ -236,7 +236,7 @@ func TestResetAfterAStoredInterludeRevivesNoGeneration(t *testing.T) {
 		t.Fatalf("reset with no secret: %+v %v, want a stored credential", stored, err)
 	}
 	if err := without.VerifyOrEnrollToken(ctx, "agent-1", stored.Token); err != nil {
-		t.Fatalf("sync with the stored token: %v", err)
+		t.Fatalf("call with the stored token: %v", err)
 	}
 
 	// The same secret is set again, and the stored credential is reset.

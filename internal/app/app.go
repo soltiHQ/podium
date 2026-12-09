@@ -156,11 +156,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		if err := bootstrapOptions(cfg).Check(); err != nil {
 			return nil, err
 		}
-		cas, err := agentCAs(cfg)
-		if err != nil {
-			return nil, err
-		}
-		shared, err := sharedSettings(cfg, cas)
+		shared, err := sharedSettings(cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -217,26 +213,21 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 
 	// TLS: the agents' gRPC listener and the UI listener serve tls.server's
 	// certificate and ask for no client certificate: an agent authenticates with
-	// its token alone. The client config for outbound calls is tls.client's with
-	// tls.forward's CA and server name over it, from a follower to the leader when
-	// it forwards a write. All opt-in (nil = plaintext).
-	serverTLS, err := cfg.TLS.Server.BuildNoClientAuth()
+	// its token alone. A follower checks the leader it forwards a write to with
+	// tls.forward. Both opt-in (nil = plaintext).
+	serverTLS, err := cfg.TLS.Server.Build()
 	if err != nil {
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
 	}
-	_, forwardTLS, err := outboundTLS(cfg)
+	forwardTLS, err := cfg.TLS.Forward.Build()
 	if err != nil {
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
 	}
 
-	// Surface the actual state of BOTH directions so an operator can't silently
-	// half-enable TLS (e.g. server on, but CP→agent still plaintext).
 	logger.Info().
 		Bool("server_tls", cfg.TLS.Server.Enabled()).
-		Bool("client_tls", cfg.TLS.Client.Enabled()).
-		Bool("client_mtls", cfg.TLS.Client.CertFile != "").
 		Bool("forward_ca", cfg.TLS.Forward.CAFile != "").
 		Str("forward_server_name", cfg.TLS.Forward.ServerName).
 		Msg("tls configuration")

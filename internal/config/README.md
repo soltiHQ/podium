@@ -5,20 +5,19 @@ single `Default()` constructor for development use:
 
 - **Config** — top-level struct of every section, each the config struct of its
   owning package under `internal/`: `history` (`service/history`,
-  `server/runner/history`), `http` and `http_discovery`
-  (`server/runner/httpserver`), `grpc` (`server/runner/grpcserver`), `ops`
-  (`server/runner/ops`), `sync` (`server/runner/sync`), `lifecycle`
+  `server/runner/history`, `service/logs`), `http` (`server/runner/httpserver`),
+  `grpc` (`server/runner/grpcserver`), `ops` (`server/runner/ops`), `lifecycle`
   (`server/runner/lifecycle`), `triggers` (`uikit/htmx`), `server`, `auth` and
   `cluster` (the packages of those names), `cors` and `streams`
   (`transport/http/middleware`), `events` (`event`), `tls`
   (`transport/tlsconf`), and `agent_auth` and `log`, defined here.
 - **Default()** — returns safe development defaults: it takes `cluster`,
   `events` and `history` from their packages' `DefaultConfig()`, and sets the
-  listeners' names and addresses, `auth.cookie_secure`, `streams`,
+  listeners' names and addresses, `auth.cookie_secure`, `streams.max_per_ip`,
   `agent_auth.require` and `log` itself. A field left at zero takes its
   package's default where the package has one, when the package reads it
-  (`withDefaults()` in `server`, `httpserver`, `grpcserver`, `lifecycle` and
-  `sync`, `WithDefaults()` in `auth`, `cors`, `event` and `history`); "Every
+  (`withDefaults()` in `server`, `httpserver`, `grpcserver` and `lifecycle`,
+  `WithDefaults()` in `auth`, `cors`, `event`, `history` and `logs`); "Every
   setting" lists the value each setting runs with.
 
 ## Adding a new sub-config
@@ -151,35 +150,38 @@ does not set logs nothing (`TestEnvOverrideOfAFileSettingIsLogged`).
 
 A `SOLTI_` variable that is not a setting is handled by where its name falls:
 
-- Under a section's prefix (`SOLTI_HTTP_`, `SOLTI_HTTP_DISCOVERY_`,
-  `SOLTI_GRPC_`, `SOLTI_OPS_`, `SOLTI_SYNC_`, `SOLTI_LIFECYCLE_`,
-  `SOLTI_TRIGGERS_`, `SOLTI_SERVER_`, `SOLTI_AUTH_`, `SOLTI_CORS_`,
-  `SOLTI_CLUSTER_`, `SOLTI_EVENTS_`, `SOLTI_STREAMS_`, `SOLTI_TLS_`,
-  `SOLTI_AGENT_AUTH_`, `SOLTI_HISTORY_`, `SOLTI_LOG_`): it is a mistyped
-  setting, and loading fails with its name and, when a setting's variable is
-  within edit distance 2, that name:
+- Under a section's prefix (`SOLTI_HTTP_`, `SOLTI_GRPC_`, `SOLTI_OPS_`,
+  `SOLTI_LIFECYCLE_`, `SOLTI_TRIGGERS_`, `SOLTI_SERVER_`, `SOLTI_AUTH_`,
+  `SOLTI_CORS_`, `SOLTI_CLUSTER_`, `SOLTI_EVENTS_`, `SOLTI_STREAMS_`,
+  `SOLTI_TLS_`, `SOLTI_AGENT_AUTH_`, `SOLTI_HISTORY_`, `SOLTI_LOG_`): it is a
+  mistyped setting, and loading fails with its name and, when a setting's
+  variable is within edit distance 2, that name:
   `unknown environment variable SOLTI_HTTP_ADRR (did you mean SOLTI_HTTP_ADDR?)`.
 - Anywhere else: it is logged once at WARN, with the closest setting's variable
-  when one is within edit distance 2, and ignored. The solti SDK and its
-  examples use `SOLTI_CONTROL_PLANE`, `SOLTI_AGENT_ADVERTISE_URL`,
+  when one is within edit distance 2, and ignored. The solti SDK's examples use
+  `SOLTI_PODIUM`, `SOLTI_AGENT_ID`, `SOLTI_AGENT_NAME`, `SOLTI_AGENT_TOKEN`,
   `SOLTI_CONTAINERD_*`, `SOLTI_METRICS_ADDR` and `SOLTI_TASK_ENV`, and an agent
   may run in the same shell as podium, so those must not stop it.
-  `SOLTI_AGENT_ADVERTISE_URL` is not under `SOLTI_AGENT_AUTH_`, so it only
-  warns. A typo in the section's own name, such as `SOLTI_HTPP_ADDR`, is under
-  no section's prefix and also only warns, with `SOLTI_HTTP_ADDR` as the
-  suggestion.
+  `SOLTI_AGENT_TOKEN` is not under `SOLTI_AGENT_AUTH_`, so it only warns. A typo
+  in the section's own name, such as `SOLTI_HTPP_ADDR`, is under no section's
+  prefix and also only warns, with `SOLTI_HTTP_ADDR` as the suggestion.
 
 The top-level setting `trusted_proxies` has no section prefix, so a mistyped
 `SOLTI_TRUSTED_PROXY` only warns.
 
 ### Validation at load
 
-`Config.Validate()` covers every section. Addresses (`http.addr`,
-`http_discovery.addr`, and `grpc.addr` on a TCP network) are non-empty and
-`host:port` with a numeric port; `ops.addr` is that too, or `""`, which turns
-the ops listener off. A negative timeout, interval, size or count fails in
-`http`, `http_discovery`, `sync`, `lifecycle`, `server` and
-`streams.subscriber_buffer`; zero keeps the setting's default. Each
+`Config.Validate()` covers every section. Addresses (`http.addr`, and
+`grpc.addr` on a TCP network) are non-empty and `host:port` with a numeric port;
+`ops.addr` is that too, or `""`, which turns the ops listener off. A negative
+timeout, interval, size or count fails in `http`, `lifecycle` and `server`; zero
+keeps the setting's default. `lifecycle.default_heartbeat` ×
+`lifecycle.inactive_multiplier`, each with its default when zero, must be 30 s
+or more: an agent's poll waits up to 25 s, and the agent polls again at once, so
+a shorter window, the poll's wait and 5 s more, would turn every waiting agent
+inactive before its next poll; the error names both settings and the heartbeat
+that would do (`TestLoadRefusesAHeartbeatShorterThanAPoll`).
+`streams.max_per_ip` takes any integer, 0 or less turning the cap off. Each
 `triggers.*_refresh` is empty (the default) or `every <n>s`, `every <n>m` or
 `every <n>ms`. The other sections keep the checks described under their own
 headings. An error names the section (`config.http`, `config.cluster`,
@@ -249,20 +251,17 @@ a failover leaves every replica serving reads (see "Database backend"). `/livez`
 stays 200 while the process serves: a restart does not mend a raft cluster
 without a leader, nor a database that is gone.
 
-The gRPC listener serves `grpc.health.v1.Health` without authentication, though
-with `tls.server.client_ca_file` set the listener itself still asks every
-client, a health checker included, for a certificate of the agents' CA: the
-overall service (`""`) and `solti.discover.v1.DiscoverService` are `SERVING`
-while `/readyz` answers 200, and `NOT_SERVING` while it does not. A `Check`
+The gRPC listener serves `grpc.health.v1.Health` without authentication: the
+overall service (`""`) is `SERVING` while `/readyz` answers 200, and
+`NOT_SERVING` while it does not; any other service name is `NotFound`. A `Check`
 reads the state anew; a client that `Watch`es sees a change within a second.
 Each `Watch` call holds a stream on the agents' listener until its client leaves
 or the gRPC listener starts to stop, and podium caps neither how many it holds
-nor for how long, as grpc-go's own health service does not: without
-`client_ca_file`, any client that reaches the listener can hold up to 256
-streams on each connection it opens (`grpc.MaxConcurrentStreams`). The access
-log records each health call at DEBUG, whatever its answer, so probes write
-nothing at the default `info` (see "Request lifecycle" in
-`internal/transport/README.md`).
+nor for how long, as grpc-go's own health service does not: any client that
+reaches the listener can hold up to 256 streams on each connection it opens
+(`grpc.MaxConcurrentStreams`). The access log records each health call at DEBUG,
+whatever its answer, so probes write nothing at the default `info` (see "Request
+lifecycle" in `internal/transport/README.md`).
 
 Tests: `TestReadinessFollowsShutdown`, `TestReadinessReasonOrder`,
 `TestLeaderReason`, `TestLeaderProbeOnRaft`, `TestOpsEndpointsNeedNoAuth`,
@@ -290,22 +289,23 @@ The first SIGINT or SIGTERM starts a graceful shutdown, in this order:
    starts to stop, so a stream that stays open does not hold the others until
    the timeout. A request still running at the timeout is cut. The gRPC listener
    stops with `GracefulStop` within the same timeout; the health `Watch` streams
-   end as it starts, so a client that holds one does not delay it
-   (`TestHealthWatchDoesNotHoldShutdown`).
-1. The rest is as before: the log hub, the proxy pool, the event hub and the
-   raft node close, or on the database backend its ping, its events transport,
-   its leadership and its pools, bounded by 30s, which is not configurable. The
-   leadership releases the lease, so that another replica takes it at its next
-   look, once the leader-only runners have stopped, which they normally have
-   within `server.shutdown_timeout`. A runner that has not stopped by then may
-   still run: the lease is not released then, and expires a lease after its last
-   renewal, which only delays another replica's takeover, and the start of its
-   leader-only runners, until then; it does not stop the stuck work (one WARN,
-   `the leader-only work has not ended`). The close of the pools waits for the
-   queries in flight, so a runner stuck in a query can outlive the lease's
-   expiry, until the 30s bound ends the process. Until then it can overlap the
-   new leader's work: its database writes stay fenced, its calls to agents are
-   not.
+   end as it starts, and the agents' polls that wait answer at once, so neither
+   delays it (`TestHealthWatchDoesNotHoldShutdown`,
+   `TestShutdownEndsWaitingPolls`).
+1. The rest is as before: the event hub, the forwarder of the agents' writes and
+   the raft node close, or on the database backend its ping, its change
+   listener, its events transport, its leadership and its pools, bounded by 30s,
+   which is not configurable. The leadership releases the lease, so that another
+   replica takes it at its next look, once the leader-only runners have stopped,
+   which they normally have within `server.shutdown_timeout`. A runner that has
+   not stopped by then may still run: the lease is not released then, and
+   expires a lease after its last renewal, which only delays another replica's
+   takeover, and the start of its leader-only runners, until then; it does not
+   stop the stuck work (one WARN, `the leader-only work has not ended`). The
+   close of the pools waits for the queries in flight, so a runner stuck in a
+   query can outlive the lease's expiry, until the 30s bound ends the process.
+   Until then it can overlap the new leader's work: its database writes stay
+   fenced.
 
 The delay is not part of `server.shutdown_timeout`, so a termination grace
 period must cover both, and the 30s of step 4. A **second** SIGINT or SIGTERM,
@@ -335,12 +335,10 @@ default or have no value, as the section on it says.
 | `history.archive.max_records` | `SOLTI_HISTORY_ARCHIVE_MAX_RECORDS` | integer | 10000 |
 | `history.archive.max_bytes` | `SOLTI_HISTORY_ARCHIVE_MAX_BYTES` | integer | 33554432 |
 | `history.collector.tick_interval` | `SOLTI_HISTORY_COLLECTOR_TICK_INTERVAL` | duration | 5s |
-| `history.collector.cycle_timeout` | `SOLTI_HISTORY_COLLECTOR_CYCLE_TIMEOUT` | duration | 8s |
-| `history.collector.max_concurrency` | `SOLTI_HISTORY_COLLECTOR_MAX_CONCURRENCY` | integer | 2 |
-| `history.collector.max_agents_per_cycle` | `SOLTI_HISTORY_COLLECTOR_MAX_AGENTS_PER_CYCLE` | integer | 100 |
-| `history.collector.page_size` | `SOLTI_HISTORY_COLLECTOR_PAGE_SIZE` | integer | 256 |
-| `history.collector.max_run_continuations` | `SOLTI_HISTORY_COLLECTOR_MAX_RUN_CONTINUATIONS` | integer | 1024 |
-| `history.collector.max_pages` | `SOLTI_HISTORY_COLLECTOR_MAX_PAGES` | integer | 4 |
+| `history.logs.retention` | `SOLTI_HISTORY_LOGS_RETENTION` | duration | 168h |
+| `history.logs.max_bytes` | `SOLTI_HISTORY_LOGS_MAX_BYTES` | integer | 67108864 |
+| `history.logs.max_run_bytes` | `SOLTI_HISTORY_LOGS_MAX_RUN_BYTES` | integer | 1048576 |
+| `history.logs.ingest_rate` | `SOLTI_HISTORY_LOGS_INGEST_RATE` | integer | 1048576 |
 | `http.read_header_timeout` | `SOLTI_HTTP_READ_HEADER_TIMEOUT` | duration | 10s |
 | `http.read_timeout` | `SOLTI_HTTP_READ_TIMEOUT` | duration | 30s |
 | `http.write_timeout` | `SOLTI_HTTP_WRITE_TIMEOUT` | duration | 30s |
@@ -348,23 +346,11 @@ default or have no value, as the section on it says.
 | `http.max_header_bytes` | `SOLTI_HTTP_MAX_HEADER_BYTES` | integer | 16384 |
 | `http.name` | `SOLTI_HTTP_NAME` | string | http |
 | `http.addr` | `SOLTI_HTTP_ADDR` | string | :8080 |
-| `http_discovery.read_header_timeout` | `SOLTI_HTTP_DISCOVERY_READ_HEADER_TIMEOUT` | duration | 10s |
-| `http_discovery.read_timeout` | `SOLTI_HTTP_DISCOVERY_READ_TIMEOUT` | duration | 30s |
-| `http_discovery.write_timeout` | `SOLTI_HTTP_DISCOVERY_WRITE_TIMEOUT` | duration | 30s |
-| `http_discovery.idle_timeout` | `SOLTI_HTTP_DISCOVERY_IDLE_TIMEOUT` | duration | 60s |
-| `http_discovery.max_header_bytes` | `SOLTI_HTTP_DISCOVERY_MAX_HEADER_BYTES` | integer | 16384 |
-| `http_discovery.name` | `SOLTI_HTTP_DISCOVERY_NAME` | string | http-discovery |
-| `http_discovery.addr` | `SOLTI_HTTP_DISCOVERY_ADDR` | string | :8082 |
-| `grpc.name` | `SOLTI_GRPC_NAME` | string | grpc-discovery |
+| `grpc.name` | `SOLTI_GRPC_NAME` | string | grpc |
 | `grpc.addr` | `SOLTI_GRPC_ADDR` | string | :50051 |
 | `grpc.network` | `SOLTI_GRPC_NETWORK` | string | tcp |
 | `ops.name` | `SOLTI_OPS_NAME` | string | ops |
 | `ops.addr` | `SOLTI_OPS_ADDR` | string | 127.0.0.1:8081 |
-| `sync.tick_interval` | `SOLTI_SYNC_TICK_INTERVAL` | duration | 10s |
-| `sync.push_timeout` | `SOLTI_SYNC_PUSH_TIMEOUT` | duration | 15s |
-| `sync.max_concurrency` | `SOLTI_SYNC_MAX_CONCURRENCY` | integer | 4 |
-| `sync.max_retries` | `SOLTI_SYNC_MAX_RETRIES` | integer | 5 |
-| `sync.name` | `SOLTI_SYNC_NAME` | string | sync |
 | `lifecycle.tick_interval` | `SOLTI_LIFECYCLE_TICK_INTERVAL` | duration | 10s |
 | `lifecycle.default_heartbeat` | `SOLTI_LIFECYCLE_DEFAULT_HEARTBEAT` | duration | 30s |
 | `lifecycle.inactive_multiplier` | `SOLTI_LIFECYCLE_INACTIVE_MULTIPLIER` | integer | 2 |
@@ -427,13 +413,8 @@ default or have no value, as the section on it says.
 | `cluster.database.migrate` | `SOLTI_CLUSTER_DATABASE_MIGRATE` | bool | true |
 | `events.coalesce` | `SOLTI_EVENTS_COALESCE` | duration | 1s |
 | `streams.max_per_ip` | `SOLTI_STREAMS_MAX_PER_IP` | integer | 10 |
-| `streams.subscriber_buffer` | `SOLTI_STREAMS_SUBSCRIBER_BUFFER` | integer | 64 |
 | `tls.server.cert_file` | `SOLTI_TLS_SERVER_CERT_FILE` | string | empty |
 | `tls.server.key_file` | `SOLTI_TLS_SERVER_KEY_FILE` | string | empty |
-| `tls.server.client_ca_file` | `SOLTI_TLS_SERVER_CLIENT_CA_FILE` | string | empty |
-| `tls.client.ca_file` | `SOLTI_TLS_CLIENT_CA_FILE` | string | empty |
-| `tls.client.cert_file` | `SOLTI_TLS_CLIENT_CERT_FILE` | string | empty |
-| `tls.client.key_file` | `SOLTI_TLS_CLIENT_KEY_FILE` | string | empty |
 | `tls.forward.ca_file` | `SOLTI_TLS_FORWARD_CA_FILE` | string | empty |
 | `tls.forward.server_name` | `SOLTI_TLS_FORWARD_SERVER_NAME` | string | empty |
 | `agent_auth.require` | `SOLTI_AGENT_AUTH_REQUIRE` | bool | true |
@@ -443,163 +424,151 @@ default or have no value, as the section on it says.
 | `trusted_proxies` | `SOLTI_TRUSTED_PROXIES` | list | empty |
 | not in a file | `SOLTI_BOOTSTRAP_ADMIN_PASSWORD` | string | no default |
 
+`streams.max_per_ip` caps the long-lived streams (events, logs) one client IP
+may hold open; 0 or less turns the cap off.
+
+The settings of the push path, which podium no longer has, are gone: the HTTP
+discovery listener, `http_discovery.*`; the sync runner, `sync.*`; the buffer of
+the log fan-out, `streams.subscriber_buffer`; the history collector's budgets,
+`history.collector.*` but `tick_interval`; and the agents' PKI,
+`tls.server.client_ca_file` and `tls.client.*`. A file that holds any of them,
+or a variable such as `SOLTI_HTTP_DISCOVERY_ADDR` or `SOLTI_TLS_CLIENT_CA_FILE`,
+fails loading (`TestRemovedKeyFailsLoading`, `TestRemovedVariableFailsLoading`).
+
 ## TLS
 
-`config.TLS` is one shared block applied to the HTTP, HTTP-discovery and gRPC
-listeners and to podium's outbound calls (mirrors the SDK's `solti-tls`); the
-ops listener is always plain HTTP, and the raft transport has TLS settings of
-its own. Both halves are opt-in: an empty `tls.server` serves plaintext, and
-with an empty `tls.client` podium dials an agent's gRPC or `http://` endpoint in
-plaintext, but an `https://` endpoint, or a leader that serves TLS, over TLS
-against the system roots.
+`config.TLS` is one shared block applied to the HTTP and gRPC listeners and to a
+follower's forwards to the leader; the ops listener is always plain HTTP, and
+the raft transport has TLS settings of its own. podium opens no connection to an
+agent, so it has no client side for agents. Both halves are opt-in: an empty
+`tls.server` serves plaintext, and with an empty `tls.forward` a follower checks
+a leader that serves TLS against the system roots.
 
-- `tls.server` (`cert_file`, `key_file`, `client_ca_file`) — the CP's serving
-  identity for the HTTP, HTTP-discovery and gRPC listeners. Setting
-  `client_ca_file` turns on **mTLS** (client cert required) on the
-  HTTP-discovery and gRPC listeners; the HTTP listener of the UI and the API
-  never asks for a client certificate, so browsers keep working.
-- `tls.client` (`ca_file`, `cert_file`, `key_file`) — the CP as a client when
-  dialing agents (proxy). `ca_file` verifies agent certs; `cert_file`/`key_file`
-  present a client cert for mTLS.
+- `tls.server` (`cert_file`, `key_file`) — the CP's serving identity for the
+  HTTP listener of the UI and the API and the agents' gRPC listener. Neither
+  asks for a client certificate: a browser logs in, and an agent authenticates
+  with its bearer token alone (see "Agent authentication").
 - `tls.forward` (`ca_file`, `server_name`) — how a follower checks the leader it
   forwards a write to, with `tls.server` set: `ca_file` verifies the leader's
-  certificate in place of `tls.client.ca_file`, and `server_name` is the name
-  the leader's certificate must carry in place of the leader's advertise host.
-  The client certificate a follower presents stays `tls.client`'s. It requires
-  `tls.server`, and `server_name` is a DNS name or an IP address.
+  certificate in place of the system roots, and `server_name` is the name the
+  leader's certificate must carry in place of the leader's advertise host. A
+  follower presents no client certificate. It requires `tls.server`, and
+  `server_name` is a DNS name or an IP address.
 
 ```yaml
 tls:
   server:
     cert_file: /etc/solti/tls/server.crt
     key_file:  /etc/solti/tls/server.key
-    client_ca_file: /etc/solti/tls/agents-ca.crt   # optional: agents need a client certificate
-  client:
-    ca_file:   /etc/solti/tls/client-ca.crt        # verifies agents' endpoints; raft: also the nodes' server certificates, without tls.forward.ca_file
-    cert_file: /etc/solti/tls/cp-client.crt        # presented when asked; raft with client_ca_file: required, of the agents' CA
-    key_file:  /etc/solti/tls/cp-client.key
   forward:                                         # optional: a follower's check of the leader
     ca_file:     /etc/solti/tls/nodes-ca.crt       # the CA of the nodes' server certificates
     server_name: podium.podium.svc                 # a name every node's server certificate carries
 ```
 
-On the memory backend, `tls.client.ca_file` only verifies the agents' endpoints.
-In a raft cluster, or the database mode, it also holds the CA of the nodes'
-server certificates unless `tls.forward.ca_file` does, and with `client_ca_file`
-set each node needs a `tls.client.cert_file` and `key_file` that chain to the
-agents' CA, or every sync that reaches a follower fails: a follower forwards to
-the leader as a client of `tls.client`, as the paragraphs below say.
+Env equivalents: `SOLTI_TLS_SERVER_CERT_FILE`, `SOLTI_TLS_FORWARD_CA_FILE`, etc.
 
-Env equivalents: `SOLTI_TLS_SERVER_CERT_FILE`, `SOLTI_TLS_CLIENT_CA_FILE`, etc.
-
-In raft mode a follower forwards the writes it gets on the HTTP and
-HTTP-discovery listeners, and the syncs it gets on the gRPC listener, to the
-leader, at the host of the leader's raft advertise address, as written, and this
-node's port of that listener (see "Cluster"); on the database backend, at the
-host of the leader's `cluster.database.advertise_addr`, likewise. With
-`tls.server` set it forwards over TLS as a client of `tls.client`, whose
-`cert_file`/`key_file` are presented when the leader asks for a client
-certificate, as the discovery listener does with `client_ca_file`. It checks the
-leader's certificate against `tls.forward.ca_file`, or `tls.client.ca_file`
-without one, or the system roots without either, and for
-`tls.forward.server_name`, or without one for the leader's advertise host as
-written: an IP SAN for `10.0.0.1:7000`, a DNS SAN for `podium-0.podium:7000`.
-Replicas whose addresses change, the pod IPs of a Deployment, share one
-certificate that names one host, such as their Service's, and set that host as
-`tls.forward.server_name`. A leader whose certificate does not verify gets no
-write: the follower answers 502 over HTTP, `leader unreachable` over gRPC, and
-logs why, at ERROR. A forward that fails to connect sent nothing, as at a
-handover, where the leader that left refuses the connection or its pod is gone
-(a connect gives up after 2 s): the follower waits up to 3 s for its view of the
-leader to move, and serves the write itself once it leads, or sends it to the
-next leader once. A write that reaches a follower while it knows no leader waits
-for one the same way. The two waits are separate: a write that met both can take
-up to about 12 s before its answer. Over HTTP a forward that was ever handed a
-connection is never sent again, and a TLS handshake that has not completed
-within 2 s answers 502 at once; over gRPC a `Sync` that the leader never
-answered, a stalled handshake included, goes to the next leader too, as it is
-safe to repeat. The raft transport has TLS settings of its own, with a CA of its
-own, see "Raft transport security".
+In raft mode a follower forwards the writes it gets on the HTTP listener, and
+the agents' reports and log uploads it gets on the gRPC listener, to the leader,
+at the host of the leader's raft advertise address, as written, and this node's
+port of that listener (see "Cluster"), and sends the heartbeat of each agent's
+poll there the same way; on the database backend, at the host of the leader's
+`cluster.database.advertise_addr`, likewise. With `tls.server` set it forwards
+over TLS, and checks the leader's certificate against `tls.forward.ca_file`, or
+the system roots without it, and for `tls.forward.server_name`, or without one
+for the leader's advertise host as written: an IP SAN for `10.0.0.1:7000`, a DNS
+SAN for `podium-0.podium:7000`. Replicas whose addresses change, the pod IPs of
+a Deployment, share one certificate that names one host, such as their
+Service's, and set that host as `tls.forward.server_name`. A leader whose
+certificate does not verify gets no write: the follower answers 502 over HTTP,
+`leader unreachable` over gRPC, and logs why, at ERROR. A forward that fails to
+connect sent nothing, as at a handover, where the leader that left refuses the
+connection or its pod is gone (a connect gives up after 2 s): the follower waits
+up to 3 s for its view of the leader to move, and serves the write itself once
+it leads, or sends it to the next leader once. A write that reaches a follower
+while it knows no leader waits for one the same way. The two waits are separate:
+a write that met both can take up to about 12 s before its answer. Over HTTP a
+forward that was ever handed a connection is never sent again, and a TLS
+handshake that has not completed within 2 s answers 502 at once; over gRPC a
+report or a log upload that the leader never answered, a stalled handshake
+included, goes to the next leader too, as it is safe to repeat. The heartbeat of
+a poll waits for no handover: without a leader it answers `Unavailable` with a
+`RetryInfo` of 2 s, and the agent polls again. The raft transport has TLS
+settings of its own, with a CA of its own, see "Raft transport security".
 
 The forwards carry logins, cookies, bearer tokens and agents' tokens, so a raft
 cluster needs `tls.server` on every node: without it a follower forwards them in
 plaintext, and each raft node logs one WARN at start,
-`raft forwarding runs plaintext`. With agent mTLS (`client_ca_file`), the
-leader's discovery listeners want a client certificate of the agents' CA from a
-follower that forwards a sync too, so each node's `tls.client.cert_file` and
-`key_file` must chain to the agents' CA: without `tls.client.cert_file` every
-sync that reaches a follower fails, 502 over HTTP and `leader unreachable` over
-gRPC, and each raft node logs one WARN at start that says so. A follower dials
-the leader directly, never through the proxy that `HTTP_PROXY` or `HTTPS_PROXY`
-names. The memory backend forwards nothing, and logs neither WARN.
+`raft forwarding runs plaintext`. A follower dials the leader directly, never
+through the proxy that `HTTP_PROXY` or `HTTPS_PROXY` names. The memory backend
+forwards nothing, and logs no such WARN.
 
 ## Agent authentication
 
-`agent_auth.require` defaults to `true`. It authenticates enrolled agents: a
-sync for an agent ID that has a token, but without that token, gets HTTP 401 /
-gRPC `Unauthenticated`, and outbound calls to the agent present that token: the
-one podium stores for it, or, for an agent enrolled with the enrollment secret,
-the one podium derives from the secret again (see "Enrollment secret" below). By
-itself it does not keep other hosts out: the first sync of an unknown agent ID
-enrolls the token it presents (trust on first use) and sets the endpoint podium
-will call. Close enrollment with an enrollment secret (see "Enrollment secret"
-below) or with client certificates (`tls.server.client_ca_file`), or keep the
-discovery listeners (`http_discovery.addr`, default `:8082`, and `grpc.addr`,
-default `:50051`) reachable only from agent networks. With neither a secret nor
-a client CA, startup logs one WARN line, with the two listen addresses:
-`agent authentication covers enrolled agents only: the first sync of an unknown agent ID enrolls it and sets the endpoint podium calls, so set SOLTI_AGENT_AUTH_ENROLL_SECRET or tls.server.client_ca_file, or keep the discovery listeners reachable only from agent networks`.
+Agents call podium's agent service, `solti.agent.v1.AgentService`, on the gRPC
+listener (`grpc.addr`, default `:50051`), with a bearer token; podium never
+calls an agent. `agent_auth.require` defaults to `true`. It authenticates
+enrolled agents: a call for an agent ID that has a token, but without that
+token, gets `Unauthenticated`. The token is checked against the one podium
+stores for the agent, or, for an agent enrolled with the enrollment secret, the
+one podium derives from the secret again (see "Enrollment secret" below). By
+itself it does not keep other hosts out: the first poll of an unknown agent ID
+enrolls the token it presents (trust on first use). Close enrollment with an
+enrollment secret (see "Enrollment secret" below), or keep the agents' gRPC
+listener reachable only from agent networks. Without a secret, startup logs one
+WARN line, with the listener's address:
+`agent authentication covers enrolled agents only: the first request of an unknown agent ID enrolls it, so set SOLTI_AGENT_AUTH_ENROLL_SECRET, or keep the agents' gRPC listener reachable only from agent networks`.
+The listener asks for no client certificate, so a certificate keeps no host out
+of enrollment.
 
 With `require: true`, a token longer than 1024 bytes is refused before it is
-compared or enrolled, after the payload and the sync rate are checked, with HTTP
-400 `Agent token is too long.` / gRPC `InvalidArgument`, and nothing is
-enrolled. The cap applies to what agents send, never to stored state: a
-credential an older version stored with a longer token still loads, so podium
-starts, but that agent's syncs are refused with 400, until its credential is
-reset (see "Resetting a credential" below). gRPC discovery caps request headers
-at 16 KiB, like the HTTP listeners.
+compared or enrolled, after the payload and the agent's budget are checked, with
+`InvalidArgument`, and nothing is enrolled. The cap applies to what agents send,
+never to stored state: a credential an older version stored with a longer token
+still loads, so podium starts, but that agent's calls are refused, until its
+credential is reset (see "Resetting a credential" below). The gRPC listener caps
+request headers at 16 KiB, like the HTTP listener.
 
-The capability fields of a sync have limits, checked with the rest of the
-payload before any token is checked or enrolled: at most 64 runners, each name
-at most 128 bytes; and per runner at most 256 labels (key at most 317 bytes,
-value at most 1024 bytes) and at most 256 workloads (`api_version` at most 317
-bytes, `kind` at most 128 bytes). A sync that breaks one is refused with HTTP
-400 / gRPC `InvalidArgument`, naming the field, as in
+The capability fields of a poll have limits, checked with the rest of the poll
+before any token is checked or enrolled: at most 64 runners, each name at most
+128 bytes; and per runner at most 256 labels (key at most 317 bytes, value at
+most 1024 bytes) and at most 256 workloads (`api_version` at most 317 bytes,
+`kind` at most 128 bytes). A poll that breaks one is refused with
+`InvalidArgument`, naming the field, as in
 `agent capabilities.runners[1].labels has a value over 1024 bytes`, and nothing
-is enrolled or stored. The SDK treats a 400 as permanent and does not retry it,
-so an agent that breaks one stays refused until it sends data within the limits.
-No byte limit that refuses is below the SDK's own: there a label key is a
-qualified name, an optional DNS prefix of at most 253 bytes, a slash and a name
-of at most 63, and an `api_version` is a CRD group of at most 253 bytes, a slash
-and a version of at most 63, so both are 317 bytes at most, and its runner
+is enrolled or stored. Nothing in it changes until the agent does, so an agent
+that breaks one stays refused at every poll until it sends data within the
+limits. No byte limit that refuses is below the SDK's own: there a label key is
+a qualified name, an optional DNS prefix of at most 253 bytes, a slash and a
+name of at most 63, and an `api_version` is a CRD group of at most 253 bytes, a
+slash and a version of at most 63, so both are 317 bytes at most, and its runner
 names, label values and kinds are 63 bytes at most. The counts are below what
 the SDK lets an agent send, since it sets no limit on how many runners, labels
 or workloads there are: an agent with more than 64 runners, or more than 256
-labels or 256 workloads in one runner, gets that 400. `os`, `arch` and
-`platform` are never refused for their length: each is cut to 256 bytes, on a
-rune boundary, and the sync lands (on Linux the SDK sends the `PRETTY_NAME` of
-the host's `/etc/os-release` as `os`, and does not bound it). The limits apply
-to what agents send, not to rows already stored. Whatever the limits, a sync is
-still bounded by the 256 KiB of its body.
+labels or 256 workloads in one runner, is refused. `os`, `arch` and `platform`
+are never refused for their length: each is cut to 256 bytes, on a rune
+boundary, and the poll lands (on Linux the SDK sends the `PRETTY_NAME` of the
+host's `/etc/os-release` as `os`, and does not bound it). The limits apply to
+what agents send, not to rows already stored. Whatever the limits, an encoded
+poll is bounded by 256 KiB, its schemas included.
 
 SDK agents send their token only over TLS unless the agent explicitly allows
 insecure token transport (`allow_insecure_token_transport()`). With
-`require: true`, a sync without a token is refused like a wrong one and logged
-at WARN with the agent ID and the three ways out: TLS, so the SDK sends its
-token; the SDK's insecure-token option; or `agent_auth.require: false`. With an
-enrollment secret set, the line names `podium agent-token` instead of
-`agent_auth.require: false`, which fails validation next to a secret. The
-discovery limiter bounds these lines to `auth.rate_attempts` per
-`auth.rate_window` for each client IP and agent ID.
+`require: true`, a call without a token is refused like a wrong one and logged
+at WARN with the agent ID and the three ways out: TLS on the agents' gRPC
+listener, so the SDK sends its token; the SDK's insecure-token option; or
+`agent_auth.require: false`. With an enrollment secret set, the line names
+`podium agent-token` instead of `agent_auth.require: false`, which fails
+validation next to a secret. The agent API's limiter bounds these lines to
+`auth.rate_attempts` per `auth.rate_window` for each client IP and agent ID.
 
 ```yaml
 agent_auth:
   require: false   # env SOLTI_AGENT_AUTH_REQUIRE=false
 ```
 
-`require: false` turns off both directions: no token is checked and none is
-sent. Startup then logs one WARN line:
-`agent authentication disabled: any host that reaches the discovery listeners can register agents`.
-The sync rate (see "Rate limiting") stays on.
+`require: false` checks no token. Startup then logs one WARN line:
+`agent authentication disabled: any host that reaches the agents' gRPC listener can register agents`.
+The agents' budgets (see "Rate limiting") stay on.
 
 ### Enrollment secret
 
@@ -610,16 +579,15 @@ one fails configuration loading with an error that names the variable and not
 the value. So does setting it while `agent_auth.require` is `false`, where it
 would close nothing.
 
-With the secret set, the first sync of an unknown agent ID enrolls only if its
+With the secret set, the first poll of an unknown agent ID enrolls only if its
 bearer token is the token of generation 0 derived for the ID: the lowercase hex
 of HMAC-SHA256 of the agent ID under the secret (64 characters). Any other
-token, a missing one included, is refused like a wrong one: HTTP 401 / gRPC
-`Unauthenticated`, nothing is enrolled, and it counts as a failure of the
-discovery limiter (see "Rate limiting"). A wrong token is also logged at WARN
-with the agent ID and the client IP, never the token, bounded by the discovery
-limiter like the WARN for a missing token. A token over 1024 bytes still gets
-the 400 above. In raft mode each replica reads its own environment: give every
-replica the same secret.
+token, a missing one included, is refused like a wrong one: `Unauthenticated`,
+nothing is enrolled, and it counts as a failure of the agent API's limiter (see
+"Rate limiting"). A wrong token is also logged at WARN with the agent ID and the
+client IP, never the token, bounded by that limiter like the WARN for a missing
+token. A token over 1024 bytes still gets the `InvalidArgument` above. In raft
+mode each replica reads its own environment: give every replica the same secret.
 
 The secret is the root of every credential enrolled under it. Such an agent gets
 a derived credential, which stores no token: only its generation and an ID of
@@ -629,16 +597,16 @@ byte, which the message of every token after generation 0 holds, so the ID is
 part of no agent's token. It tells two secrets apart and no token follows from
 it, though, like any token, it would confirm a guess of a weak secret offline.
 Podium derives the token again from the secret, the agent ID and the generation
-to check each sync and to call the agent, so with the secret set no file in a
-raft node's data directory holds the token of an agent enrolled under it, after
-a snapshot too (`TestDerivedCredentialStoresNoToken`, in `internal/raft`). An
-agent that enrolls without the secret gets a stored credential, which holds the
-token it chose, and every credential an older version enrolled is a stored one
-too, as it stored every token, one derived from a secret included. A stored
-token is compared as it always was, whether a secret is set or not. A stored
-token that is the generation-0 token of its agent ID under the current secret,
-as `podium agent-token` printed it for agents provisioned before this version,
-becomes a derived credential: at the agent's next sync, in the transaction that
+to check each call of the agent, so with the secret set no file in a raft node's
+data directory holds the token of an agent enrolled under it, after a snapshot
+too (`TestDerivedCredentialStoresNoToken`, in `internal/raft`). An agent that
+enrolls without the secret gets a stored credential, which holds the token it
+chose, and every credential an older version enrolled is a stored one too, as it
+stored every token, one derived from a secret included. A stored token is
+compared as it always was, whether a secret is set or not. A stored token that
+is the generation-0 token of its agent ID under the current secret, as
+`podium agent-token` printed it for agents provisioned before this version,
+becomes a derived credential: at the agent's next call, in the transaction that
 checks it, and at each start of a memory node and each leadership term of a raft
 node, for every such credential (`TestSweepCredentials`, in
 `internal/service/agent`; `TestLegacyRowsConvertedAtStart`, in `internal/app`,
@@ -663,18 +631,16 @@ ones; a copy of a database file copies its freed pages too, which may still hold
 some of those bytes.
 
 Changing or removing the secret locks out every agent whose credential derives
-from it: each sync it makes with the token it has is refused like a wrong token,
-and logged at WARN, bounded by the discovery limiter, with its agent ID, its
+from it: each call it makes with the token it has is refused like a wrong token,
+and logged at WARN, bounded by the agent API's limiter, with its agent ID, its
 client IP and
 `agent <id> holds a credential derived from another enrollment secret than the current one: give it the token that podium agent-token --generation <g> <id> prints with the current secret, set the secret it derives from again, or reset its credential (POST /api/v1/agents/<id>/credential), which issues a token derived under the current secret`
 (`agent <id> holds a credential derived from an enrollment secret, and no enrollment secret is set: set that secret again, or reset its credential (POST /api/v1/agents/<id>/credential), which issues a stored token`
-without a secret). Podium makes no call to it either: its token lookup fails
-with the same text, which a rollout to it records in its error
-(`TestChangedSecretRefusesDerivedAgentClearly`, in `internal/handler`;
-`TestOutboundUsesDerivedToken`, in `internal/server/runner/sync`). Agents with a
-stored token are not affected: their token keeps working, so a token a former
-secret derived, which an older version stored, can still be derived by whoever
-holds that former secret. To re-provision the fleet under a new secret:
+without a secret) (`TestDerivedCredentialNeedsItsSecret`, in
+`internal/service/agent`). Agents with a stored token are not affected: their
+token keeps working, so a token a former secret derived, which an older version
+stored, can still be derived by whoever holds that former secret. To
+re-provision the fleet under a new secret:
 
 1. Set the new secret on every node and restart them; in raft mode every node
    needs the same secret (see "Settings every replica must share").
@@ -689,9 +655,8 @@ holds that former secret. To re-provision the fleet under a new secret:
    podium agent-token --generation 0 agent-1   # the generation the WARN names
    ```
 
-1. The agent's next sync with that token moves its credential to the new secret,
-   at the same generation, and podium calls it again
-   (`TestReprovisionedAgentMovesToTheCurrentSecret`, in
+1. The agent's next poll with that token moves its credential to the new secret,
+   at the same generation (`TestReprovisionedAgentMovesToTheCurrentSecret`, in
    `internal/service/agent`).
 
 Resetting the agent's credential (see "Resetting a credential" below) is the
@@ -718,27 +683,26 @@ podium agent-token agent-1                   # prints the token and a newline
 ```
 
 In the agent, pass it to the SDK with `with_token(Token::new(token)?)`, or load
-it with `Token::from_env(...)`. Podium then presents the same token on its calls
-to that agent. The SDK still sends it over TLS only, unless the agent opts in
-with `allow_insecure_token_transport()`. Agents never see the secret, only their
-own token: a leaked token lets nobody enroll another ID.
+it with `Token::from_env(...)`. The SDK sends it over TLS only, unless the agent
+opts in with `allow_insecure_token_transport()`. Agents never see the secret,
+only their own token: a leaked token lets nobody enroll another ID.
 
 An agent with a stored token, which it chose or which an older version stored,
 is checked against that token, so re-provisioning it with a token derived from
-the current secret locks it out: every sync it makes gets 401. That includes an
-agent that lifecycle deleted: deletion drops the agent row but keeps its
-credential, so the ID stays enrolled. Instead, keep the agent's existing token,
-or reset its credential (see "Resetting a credential" below), which with the
-secret set replaces the stored token by a derived credential and gives the token
-to hand to the agent. For an agent enrolled under the current secret,
-`podium agent-token` with the agent's generation prints the token it already
-has.
+the current secret locks it out: every call it makes gets `Unauthenticated`.
+That includes an agent that lifecycle deleted: deletion drops the agent row but
+keeps its credential, so the ID stays enrolled. Instead, keep the agent's
+existing token, or reset its credential (see "Resetting a credential" below),
+which with the secret set replaces the stored token by a derived credential and
+gives the token to hand to the agent. For an agent enrolled under the current
+secret, `podium agent-token` with the agent's generation prints the token it
+already has.
 
 `podium agent-token [--generation N] <agent-id>` must come first among the
 arguments. It prints the token of the ID at generation `N`, 0 by default, the
 token the ID enrolls with; `--generation=N` works too, with `N` a whole number
-from 0 to 4294967295, and comes before the ID. It checks the ID like discovery
-does (1 to 128 bytes of `[A-Za-z0-9._-]`) and reads the secret from the
+from 0 to 4294967295, and comes before the ID. It checks the ID like the agent
+API does (1 to 128 bytes of `[A-Za-z0-9._-]`) and reads the secret from the
 environment only. It never prints the secret, and exits non-zero with one short
 line when the secret is missing or shorter than 32 bytes, the ID is invalid, or
 `--generation` has no value or one that is no such number. It needs no
@@ -782,19 +746,17 @@ and moves a stored credential to a derived one.
   bytes as 64 hex digits (`TestResetWithoutSecretIssuesRandomToken`, in
   `internal/handler`). The answer has no `generation`, and nothing derives that
   token again.
-- The old token stops working at the commit, in both directions: a sync with it
-  gets 401 / `Unauthenticated`, and podium's calls to the agent carry the new
-  token (`TestResetCredentialRevokesBothDirections`). The agent has to be given
-  the new token: until it is, podium refuses its syncs, and the calls podium
-  makes to it carry a token that it does not hold. The node that served the
-  reset also closes its pooled gRPC connection to the agent.
+- The old token stops working at the commit: a call with it gets
+  `Unauthenticated` (`TestResetCredentialRevokesTheOldToken`, in
+  `internal/handler`). The agent has to be given the new token: until it is,
+  podium refuses its polls, reports and log uploads.
 - No response, event or log other than the answer holds the token: not the event
   the reset records (`agent_credential_reset`, with the actor and the agent ID),
   no log line, and no later read. A reset without a secret also keeps its random
   token in podium's state, as every stored token is kept; a derived credential
   holds no token.
-- With `agent_auth.require: false` no token is checked or presented, so there is
-  no credential to reset: the answer is 409 and nothing changes. An ID with no
+- With `agent_auth.require: false` no token is checked, so there is no
+  credential to reset: the answer is 409 and nothing changes. An ID with no
   credential gets 404; it needs no agent row. A derived credential that has
   reached generation 4294967295 gets 409, since the next generation would wrap
   around to 0, the token its agent ID enrolls with.
@@ -802,11 +764,11 @@ and moves a stored credential to a derived one.
   write (`TestResetThroughFollowerForwards`, in `internal/app`).
 
 `DELETE /api/v1/agents/{id}` (`agents:delete`) removes the agent's row, if it
-has one, and every rollout of the ID, so it also drops the rollouts that
-lifecycle deletion leaves, and keeps its credential, as lifecycle deletion keeps
-it: an agent that still runs registers again at its next sync with that
-credential. To keep it out, reset its credential first, so that its old token is
-refused, and delete it after (see "Lifecycle runner" in
+has one, every rollout of the ID and every task it reported, so it also drops
+the rollouts that lifecycle deletion leaves, and keeps its credential, as
+lifecycle deletion keeps it: an agent that still runs registers again at its
+next poll with that credential. To keep it out, reset its credential first, so
+that its old token is refused, and delete it after (see "Lifecycle runner" in
 `internal/server/README.md`).
 
 ## Client IPs and trusted proxies
@@ -855,10 +817,10 @@ not pass a client's header through: such a client would reach the leader from
 the host's address and pick its own IP. See "Forwarding and trusted hosts" in
 `internal/raft/README.md`.
 
-gRPC discovery reads the client IP from the `x-forwarded-for` metadata of a
+The agent API reads the client IP from the `x-forwarded-for` metadata of a
 trusted host only in raft mode and on the database backend, where a follower
-sets it when it forwards a sync. On the memory backend it ignores this setting
-and always uses the peer address.
+sets it when it forwards an agent's call. On the memory backend it ignores this
+setting and always uses the peer address.
 
 ## Browser sessions
 
@@ -918,8 +880,8 @@ whose `Origin` does not match `Host`. GET, HEAD and OPTIONS always pass, as do
 clients that send neither header (scripts, agents). Behind a proxy that rewrites
 `Host`, such old browsers are refused. The check runs before any route, so a
 refusal gets no request ID or access-log line; it is logged at WARN with the
-method, path, `Sec-Fetch-Site` and `Origin`. The discovery listener has no such
-check.
+method, path, `Sec-Fetch-Site` and `Origin`. The agents' gRPC listener has no
+such check.
 
 `cors.allow_origins` is empty by default: no other origin gets CORS access.
 
@@ -943,15 +905,15 @@ so a client of another origin can read a placement's `ETag` and send it back as
 
 `auth.rate_attempts` (default 5) and `auth.rate_window` (default 1m; env
 `SOLTI_AUTH_RATE_ATTEMPTS`, `SOLTI_AUTH_RATE_WINDOW`) configure both failure
-limiters, one for login and one shared by HTTP and gRPC discovery:
-`rate_attempts` failures, each within `rate_window` of the previous one, block a
-key for `rate_window`. Each limiter keeps at most 100 000 keys in memory; past
-that, the least recently updated key is evicted.
+limiters, one for login and one for the agent API: `rate_attempts` failures,
+each within `rate_window` of the previous one, block a key for `rate_window`.
+Each limiter keeps at most 100 000 keys in memory; past that, the least recently
+updated key is evicted.
 
 | Surface | Counted per | Counts | Blocked answer |
 | -- | -- | -- | -- |
 | Login (`POST /login`) | account and client IP; a known device by itself | failed logins and logins in flight; a success resets the account, or the device | 429 |
-| HTTP and gRPC discovery | client IP + agent ID, shared | agent token failures and token checks in flight | 429 / `ResourceExhausted` |
+| The agent API | client IP + agent ID | agent token failures and token checks in flight | `ResourceExhausted` |
 
 Every attempt reserves a slot on its keys before its check (password or agent
 token), so a burst of parallel attempts gets at most `rate_attempts` checks per
@@ -979,53 +941,56 @@ restart clears them. Behind a reverse proxy, list the proxy in
 The main UI and API listener has no limit on failed authentication: its tokens
 and session IDs cannot be guessed, and passwords go through the login limiter.
 
-### Sync rate
+### Agent budgets
 
-Besides the failure limiter, each agent ID has a bucket of syncs on HTTP and
-gRPC discovery. It holds 10, every sync takes one, and one comes back every
-second. These are constants; there are no configuration keys. A sync that finds
-the bucket empty is answered HTTP 429 with `Retry-After: 1` / gRPC
-`ResourceExhausted`, and writes nothing. The SDK treats both as retryable.
+Besides the failure limiter, each agent ID has a budget per call of the agent
+service: 10 polls, one back every second; 20 reports, one back every 500 ms; 40
+log uploads, one back every 250 ms. These are constants; there are no
+configuration keys. A call that finds its budget empty is answered
+`ResourceExhausted` with a `RetryInfo` of the refill, and writes nothing. The
+SDK waits that long before its next call of the kind.
 
-The bucket is used twice. Once the payload is validated, and before the token is
-checked, a sync looks at its agent's bucket without taking from it, and a sync
-that finds it empty is refused at once, whatever token it carries: it opens no
+The budget is used twice. Once the call is validated, and before the token is
+checked, it looks at its agent's budget without taking from it, and a call that
+finds it empty is refused at once, whatever token it carries: it opens no
 transaction in the store and counts as no failure for the failure limiter. Then
-the token is checked, and only after that is a token taken, before the agent is
-written. So a sync with a wrong token, no token, or a payload that breaks a
-limit takes nothing from the bucket of the agent whose ID it carries, and the
-failure limiter counts the token failures. The look can race a concurrent sync,
-so a sync that found a token may find none when it is charged, and is refused
-then, having checked its token. The sync that enrolls an agent ID is charged one
-token, like any other. A refused sync still costs its body read and its
-validation. HTTP and gRPC share the buckets, so an agent has one budget
-whichever transport it uses. With `agent_auth.require: false` there is no token
-check, and the rate still applies.
+the token is checked, and only after that is the call taken from the budget,
+before anything is written. So a call with a wrong token, no token, or a payload
+that breaks a limit takes nothing from the budget of the agent whose ID it
+carries, and the failure limiter counts the token failures. The look can race a
+concurrent call, so a call that found the budget open may be refused when it is
+charged, having checked its token. The poll that enrolls an agent ID is charged
+like any other. With `agent_auth.require: false` there is no token check, and
+the budgets still apply.
 
 Refusing before the token check shows the throttling state of an agent ID to a
-caller that has not authenticated: a wrong token for an agent whose bucket is
-empty gets 429, where a wrong token for an agent that has tokens left gets 401.
-Nobody can drain a bucket that way, since only a sync that passed the token
-check takes a token; what the 429 tells is that the agent ID has synced too
-often just now. The WARN about a refusal can likewise be caused by a caller that
-has not authenticated: it names the agent ID, not who sent the sync.
+caller that has not authenticated: a wrong token for an agent whose budget is
+empty gets `ResourceExhausted`, where a wrong token for an agent that has calls
+left gets `Unauthenticated`. Nobody can drain a budget that way, since only a
+call that passed the token check takes from it; what the refusal tells is that
+the agent ID has called too often just now. The WARN about a refusal can
+likewise be caused by a caller that has not authenticated: it names the agent
+ID, not who sent the call.
 
-The buckets live in memory on the node that runs the discovery handlers. In raft
-mode that is the leader, where followers forward the syncs they get. A restart
-clears them, and after a failover the new leader counts from its own buckets,
-which hold nothing for the syncs the former leader served. A bucket that was not
-used for 10 minutes is dropped, so memory follows the agents that sync. The
-first refused sync of an agent ID logs a WARN with the agent ID, and then at
-most one more a minute for that ID. The access loggers record each refused sync
-at DEBUG, one line for each, in place of the WARN of an HTTP 4xx or the ERROR of
-a failed gRPC call. That is the level of the line and not the number of lines:
-`log.level` defaults to `info`, which drops those lines, and at `debug` a DEBUG
-line is written like any other, so an agent that keeps syncing writes one for
-each refused sync. The HTTP 429 carries `Retry-After` and the gRPC status
-carries `RetryInfo`, and the loggers take those for a throttle. A follower that
-proxies or forwards a leader's refusal logs it at DEBUG too. A sync that fails
-in another way keeps its level: a wrong token (WARN over HTTP, ERROR over gRPC)
-and the 429 / `ResourceExhausted` of the failure limiter.
+The budgets live in memory on the node that serves the call: the polls on every
+node, and on the leader for the heartbeat a follower forwards as well, the
+reports and the log uploads on the leader, where followers forward them. A
+restart clears them, and after a failover the new leader counts from its own. A
+budget that was not used for 10 minutes is dropped, so memory follows the agents
+that call. The first refused call of an agent ID logs a WARN with the agent ID,
+and then at most one more a minute for that ID. The access logger records each
+refused call at DEBUG, one line for each, in place of the ERROR of a failed gRPC
+call. That is the level of the line and not the number of lines: `log.level`
+defaults to `info`, which drops those lines. The gRPC status carries
+`RetryInfo`, and the logger takes that for a throttle, so a follower that
+forwards a leader's refusal logs it at DEBUG too. A call that fails in another
+way keeps its level: a wrong token, and the `ResourceExhausted` of the failure
+limiter.
+
+The leader also bounds the task log bytes it takes in,
+`history.logs.ingest_rate` a second with a burst of one second's worth: an
+upload over it is `ResourceExhausted`, with the `RetryInfo` of when its bytes
+fit (see "Observed run history").
 
 ## First administrator
 
@@ -1123,8 +1088,8 @@ may paste a URL into the wrong key.
 - Each pool names itself to the server by `application_name`, which replaces a
   URL's own: `podium` for the primary's, `podium-replica`, `podium-lease` for
   the lease's one connection, `podium-events` for the events listener,
-  `podium-migrate` for `podium migrate`, and `podium-drop-schema` for
-  `podium drop-schema`.
+  `podium-changes` for the change listener, `podium-migrate` for
+  `podium migrate`, and `podium-drop-schema` for `podium drop-schema`.
 - `max_open_conns` caps the primary's pool and the replica's, which keep as many
   connections idle; the lease has a pool of one connection of its own, so that
   writers never starve it.
@@ -1132,8 +1097,8 @@ may paste a URL into the wrong key.
   IPv6 host in brackets (a bracketed IPv4 host is accepted too, and the
   forwarding strips its brackets), with a host the other replicas can dial, not
   `0.0.0.0` or `::`, and a port number, 0 to 65535, which goes unused: every
-  replica serves `http.addr`, `http_discovery.addr` and `grpc.addr` on the same
-  ports, which the forwarding needs, as in raft (see "Cluster").
+  replica serves `http.addr` and `grpc.addr` on the same ports, which the
+  forwarding needs, as in raft (see "Cluster").
 - `migrate: true` migrates the schema at start, under a database lock, so that
   replicas that start together migrate once. `migrate: false` makes a replica
   refuse a schema older than its own, saying to run `podium migrate`, for
@@ -1189,18 +1154,20 @@ replica must share work as in raft, over the replicas the registry lists
   control, encryption and backups are yours. podium needs no extension and no
   superuser.
 - **Connections.** A replica holds at most `max_open_conns` connections to the
-  primary, plus the lease's one and the events listener's one, and at most
-  `max_open_conns` to the replica endpoint: 12 and 10 with the default, per
-  replica. `podium migrate` and `podium drop-schema` take one each. Add them up
-  over the replicas, and over the extra pod of a rolling update, against the
-  server's `max_connections` and its other clients', and size `max_open_conns`
-  down instead of past it: a replica that finds none free makes its request wait
-  for one (`podium_database_pool_wait_count_total`), and a server at its limit
-  refuses new connections. A pooler between podium and Postgres must hand out a
-  direct or session-mode connection: the events' `LISTEN` does not work through
-  a transaction-mode pool, such as PgBouncer's, which hands the connection to
-  another client between statements: no notification arrives, and every replica
-  then sees the others' events only at its read every 5 s (see "Events" in
+  primary, plus the lease's one, the events listener's one and the change
+  listener's one, and at most `max_open_conns` to the replica endpoint: 13 and
+  10 with the default, per replica. `podium migrate` and `podium drop-schema`
+  take one each. Add them up over the replicas, and over the extra pod of a
+  rolling update, against the server's `max_connections` and its other clients',
+  and size `max_open_conns` down instead of past it: a replica that finds none
+  free makes its request wait for one (`podium_database_pool_wait_count_total`),
+  and a server at its limit refuses new connections. A pooler between podium and
+  Postgres must hand out a direct or session-mode connection: the `LISTEN` of
+  the events and of the changes does not work through a transaction-mode pool,
+  such as PgBouncer's, which hands the connection to another client between
+  statements: no notification arrives, every replica then sees the others'
+  events only at its read every 5 s, and the agents' polls and the task log
+  streams wake only at their own reads every 5 s (see "Events" and "Changes" in
   `internal/cluster/database/README.md`). Two more things break through such a
   pooler: pgx's statement cache, which uses prepared statements that PgBouncer
   before 1.21 rejects, and the lease connection's session-level
@@ -1273,13 +1240,15 @@ replica must share work as in raft, over the replicas the registry lists
   the drop commits can leave the schema dropped with exit 1: run it again, which
   finds no schema and exits 0. The chart runs it as a `post-delete` hook at
   `helm uninstall`, under a flag.
-- **Rate limits are per replica.** The login and sync limiters live in the
-  memory of one process: logins and agent syncs are forwarded to the leader, so
-  the leader's count decides them, the stream limiter counts on the replica that
-  holds the stream, and nothing is shared through the database. A failover, like
-  a restart, starts the new leader's limiters empty, so a lockout ends, and an
-  agent's sync bucket refills. A deployment that must hold one limit across
-  replicas needs it in front of podium.
+- **Rate limits are per replica.** The login limiter, the agent API's limiter
+  and the agents' budgets live in the memory of one process: logins and agents'
+  writes are forwarded to the leader, so the leader's count decides them, a
+  poll's budget counts on the replica that holds the poll, and on the leader for
+  its heartbeat, the stream limiter counts on the replica that holds the stream,
+  and nothing is shared through the database. A failover, like a restart, starts
+  the new leader's limiters empty, so a lockout ends, and an agent's budgets
+  refill. A deployment that must hold one limit across replicas needs it in
+  front of podium.
 - **`auth.rotate_refresh` and routing.** With rotation on, a refresh is a write:
   a replica that does not lead answers 503 with `X-Leader` where it knows the
   leader. Route browsers by `/leaderz` (200 on the lease holder only), or leave
@@ -1295,8 +1264,8 @@ replica must share work as in raft, over the replicas the registry lists
 - **The agent search is linear.** The UI's agent search reads and decodes every
   agent, so its cost grows with the fleet: about 25 µs an agent on the
   benchmark's server, 24 ms at 1000 agents and 136 ms at 5000, against well
-  under a millisecond in memory. A sync costs the same at every size. The
-  numbers and their conditions are in "Performance" in
+  under a millisecond in memory. A poll's heartbeat costs the same at every
+  size. The numbers and their conditions are in "Performance" in
   `internal/storage/sqlstore/README.md`.
 
 ## Cluster
@@ -1370,29 +1339,33 @@ entries. A follower that is further behind than that catches up from a snapshot
 of the whole state, not from log entries. The defaults are hashicorp/raft's:
 `120s`, 8192 and 10240. Zero keeps the default; a negative value fails
 configuration loading, and so does an interval under 5 ms, the least that
-hashicorp/raft accepts, which has no other limit on the three settings. They are
-hashicorp/raft's own logs, of its elections, snapshots and transport, go through
-podium's logger like any other line, at their own INFO, WARN and ERROR levels,
-with `profile=raft` and `component` (`raft`, `snapshot` or `raft-net`); its
-TRACE and DEBUG lines are DEBUG lines, written at `log.level: debug` and dropped
-above it, and it writes nothing to stderr. See `internal/raft/README.md`.
+hashicorp/raft accepts, which has no other limit on the three settings. A node
+also takes a snapshot once the task log records it applied since its last one
+exceed `history.logs.max_bytes`, which bounds what a restart replays, not the
+disk: see "Log compaction" in `internal/raft/README.md` for the size of
+`data_dir`. hashicorp/raft's own logs, of its elections, snapshots and
+transport, go through podium's logger like any other line, at their own INFO,
+WARN and ERROR levels, with `profile=raft` and `component` (`raft`, `snapshot`
+or `raft-net`); its TRACE and DEBUG lines are DEBUG lines, written at
+`log.level: debug` and dropped above it, and it writes nothing to stderr. See
+`internal/raft/README.md`.
 
 Each `discovery.peers` entry is `id=host:port`: a node's `node_id` and the
 address its peers dial. A bare `host:port` names the node by its address. Spaces
 around an entry, its ID and its address are trimmed. List every node, this one
 included: a one-node cluster lists itself.
 
-Every node must serve `http.addr`, `http_discovery.addr` and `grpc.addr` on the
-same ports as the others (the same-port assumption): a follower knows the leader
-by its raft address only, so it forwards a write, or a gRPC discovery sync, to
-the host of the leader's raft advertise address with its own port of the
-listener the request came in on, and names that address in the HTTP `X-Leader`
-and the gRPC `x-leader` hints. Nothing checks the assumption: on a node whose
-port differs, forwards go to a port the leader does not serve, and fail (HTTP
-502, gRPC `Unavailable`), or reach another node that shares the leader's host. A
-write, or a gRPC call, is forwarded once at most, so it never goes round nodes:
-a follower that gets one another node forwarded answers HTTP 503 or gRPC
-`Unavailable`, with the hint.
+Every node must serve `http.addr` and `grpc.addr` on the same ports as the
+others (the same-port assumption): a follower knows the leader by its raft
+address only, so it forwards a write, or an agent's report, log upload or poll
+heartbeat, to the host of the leader's raft advertise address with its own port
+of the listener the request came in on, and names that address in the HTTP
+`X-Leader` and the gRPC `x-leader` hints. Nothing checks the assumption: on a
+node whose port differs, forwards go to a port the leader does not serve, and
+fail (HTTP 502, gRPC `Unavailable`), or reach another node that shares the
+leader's host. A write, or a gRPC call, is forwarded once at most, so it never
+goes round nodes: a follower that gets one another node forwarded answers HTTP
+503 or gRPC `Unavailable`, with the hint.
 
 Configuration loading fails, and nothing in `data_dir` is opened, when:
 
@@ -1459,15 +1432,10 @@ replica of the database backend, as a request may reach any of them:
   and cookies are marked otherwise;
 - `agent_auth.require` and `agent_auth.enroll_secret` (env
   `SOLTI_AGENT_AUTH_ENROLL_SECRET` only): the nodes authenticate and enroll
-  agents otherwise, derive other tokens, and send agents tokens or not;
+  agents otherwise, and derive other tokens;
 - `trusted_proxies`: a proxy one node trusts is a client on another, and the
   limiters key its clients otherwise;
-- `cors.*`: a browser origin one node allows, another refuses;
-- `tls.server.client_ca_file`, which turns agent mTLS on for the discovery
-  listeners: a node without it accepts agents that present no certificate, and a
-  node with another CA refuses agents the others accept. What must match is
-  whether it is set, and the certificates of the bundle, not its path, which may
-  differ from node to node.
+- `cors.*`: a browser origin one node allows, another refuses.
 
 Every raft node digests them, group by group, and its `config-check` runner
 compares the digests with its leader's at each change of leader; a replica of
@@ -1477,18 +1445,15 @@ lines, its `node_id` the replica's random ID
 (`TestDatabaseReplicaSettingsChecked`). A node whose settings differ logs one
 ERROR per leader,
 `configuration check: this node's configuration differs from the leader's in settings that every replica must share`,
-naming the groups that differ (`auth`, `agent auth`, `proxies`, `CORS`,
-`agent TLS`) and never a value; a drifted leader is reported by each of its
-followers. `GET /api/v1/cluster` shows each node's fingerprint of these settings
-as `config_fingerprint`: nodes whose fingerprints differ do not share them.
+naming the groups that differ (`auth`, `agent auth`, `proxies`, `CORS`) and
+never a value; a drifted leader is reported by each of its followers.
+`GET /api/v1/cluster` shows each node's fingerprint of these settings as
+`config_fingerprint`: nodes whose fingerprints differ do not share them.
 Settings that apply alike count alike: `trusted_proxies` and
 `cors.allow_origins` in any order, a proxy as an IP or its /32, a CORS list left
-empty or set to the defaults it gets, an empty `auth.issuer` or `auth.audience`
-and its default, and the same CA bundle at another path. Overlapping proxy
-prefixes are not merged, though: write the lists alike on every node. A raft
-node, or a database replica, reads `tls.server.client_ca_file` before it starts:
-a bundle it cannot read, or that holds no certificate, fails the start with the
-same error as it does on the memory backend.
+empty or set to the defaults it gets, and an empty `auth.issuer` or
+`auth.audience` and its default. Overlapping proxy prefixes are not merged,
+though: write the lists alike on every node.
 
 Whoever reads the fingerprint and knows the other settings can confirm a guess
 of a weak `jwt_secret` or `enroll_secret` offline, as the fingerprint of every
@@ -1496,13 +1461,13 @@ guess can be computed. So both must be long random values, which is why the
 fingerprint is served only behind `cluster:get` and is never logged.
 
 Nothing compares the other settings. Those of the runners that only the leader
-runs, `lifecycle.*`, `sync.*` and `history.*`, change what the cluster does each
-time the leadership moves to a node configured otherwise. Of `tls.*`, each
-node's `tls.server.cert_file` and `key_file` are its own, and `tls.client.*` is
-not compared either: its drift shows as failed dials to agents or to the leader.
-Other settings, such as the token lifetimes, may differ unseen too: keep every
-node's configuration the same, and change it on all of them. See "Configuration
-drift" in `internal/raft/README.md`.
+runs, `lifecycle.*` and `history.*`, change what the cluster does each time the
+leadership moves to a node configured otherwise. Of `tls.*`, each node's
+`tls.server.cert_file` and `key_file` are its own, and `tls.forward.*` is not
+compared either: its drift shows as failed forwards to the leader. Other
+settings, such as the token lifetimes, may differ unseen too: keep every node's
+configuration the same, and change it on all of them. See "Configuration drift"
+in `internal/raft/README.md`.
 
 ### Joining a cluster
 
@@ -1555,11 +1520,10 @@ cluster's nodes, by firewall or network policy.
 `raft.tls.ca_file` must be a CA that signs raft node certificates only, of one
 cluster. A node accepts every certificate it verifies as a full member of the
 cluster, whatever host the certificate names: it does not check a connecting
-peer's certificate against the configured peers. So it must never be the agents'
-CA, the CA of `tls.server` or `tls.client`, or a bundle merged with any of them,
-or every certificate those sign could write the cluster's state; and two
-clusters must never share a raft CA, or each takes the other's nodes for
-members.
+peer's certificate against the configured peers. So it must never be the CA of
+`tls.server`, or a bundle merged with it, or every certificate that CA signs
+could write the cluster's state; and two clusters must never share a raft CA, or
+each takes the other's nodes for members.
 
 Removing a node revokes nothing: its certificate stays a full member's
 credential for the raft port, and for the configuration request on it, until it
@@ -1570,21 +1534,17 @@ exposed, issue a new raft CA and new certificates to every node: that alone
 stops the key, as no node accepts a certificate of the old CA any more.
 Re-issuing the removed node's `tls.server` certificate does not: podium checks
 no revocation, so the old certificate keeps passing the followers' check against
-`tls.client.ca_file` until it expires. That matters when a replacement reuses
+`tls.forward.ca_file` until it expires. That matters when a replacement reuses
 the node's host name or IP; then also issue every node a new `tls.server`
-certificate from a new CA, add that CA to `tls.client.ca_file` and to what the
+certificate from a new CA, add that CA to `tls.forward.ca_file` and to what the
 agents trust for the server, and take the old CA out of both: nothing else stops
-the old certificate. `tls.client.ca_file` also verifies the agents' own
-endpoints, as one client configuration serves the calls to agents and the
-forwards to the leader, so it keeps the CA of those; a server CA that also
-signed the agents' endpoints can leave only once those are re-issued too. A
-compromised host holds more than its raft key: its other keys,
-`auth.jwt_secret`, `agent_auth.enroll_secret`, which derives the token of every
-agent enrolled under it, and in `data_dir` the raw tokens of the stored
-credentials, the password hashes, and the task specs, with whatever an operator
-put in a task's command or config. "A compromised node" in
-`internal/raft/README.md` lists everything podium keeps on a node, with each
-rotation and its cost; see also "Transport security" there.
+the old certificate. A compromised host holds more than its raft key: its other
+keys, `auth.jwt_secret`, `agent_auth.enroll_secret`, which derives the token of
+every agent enrolled under it, and in `data_dir` the raw tokens of the stored
+credentials, the password hashes, the task specs, with whatever an operator put
+in a task's command or config, and the task logs, with whatever a task printed.
+"A compromised node" in `internal/raft/README.md` lists everything podium keeps
+on a node, with each rotation and its cost; see also "Transport security" there.
 
 The files are read when the node starts, before anything in `data_dir` is
 opened: a file that is missing or holds no usable certificate or key fails the
@@ -1650,10 +1610,10 @@ Earlier versions also ran the transport on plain TCP and made `data_dir` and
   cluster works only while a majority of its nodes runs the same transport, and
   an upgrade keeps plain TCP: upgrade every node with
   `allow_insecure_transport: true`, one at a time to a version that still writes
-  version 3, or all at once to one that writes version 4 (the last paragraph of
-  this section), then switch all nodes to `raft.tls` at once, in one full stop
-  and start, during which the cluster takes no write (see "Rolling upgrade" in
-  the runbook of `internal/raft/README.md`).
+  version 3, or all at once to one that writes version 4 or 5 (the last
+  paragraphs of this section), then switch all nodes to `raft.tls` at once, in
+  one full stop and start, during which the cluster takes no write (see "Rolling
+  upgrade" in the runbook of `internal/raft/README.md`).
 - `chmod -R go-rwx` on `data_dir`. A node refuses a `data_dir` or `snapshots`
   directory that is still open to the group or others; it makes the snapshots in
   it private by itself at its next start.
@@ -1700,6 +1660,16 @@ before the upgrade, for the same reason. A node whose snapshots or log still
 hold version-2 entries is refused at start too; "Rolling upgrade" in the runbook
 of `internal/raft/README.md` says what to run first.
 
+Versions from agent pull write version 5 of both codecs, and read versions 3, 4
+and 5, dropping the fields of the push path that 3 and 4 hold, an agent's
+endpoint and a rollout's intent and attempts among them: an upgrade to agent
+pull is one full stop and start too, and a node of an earlier version refuses
+its log afterwards with `unsupported command version 5`. They also answer a
+peer's configuration request in version 2, four groups, where earlier versions
+answer in version 1, with a fifth group of the agents' CA: a node of either
+version that fetches the other's digests logs the check's WARN, and nothing else
+changes. See "Upgrading to agent pull" in the top-level `README.md`.
+
 ## Observed run history
 
 ```yaml
@@ -1710,27 +1680,44 @@ history:
     max_bytes: 33554432
   collector:
     tick_interval: 5s
-    cycle_timeout: 8s
-    max_concurrency: 2
-    max_agents_per_cycle: 100
-    page_size: 256
-    max_pages: 4
-    max_run_continuations: 1024
+  logs:
+    retention: 168h
+    max_bytes: 67108864
+    max_run_bytes: 1048576
+    ingest_rate: 1048576
 ```
 
 Environment equivalents include `SOLTI_HISTORY_ARCHIVE_RETENTION`,
-`SOLTI_HISTORY_ARCHIVE_MAX_RECORDS`, `SOLTI_HISTORY_ARCHIVE_MAX_BYTES` and
-`SOLTI_HISTORY_COLLECTOR_MAX_CONCURRENCY`. YAML and ENV use duration strings.
-Zero values inherit owning-package defaults; negative values and collector
-counts above their supported bounds fail configuration loading. `max_bytes`
-measures conservative retained-record payload, not database/RSS size. Captures
-are best effort and bound each task buffer to 8 MiB in addition to page/time
-limits.
+`SOLTI_HISTORY_ARCHIVE_MAX_RECORDS`, `SOLTI_HISTORY_ARCHIVE_MAX_BYTES`,
+`SOLTI_HISTORY_COLLECTOR_TICK_INTERVAL` and `SOLTI_HISTORY_LOGS_MAX_BYTES`. YAML
+and ENV use duration strings. Zero values inherit owning-package defaults;
+negative values fail configuration loading.
 
-Retention is enforced from counters of the archive's rows, bytes and oldest
-capture time, not by reading the archive: the collector scans it only when a
-limit is crossed. A node that takes leadership counts it again once, since
-another node may have written to it. A row ages from the time it was captured.
+`history.archive` bounds the archive of finished runs: the leader archives the
+runs each agent's report carries as it stores the report, and nothing collects
+them otherwise. `max_bytes` measures conservative retained-record payload, not
+database/RSS size. Retention is enforced from counters of the archive's rows,
+bytes and oldest capture time, not by reading the archive: the archive is
+scanned only when a limit is crossed. A node that takes leadership counts it
+again once, since another node may have written to it. A row ages from the time
+it was captured.
+
+`history.logs` bounds the task logs, the output agents upload: each run keeps
+its newest records within `max_run_bytes` (1 MiB), all runs together within
+`max_bytes` (64 MiB), the runs appended to least recently leaving first, whole,
+and no record older than `retention` (7 days), aged from the time podium
+received it. A record weighs its line and 64 bytes. `ingest_rate` (1 MiB a
+second, with a burst of one second's worth) is how many of those bytes the
+leader takes in: an upload over it is `ResourceExhausted`, with the `RetryInfo`
+of when its bytes fit. The four must be positive once their defaults are filled
+in, and `max_run_bytes` must not exceed `max_bytes`, or loading fails. A raft
+node also snapshots once the records it applied since its last snapshot exceed
+`max_bytes` (see "Log compaction" in `internal/raft/README.md`, which also says
+what the logs cost a raft node's disk).
+
+`history.collector.tick_interval` is how often the leader prunes the archive and
+the logs to these bounds. The collector's other settings went with the push path
+(see "Every setting").
 
 ## Event stream
 
@@ -1755,7 +1742,7 @@ are not delayed. In raft mode each replica coalesces for its own browsers. See
 ```yaml
 lifecycle:
   tick_interval: 10s
-  default_heartbeat: 30s    # for agents that report none
+  default_heartbeat: 30s    # the interval within which an agent polls
   inactive_multiplier: 2    # silence over 2 × heartbeat: inactive
   disconnect_multiplier: 5  # over 5 × heartbeat: disconnected
   delete_multiplier: 10     # deleted past the larger of 10 × heartbeat ...
@@ -1763,46 +1750,20 @@ lifecycle:
   max_concurrency: 4
 ```
 
-`delete_after` is a floor: an agent is deleted once its silence exceeds the
-larger of `delete_after` and `delete_multiplier` × its heartbeat, and never
-sooner. Silence counts from the later of the agent's last sync and the start of
-the replica's leadership term, so after a restart, or a change of leader in raft
-mode, every agent that has not synced yet gets the full thresholds to sync again
-before its status changes. Zero values inherit the defaults shown; negative
-values fail loading. See `internal/server/README.md` for the states and the
-grace of each term.
+Each poll of an agent is its heartbeat. `delete_after` is a floor: an agent is
+deleted once its silence exceeds the larger of `delete_after` and
+`delete_multiplier` × `default_heartbeat`, and never sooner. Silence counts from
+the later of the agent's last poll and the start of the replica's leadership
+term, so after a restart, or a change of leader in raft mode, every agent that
+has not polled yet gets the full thresholds to poll again before its status
+changes. A poll waits up to 25 s and the agent polls again at once, so
+`default_heartbeat` × `inactive_multiplier` must be 30 s or more, or loading
+fails (see "Validation at load"). Zero values inherit the defaults shown;
+negative values fail loading. See `internal/server/README.md` for the states and
+the grace of each term.
 
-Deleting an agent drops its row and the labels operators set on it. Its rollouts
-and its credential stay: until the agent syncs again, its pushes fail with
-`agent not found` until `max_retries`, and its synced rollouts are skipped. When
-it syncs again, with its token, it comes back without labels, so the next Deploy
-of a spec that targets it by labels turns its rollout into an uninstall unless
-the labels are restored first.
-
-## Rollout sync
-
-```yaml
-sync:
-  tick_interval: 10s
-  push_timeout: 15s    # budget of each agent call, and of an agent's turn per tick
-  max_concurrency: 4   # agents worked on at once
-  max_retries: 5       # failed pushes before a rollout waits for its agent
-```
-
-A failed rollout is pushed again after `tick_interval` × 2^(attempts−1), at most
-5 minutes; after `max_retries` failures it waits until its agent reconnects or
-the spec is deployed again. An agent that leaves a call unanswered holds one of
-the `max_concurrency` slots for one `push_timeout`, then gets no call until its
-own backoff passes: the same schedule, counted in unanswered calls and kept in
-memory. The backoff ends sooner when the agent row shows a reconnect: the agent
-active again after it was inactive or disconnected, or with a lower uptime. An
-agent that stays active keeps it. Each agent's turn in a tick starts calls for
-one `push_timeout` of wall time at most; what is left waits for the next tick,
-so an agent that answers slowly holds a tick for about one `push_timeout`, not
-one per rollout. The check that an agent still has its tasks is one listing of
-them, up to 1000 to a page (fewer when the agent's answer would be too large),
-and only a whole listing counts: an agent whose last page cannot start inside
-what is left of one `push_timeout` after its pushes, or whose listing passes the
-bounds in the server README (65536 task IDs, 32 MiB of them, 1024 calls), is not
-checked. Zero values inherit the defaults shown; negative values fail loading.
-See `internal/server/README.md` for the scheduling.
+Deleting an agent drops its row and the labels operators set on it. Its
+rollouts, the tasks it reported and its credential stay: when it polls again,
+with its token, it comes back without labels, and its rollouts are its desired
+state again, so the next Deploy of a spec that targets it by labels deletes its
+rollout unless the labels are restored first.

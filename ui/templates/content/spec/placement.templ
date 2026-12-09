@@ -32,7 +32,7 @@ templ Placement(plan restv1.SpecPlacement) {
 						@visual.Badge("Deployment blocked", visual.VariantDanger)
 					}
 				</div>
-				<p class="text-xs text-muted mt-3">Calculated { placementTime(plan.CheckedAt) } from the saved spec and observed discovery inventory. Unsaved edits are excluded. Deploy checks placement again; this preview does not reserve capacity or confirm execution.</p>
+				<p class="text-xs text-muted mt-3">Calculated { placementTime(plan.CheckedAt) } from the saved spec and the registered agents' reported inventory. Unsaved edits are excluded. Deploy checks placement again; this preview does not reserve capacity or confirm execution.</p>
 				if plan.BlockingReason!="" {
 					<p class="text-xs text-danger mt-3">{ placementBlockingReason(plan.BlockingReason) }</p>
 				}
@@ -146,7 +146,7 @@ func placementBlockingReason(reason string) string {
 func placementTargetReason(reason string) string {
 	switch reason {
 	case "missing_agent":
-		return "The explicit agent ID is not present in discovery inventory."
+		return "The explicit agent ID is not a registered agent."
 	case "inventory_unknown":
 		return "The agent has reported no runners, so nothing says it can run this workload. The deployment is blocked."
 	case "workload_unsupported":

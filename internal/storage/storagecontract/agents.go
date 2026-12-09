@@ -196,7 +196,7 @@ func agentParams(id string, v int) model.AgentParams {
 	}
 }
 
-// newAgent builds the agent of p and sets the fields discovery does not carry
+// newAgent builds the agent of p and sets the fields a poll does not carry
 // from v, created at created.
 func newAgent(t *testing.T, p model.AgentParams, v int, created time.Time) *model.Agent {
 	t.Helper()

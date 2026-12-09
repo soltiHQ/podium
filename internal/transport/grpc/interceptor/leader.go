@@ -257,11 +257,10 @@ type Forwarder struct {
 }
 
 // NewForwarder returns the Forwarder of the methods of calls. targetTLS says whether the leader's gRPC listener
-// serves TLS, as this node's does with tls.server: it then dials the leader over TLS with tlsConfig, the forward
-// configuration of tls.client and tls.forward, which verifies the leader's certificate for tls.forward's server
-// name, or the host it dials, the leader's raft host, without one, and presents tls.client's certificate when the
-// leader asks for one, as the HTTP Leader middleware does. A nil tlsConfig verifies the leader against the system
-// roots. Without targetTLS it dials plaintext.
+// serves TLS, as this node's does with tls.server: it then dials the leader over TLS with tlsConfig, tls.forward's
+// configuration, which verifies the leader's certificate for tls.forward's server name, or the host it dials, the
+// leader's raft host, without one, as the HTTP Leader middleware does. A nil tlsConfig verifies the leader against
+// the system roots. Without targetTLS it dials plaintext.
 func NewForwarder(targetTLS bool, tlsConfig *tls.Config, calls map[string]ForwardFunc) *Forwarder {
 	creds := insecure.NewCredentials()
 	if targetTLS {

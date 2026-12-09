@@ -82,11 +82,11 @@ func TestUnaryLoggerLogsRoutingAnswersAtWarn(t *testing.T) {
 		}, codes.Unavailable, "10.0.0.1:50051", "warn"},
 		{"a routing answer it forwards on", func(t *testing.T, logged grpc.UnaryServerInterceptor) *node {
 			// A node that takes yet another for the leader, and refuses a forwarded call.
-			other := serve(t, nil, UnaryLeader(&leaderStub{leader: "10.0.0.3:7000"}, LeaderOptions{Port: 50051, Forwarder: syncForwarder(t)}))
-			return serve(t, nil, logged, UnaryLeader(&leaderStub{leader: "127.0.0.1:7000"}, LeaderOptions{Port: other.port, Forwarder: syncForwarder(t)}))
+			other := serve(t, nil, UnaryLeader(&leaderStub{leader: "10.0.0.3:7000"}, LeaderOptions{Port: 50051, Forwarder: reportForwarder(t)}))
+			return serve(t, nil, logged, UnaryLeader(&leaderStub{leader: "127.0.0.1:7000"}, LeaderOptions{Port: other.port, Forwarder: reportForwarder(t)}))
 		}, codes.Unavailable, "10.0.0.3:50051", "warn"},
 		{"a forward the leader never answers", func(t *testing.T, logged grpc.UnaryServerInterceptor) *node {
-			return serve(t, nil, logged, UnaryLeader(&leaderStub{leader: "127.0.0.1:7000"}, LeaderOptions{Port: unreachable, Forwarder: syncForwarder(t)}))
+			return serve(t, nil, logged, UnaryLeader(&leaderStub{leader: "127.0.0.1:7000"}, LeaderOptions{Port: unreachable, Forwarder: reportForwarder(t)}))
 		}, codes.Unavailable, "127.0.0.1:" + strconv.Itoa(unreachable), "error"},
 		{"a write on a follower that knows no leader", func(t *testing.T, logged grpc.UnaryServerInterceptor) *node {
 			return serve(t, nil, logged, UnaryLeader(&leaderStub{}, LeaderOptions{Port: 50051}))
@@ -121,7 +121,7 @@ func TestUnaryLoggerLogsRoutingAnswersAtWarn(t *testing.T) {
 			logs := &logSink{}
 			n := tc.node(t, UnaryLogger(zerolog.New(logs)))
 			var header metadata.MD
-			_, err := n.client(t).Report(context.Background(), syncRequest(), grpc.Header(&header))
+			_, err := n.client(t).Report(context.Background(), reportRequest(), grpc.Header(&header))
 			if status.Code(err) != tc.code {
 				t.Fatalf("Report: %v, want %v", err, tc.code)
 			}
@@ -164,7 +164,7 @@ func TestUnaryLoggerLogsAThrottleAtDebug(t *testing.T) {
 		}, codes.ResourceExhausted, "debug"},
 		{"a throttle of the leader, forwarded", func(t *testing.T, logged grpc.UnaryServerInterceptor) *node {
 			leader := serve(t, retryInfo(t, codes.ResourceExhausted), UnaryLeader(&leaderStub{leading: true}, LeaderOptions{Port: 50051}))
-			return serve(t, nil, logged, UnaryLeader(&leaderStub{leader: "127.0.0.1:7000"}, LeaderOptions{Port: leader.port, Forwarder: syncForwarder(t)}))
+			return serve(t, nil, logged, UnaryLeader(&leaderStub{leader: "127.0.0.1:7000"}, LeaderOptions{Port: leader.port, Forwarder: reportForwarder(t)}))
 		}, codes.ResourceExhausted, "debug"},
 		{"a ResourceExhausted without RetryInfo", func(t *testing.T, logged grpc.UnaryServerInterceptor) *node {
 			return serve(t, status.Error(codes.ResourceExhausted, "rate limited"), logged, UnaryLeader(&leaderStub{leading: true}, LeaderOptions{Port: 50051}))
@@ -176,7 +176,7 @@ func TestUnaryLoggerLogsAThrottleAtDebug(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := &logSink{}
 			n := tc.node(t, UnaryLogger(zerolog.New(logs)))
-			if _, err := n.client(t).Report(context.Background(), syncRequest()); status.Code(err) != tc.code {
+			if _, err := n.client(t).Report(context.Background(), reportRequest()); status.Code(err) != tc.code {
 				t.Fatalf("Report: %v, want %v", err, tc.code)
 			}
 			if got := logs.levels(t, "grpc request"); len(got) != 1 || got[0] != tc.level {

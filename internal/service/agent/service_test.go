@@ -38,7 +38,7 @@ func TestHeartbeatNewAgentTakesNextRevision(t *testing.T) {
 	svc := New(store, zerolog.Nop())
 	poll := func(uptime int64) HeartbeatInput {
 		t.Helper()
-		a, err := model.NewAgentFrom(syncParams(uptime))
+		a, err := model.NewAgentFrom(pollParams(uptime))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,7 +135,7 @@ func TestConcurrentNewAgentsTakeDistinctRevisions(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			p := syncParams(1)
+			p := pollParams(1)
 			p.ID = fmt.Sprintf("agent-%02d", i)
 			a, err := model.NewAgentFrom(p)
 			if err == nil {
@@ -191,7 +191,7 @@ func TestHeartbeatSetsTheStaleTime(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := storeWithMeta(t)
-			a, err := model.NewAgentFrom(syncParams(1))
+			a, err := model.NewAgentFrom(pollParams(1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -219,7 +219,7 @@ func TestDeleteDropsReportedTasks(t *testing.T) {
 	ctx := context.Background()
 	store := storeWithMeta(t)
 	svc := New(store, zerolog.Nop())
-	a, err := model.NewAgentFrom(syncParams(100))
+	a, err := model.NewAgentFrom(pollParams(100))
 	if err != nil {
 		t.Fatal(err)
 	}

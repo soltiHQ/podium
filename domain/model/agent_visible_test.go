@@ -8,9 +8,9 @@ import (
 )
 
 // A later row of an agent shows a visible change when its status, name, labels
-// or capabilities differ from the earlier row. What a sync moves each time, the
-// time of the sync and the uptime, is no change, and neither are the fields no
-// operator watches a sync change.
+// or capabilities differ from the earlier row. What a poll moves each time, the
+// time of the poll and the uptime, is no change, and neither are the fields no
+// operator watches a poll change.
 func TestAgentChangedVisiblySince(t *testing.T) {
 	runner := func(name, zone string, kinds ...string) RunnerCapability {
 		r := RunnerCapability{Name: name, Labels: map[string]string{"zone": zone}}

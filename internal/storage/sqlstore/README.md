@@ -24,7 +24,8 @@ sqlstore/
 │                   events' advisory lock, the migrations of the repository's migrations/
 ├── migrate.go      Migrate, SchemaVersion, LatestVersion, the migration files and their checks
 ├── drop.go         DropSchema, and the tables of the schema it drops
-├── tx.go           the write transactions: the gate, the fence, nesting, WithTx
+├── tx.go           the write transactions: the gate, the fence, nesting, WithTx; the change
+│                   notifications (podium_changes)
 ├── readonly.go     the read routing: the replica for marked listings, the primary otherwise
 │                   and when the replica is unavailable
 ├── cursor.go       the listing cursor, tagged "sql"
@@ -36,11 +37,12 @@ sqlstore/
 ├── scan.go         the Scan methods, in one snapshot
 ├── count.go        the Count methods, by GROUP BY
 ├── agents.go, agent_credentials.go, specs.go, rollouts.go, executions.go,
-│   users.go, credentials.go, verifiers.go, sessions.go, roles.go
+│   users.go, credentials.go, verifiers.go, sessions.go, roles.go,
+│   workloadschemas.go, storemeta.go, agenttasks.go, logrecords.go
 │                   one entity group each: its codec, its columns, its methods
 ├── contract_test.go   storagecontract.Run on a Postgres database, through a role that only
 │                      reads and writes rows
-├── bench_test.go   BenchmarkAgentSyncs, against the in-memory store (see Performance)
+├── bench_test.go   BenchmarkAgentPolls, against the in-memory store (see Performance)
 └── pgtest/         a fresh Postgres database per test, for the tests of the database mode
 ```
 
@@ -51,10 +53,11 @@ sqlstore/
 — `podium_agents`, `podium_agent_credentials`, `podium_users`,
 `podium_credentials`, `podium_verifiers`, `podium_sessions`, `podium_roles`,
 `podium_specs`, `podium_rollouts`, `podium_executions`,
-`podium_workload_schemas` (from `0002_workload_schemas.sql`) — and
-`podium_leader` (the database leadership's lease), `podium_replicas` (the
-replica registry), `podium_events` (the events every replica applies) and
-`podium_schema_migrations` (the migrations applied).
+`podium_workload_schemas` (from `0002_workload_schemas.sql`),
+`podium_store_meta`, `podium_agent_tasks` and `podium_logs` (from
+`0003_agent_pull.sql`) — and `podium_leader` (the database leadership's lease),
+`podium_replicas` (the replica registry), `podium_events` (the events every
+replica applies) and `podium_schema_migrations` (the migrations applied).
 
 An entity's row is its ID, its creation time, the columns its lookups, criteria
 and counts read, and its body:
@@ -102,7 +105,9 @@ and counts read, and its body:
   one wrote drops the fields it does not know. That is acceptable for the
   rolling upgrades the design allows, whose migrations only add, and raft's
   state machine loses such fields the same way
-- each table has an index in the listing order, `(created_at DESC, id ASC)`
+- each table of an entity that is listed has an index in the listing order,
+  `(created_at DESC, id ASC)`; the store meta, the agent tasks and the logs are
+  not listed so, and have the indexes of their own reads instead
 
 The other tables are the database mode's own, and the leadership and the events
 transport that use them may change them:
@@ -214,9 +219,9 @@ transaction, and so are its reads.
   record's `AgentID`, `SpecID`, `TaskName`, `TaskUID` and `Statuses`. Go applies
   `Query`, over the rows SQL returns, as `storage.TextQuery` does for the
   in-memory store (the query trimmed and folded with `strings.ToLower`, a field
-  matches when its folded value contains it): agents over ID, name and endpoint;
-  users over subject, name and email; specs over name and slot. `%`, `_` and `\`
-  are literal, and case folds beyond ASCII, as in memory, whatever the engine's
+  matches when its folded value contains it): agents over ID and name; users
+  over subject, name and email; specs over name and slot. `%`, `_` and `\` are
+  literal, and case folds beyond ASCII, as in memory, whatever the engine's
   collation. The bodies of the rows are decoded for it: a search that matches
   fewer rows than a page reads and decodes every row, which "Performance"
   measures for the agents
@@ -260,6 +265,32 @@ transaction, and so are its reads.
   does, then inserts only a new fingerprint (`ON CONFLICT (id) DO NOTHING`): the
   first agent and first-seen time of a fingerprint stay those of its first
   record. `GetWorkloadSchema` answers `ErrNotFound` for an unknown fingerprint
+- **Store meta.** One row of `podium_store_meta`, under the ID `meta`: its body
+  holds the store's own ID, 32 lowercase hex characters, and its counters, the
+  revision every change of an agent's desired state takes and the next log
+  record's ID. `GetStoreMeta` answers `ErrNotFound` before the leader creates it
+  (`storage.EnsureStoreMeta`), at the start of its first term
+- **Agent tasks.** A row of `podium_agent_tasks` per task an agent reported, of
+  this store or an orphan, keyed by the agent's ID, a NUL and the task's name,
+  with the agent beside the body for `ListAgentTasks`, by name, and
+  `DeleteAgentTasksByAgent`. A delete of a task that is not there is no error,
+  as in memory
+- **Logs.** A row of `podium_logs` per record, keyed by its ID, a `bigint` the
+  store meta issues from 1 on: an ID or a sequence above the range of a `bigint`
+  is refused. The row holds the record's agent and task UID, which the tail of a
+  task reads by (`ListLogRecords`, after an ID), its run, which an eviction
+  reads by, and its size, kind, stream and sequence, from which `ScanLogUsage`
+  counts the usage in one snapshot without reading a body. `AppendLogRecords`
+  checks and encodes every record of a batch first, so that a refused batch
+  writes nothing, and a record under the ID of a stored one replaces it
+- **Change notifications.** A write of an agent row notifies its key
+  (`changefeed.RevKey`), and an append of log records the key of each of their
+  agents (`changefeed.LogsKey`), with `pg_notify` on `podium_changes`, each key
+  once per transaction: Postgres delivers them once the transaction commits, to
+  the change listener of every replica (`internal/cluster/database`), and drops
+  them when it rolls back. A key a notification cannot carry, with a NUL or not
+  UTF-8, is not sent, so the statement cannot fail the transaction; its waiters
+  read again on their own every 5 s (`changefeed.Recheck`)
 - **Scans.** A `Scan*` outside a transaction is one read-only REPEATABLE READ
   transaction on the database the routing picks; inside a transaction it reads
   that transaction. It returns the rows in the listing order, nil when none
@@ -398,7 +429,7 @@ prints it.
 
 ## Performance
 
-`bench_test.go` holds `BenchmarkAgentSyncs`, in a test package of its own
+`bench_test.go` holds `BenchmarkAgentPolls`, in a test package of its own
 (`sqlstore_test`), as it fences the store with the database leadership, which
 imports the store. It runs on two backends: `postgres`, the SQL store on a fresh
 database of its own, on a pool of the database mode's default 10 connections,
@@ -406,20 +437,20 @@ its write transactions fenced by a `database.Leadership` that holds the lease,
 as in the database mode; and `memory`, the in-memory store of the memory mode.
 Each is seeded, in one transaction, with the P2a fixture of
 `internal/storage/storagetest` at 100, 1000 and 5000 agents: 20 specs, and per
-agent a stored credential and 3 rollouts. The benchmark then times the sync of
-an enrolled agent as discovery runs it, one after another, as a replica's store
-runs one write transaction at a time: verify the token, a write transaction that
-writes nothing while the token matches, read the agent, and upsert it, a write
-transaction. It reports the syncs a second (`syncs/s`) and the median and the
-99th percentile of one (`p50-ms`, `p99-ms`, from `storagetest.Measure`). Then it
-times 20 listings as the UI's agent search runs them (`agent.Service.List` of
-the factory's criteria, the default page of 30, on a context marked read-only),
-each a search for the ID of the agent in the middle of the fleet, which matches
-that agent alone, so that the SQL store reads and decodes every row, in batches
-of 64 (see "Entities"), and reports their median (`list-p50-ms`). The `postgres`
-sub-benchmarks skip without `PODIUM_TEST_POSTGRES_URL`, so
-`task ci/golang/bench` runs the `memory` ones once, as a smoke check. The
-numbers are indicative, not a gate.
+agent a stored credential and 3 rollouts. The benchmark then times the heartbeat
+of an enrolled agent's poll as the leader writes it, one after another, as a
+replica's store runs one write transaction at a time: verify the token, a write
+transaction that writes nothing while the token matches, read the agent, and
+write its heartbeat, a write transaction. It reports the polls a second
+(`polls/s`) and the median and the 99th percentile of one (`p50-ms`, `p99-ms`,
+from `storagetest.Measure`). Then it times 20 listings as the UI's agent search
+runs them (`agent.Service.List` of the factory's criteria, the default page of
+30, on a context marked read-only), each a search for the ID of the agent in the
+middle of the fleet, which matches that agent alone, so that the SQL store reads
+and decodes every row, in batches of 64 (see "Entities"), and reports their
+median (`list-p50-ms`). The `postgres` sub-benchmarks skip without
+`PODIUM_TEST_POSTGRES_URL`, so `task ci/golang/bench` runs the `memory` ones
+once, as a smoke check. The numbers are indicative, not a gate.
 
 ### Conditions
 
@@ -430,15 +461,18 @@ on the gate's docker network, its data on tmpfs, with `fsync`,
 `synchronous_commit` and `full_page_writes` off. Measured between 18:30 and
 18:32 UTC on 2026-11-14, on `555c5f9` with the change that added the benchmark,
 by the gate with its first invocation's flags and packages set, and its second
-invocation running nothing:
+invocation running nothing. That was the benchmark of the push path's sync,
+`BenchmarkAgentSyncs`, which timed the same three steps, the token check, the
+read and one upsert of the agent in a write transaction, as an agent's poll now
+takes; it was not run again for agent pull. Today's command:
 
 ```sh
-task ci/golang/test/postgres postgres_test_flags='-count=3 -timeout=30m -run=^$ -bench=^BenchmarkAgentSyncs$ -benchtime=1000x' postgres_test_packages=./internal/storage/sqlstore/ postgres_app_test_run='^$'
+task ci/golang/test/postgres postgres_test_flags='-count=3 -timeout=30m -run=^$ -bench=^BenchmarkAgentPolls$ -benchtime=1000x' postgres_test_packages=./internal/storage/sqlstore/ postgres_app_test_run='^$'
 ```
 
 A cell is the median of the three runs.
 
-| backend | agents | syncs a second | sync p50 | sync p99 | search p50 |
+| backend | agents | polls a second | poll p50 | poll p99 | search p50 |
 | -- | -- | -- | -- | -- | -- |
 | postgres | 100 | 3454 | 0.18 ms | 3.2 ms | 1.9 ms |
 | postgres | 1000 | 3473 | 0.18 ms | 3.3 ms | 23.6 ms |
@@ -449,17 +483,18 @@ A cell is the median of the three runs.
 
 ### Reading them
 
-- A sync on Postgres costs the same at every fleet size: lookups and upserts by
+- A poll on Postgres costs the same at every fleet size: lookups and upserts by
   key. The in-memory store's write transaction first copies every map of the
-  store, to roll back to (`takeSnapshot`), so its sync grows with the state: two
-  copies a sync.
-- 5000 agents that sync every 30 s, the fixture's heartbeat, need 167 syncs a
-  second. The server here flushes nothing to disk, unlike raft's commits in
-  `internal/raft/README.md`. Each of a sync's two write transactions takes the
-  fence's key-share lock on the lease row, which writes WAL, so a server that
-  flushes its WAL at each commit (`synchronous_commit` on, the default) adds
-  that flush twice to a sync, and a synchronous standby its acknowledgement as
-  well. Neither was measured.
+  store, to roll back to (`takeSnapshot`), so its poll grows with the state: two
+  copies a poll.
+- An agent polls again as soon as a poll ends, and a poll waits up to 25 s, so
+  5000 agents whose polls wait it out need 200 polls a second, and more while
+  their desired states change. The server here flushes nothing to disk, unlike
+  raft's commits in `internal/raft/README.md`. Each of a poll's two write
+  transactions takes the fence's key-share lock on the lease row, which writes
+  WAL, so a server that flushes its WAL at each commit (`synchronous_commit` on,
+  the default) adds that flush twice to a poll, and a synchronous standby its
+  acknowledgement as well. Neither was measured.
 - The search at 5000 agents reads and decodes every agent's body: 136 ms here,
   in proportion to the rows (about 25 µs a row), where the in-memory store takes
   0.5 ms.

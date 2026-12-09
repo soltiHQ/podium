@@ -471,7 +471,7 @@ func TestSeedingIsIdempotentAcrossLeaders(t *testing.T) {
 // A replica that takes leadership counts an agent's silence from the start of
 // its own term, not from its process start. Every node runs the lifecycle
 // runner, built by lifecycle.New as New builds it, from the same start. The
-// agent last synced an hour ago, and delete_after is short. The first leader
+// agent last polled an hour ago, and delete_after is short. The first leader
 // counts the silence from its own term, and stops halfway to deleting the
 // agent. The next term starts after that stop, so a leader that counts from
 // its term keeps the agent for a full delete_after after it, where one that

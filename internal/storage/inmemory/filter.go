@@ -62,7 +62,7 @@ func (f *AgentFilter) Query(q string) *AgentFilter {
 
 // StaleAtBefore matches agents whose staleness deadline has passed or was never set.
 // Zero staleAt is treated as "always eligible" so agents without a computed
-// deadline (e.g., heartbeatInterval=0) are not silently dropped.
+// deadline (a row written without a heartbeat interval) are not silently dropped.
 func (f *AgentFilter) StaleAtBefore(t time.Time) *AgentFilter {
 	f.predicates = append(f.predicates, func(a *model.Agent) bool {
 		return a.StaleAt().IsZero() || a.StaleAt().Before(t)

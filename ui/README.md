@@ -28,13 +28,15 @@ color, radius and elevation tokens live in `static/css/app.css` and
   UID across row refreshes, disconnected when removed, and retain at most 256
   KiB in the browser. An open dialog prevents a background swap from discarding
   the user's form.
-- `internal/handler/api_agent_task.go`: bounded task inspection and cancellation
-  requests. Inspection checks that the task and run history belong to the same
-  UID. Current conditions show reconciliation independently of phase: processed
+- `internal/handler/api_agent_task.go`: task inspection and cancellation from
+  the store: the task as the agent reported it, and its runs from the archive.
+  Inspection checks that the task and run history belong to the same UID.
+  Current conditions show reconciliation independently of phase: processed
   generation equality also occurs for failed reconciliation. Open inspectors are
   preserved by agent and task UID and refresh only while expanded. Cancellation
-  retains history and records a logical request; it does not promise immediate
-  physical process exit.
+  raises the cancel epoch of the task's rollout, which the agent applies from
+  its next poll; it retains history and does not promise immediate physical
+  process exit.
 - `internal/handler/api_spec_placement.go`: read-only saved-spec placement from
   the same planner used by Deploy. Both SpecsGet and AgentsGet are required. It
   exposes ordered runner compatibility and stored heartbeat observations; the
@@ -84,13 +86,10 @@ created by another deploy) is refused with 412
 `Placement changed since it was previewed. Review it again.` and nothing is
 written: the message stays in the dialog and the page refreshes the panel. The
 panel also refreshes while the dialog is open, so closing the dialog shows the
-new plan, and opening it again takes the new token. Heartbeats and the sync
-state of rollouts do not change the token, and neither does a completed
-uninstall of an agent that is no longer targeted. An agent targeted again before
-its uninstall completes moves from update to install when the uninstall
-completes, which changes the token: one 412. Deploy runs unchecked, without
-`If-Match`, in two cases only: without AgentsGet (no panel) and before the panel
-has loaded once.
+new plan, and opening it again takes the new token. Polls and the state of
+rollouts do not change the token. Deploy runs unchecked, without `If-Match`, in
+two cases only: without AgentsGet (no panel) and before the panel has loaded
+once.
 
 The user edit dialog, with or without the role and permission selects, sends the
 ETag of the user it was rendered from as `If-Match` (see `internal/handler`,
@@ -121,13 +120,17 @@ dialog stops the clicks inside it from bubbling to the document. An answer that
 holds no token reopens the confirmation with an error, since the credential is
 reset by then. Delete agent asks for confirmation with a list of what goes, the
 agent and every rollout of it, and what stays, its credential and its execution
-history; it says that an agent that still runs registers again at its next sync,
+history; it says that an agent that still runs registers again at its next poll,
 and that resetting its credential first keeps it out. On success the browser
 goes to the agents page (`HX-Redirect`).
 
-The task list passes exact slot filters to the agent before pagination and uses
-opaque continuation cursors. Run history is bounded by the agent's history
-retention. Logs are live streams, not a durable log archive. Log stream URLs
+The task list reads the tasks the agent reported from the store, filtered by
+exact slot and phase, a page by task name with a continuation cursor. It shows
+apart the rollouts whose task the agent has not reported, and the orphans, tasks
+another store labelled, with "Delete orphaned tasks" for `agents:edit`. Run
+history is bounded by the archive's retention. Logs are the stored records of a
+task's incarnation, bounded by `history.logs.*`, then followed live: a viewer
+that opens again replays the stored records before it follows. Log stream URLs
 carry the inspected task UID so reconnection cannot silently switch to a
 same-name replacement. Modal identifiers are encoded as lowercase UTF-8 hex so
 HTML attribute normalization preserves case-sensitive UID identity.
@@ -137,13 +140,14 @@ end a stream: before each write the stream gives that write 30 seconds instead.
 This deadline drops a client whose write blocks, that is, whose buffers are
 full. On a quiet stream the small keepalives can fit into the buffers for a long
 time, so a reader that stopped reading is not guaranteed to be dropped after 30
-seconds. Each stream writes the comment `: keepalive` after 15 seconds without
-output, which `EventSource` ignores, and re-checks access every 15 seconds,
-whether it wrote or not: the session must still be live and the user enabled,
+seconds. The event stream writes the comment `: keepalive` after 15 seconds
+without output, which `EventSource` ignores, and re-checks access every 15
+seconds, whether it wrote or not; the log stream does both every 5 seconds, and
+gives a write 10 seconds. The session must still be live and the user enabled,
 and the log stream also needs AgentsGet. A failed re-check, or one that cannot
 be made, ends the stream. After a revoked session, a disabled user or a lost
-AgentsGet, the stream thus ends within one re-check period (15 seconds) plus at
-most one blocked write (up to 30 seconds). `EventSource` then reconnects through
+AgentsGet, the stream thus ends within one re-check period plus at most one
+blocked write (two keepalive intervals). `EventSource` then reconnects through
 authentication, which answers 401 or 403, or 503 if the store is unavailable. A
 reverse proxy in front of podium must keep its read timeout above 15 seconds
 (nginx `proxy_read_timeout` defaults to 60); both streams send
@@ -154,29 +158,28 @@ The event stream carries refresh pulses, not data: `agent_update`,
 makes the pages that listen for it fetch again. The pages poll as well, so one
 that misses a pulse is still refreshed: every 60 seconds for the agents list, an
 agent's detail and its task list, the dashboard and the placement of a spec, as
-`triggers` sets. Discovery sends `agent_update` only when a sync gives the pages
-something new, not on every heartbeat:
+`triggers` sets. The agent API sends `agent_update` only when a poll gives the
+pages something new, not on every heartbeat:
 
-- the agent is new, or its status, name, endpoint, labels or capabilities
-  changed;
+- the agent is new, or its status, name, labels or capabilities changed;
 - the agent reconnected: it is active again after it was inactive or
   disconnected, or it reports less uptime than before, because it restarted.
 
-A heartbeat that moves only the time of the sync and the uptime sends nothing,
-so `Last heartbeat` and `Uptime` show their latest value after the next poll or
-pulse. Without this, a fleet would make every open agents, dashboard and spec
-page fetch again, and each spec page compute its placement again, on every
-heartbeat. The sync runner sends `agent_update` too, with `spec_update`, when it
-applies a push, finishes an uninstall or queues a lost task for a reinstall, so
-an open agent page follows a deploy without waiting for its poll. The hub also
-coalesces the pulses of a kind (`events.coalesce`, default 1 second, see
+A heartbeat that moves only the time of the poll and the uptime sends nothing,
+so `Last heartbeat` and `Uptime` show their latest value after the page's next
+refresh or pulse. Without this, a fleet would make every open agents, dashboard
+and spec page fetch again, and each spec page compute its placement again, on
+every heartbeat. A report sends `agent_update` too when it changed the agent or
+its tasks, and `spec_update` when it changed a rollout's status, so an open
+agent or spec page follows a deploy without waiting for its refresh. The hub
+also coalesces the pulses of a kind (`events.coalesce`, default 1 second, see
 `internal/config`): the first goes out at once, and those that follow within the
 window arrive as one pulse at its end, so a burst of changes refreshes a page
 twice and its last change is never lost. The keepalive and the access re-check
 of the streams above are not pulses and are never delayed.
 
-Execution history shows partial capture from periodic agent polling. It can miss
-attempts removed between polls and is bounded by retention policy. Each record
+Execution history holds the finished runs the agents report, each archived as
+the leader takes in the report, and is bounded by retention policy. Each record
 displays original task UID, SDK generation/attempt, source resource version,
 workload API version/kind, and trusted first capture time. Source run timestamps
 are separate. Historical rows have no live task actions, manifests, commands,

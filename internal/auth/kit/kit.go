@@ -30,8 +30,8 @@ type Auth struct {
 	Clock token.Clock
 
 	// Limiter counts failed logins, and logins in flight, per account and
-	// per client IP, or per known device. Discovery gets its own instance
-	// from [NewLimiter].
+	// per client IP, or per known device. The agent API gets its own
+	// instance from [NewLimiter].
 	Limiter *ratelimit.Limiter
 
 	// Devices issues and checks device cookies, which let a browser that

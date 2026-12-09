@@ -79,8 +79,9 @@ func refusedBeforeProposing(t *testing.T, what string, err error) {
 // In a leadership term, the first transaction of the leader's store commits a
 // barrier and every later one commits none: a write commits its command alone,
 // and a transaction that writes nothing commits nothing at all. The heartbeat of
-// an enrolled agent, as discovery runs it, is a token check that writes nothing
-// while the token matches, a local read and an upsert: one command. Every write
+// an enrolled agent's poll, as the leader writes it, is a token check that
+// writes nothing while the token matches, a local read and an upsert: one
+// command. Every write
 // lands on every node. Three nodes on loopback with mutual TLS.
 func TestOneBarrierPerTerm(t *testing.T) {
 	c := newLoopbackCluster(t, "n1", "n2", "n3")

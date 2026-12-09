@@ -24,7 +24,7 @@ func TestValidateAgentIDRejectsUnsafeCharacters(t *testing.T) {
 	}
 }
 
-// The capability fields of a sync are bounded one by one: the runners, and per
+// The capability fields of a poll are bounded one by one: the runners, and per
 // runner its name, labels and workloads. Each row is a value at its limit, which
 // passes, or one over it, which is refused with the field named. The runner and
 // the workload that break a limit come second, to show the index in the name.

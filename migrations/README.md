@@ -33,6 +33,14 @@ them.
   workload schemas, one row per fingerprint. It only adds a table, so the
   previous podium runs on the schema it leaves.
 
+- `0003_agent_pull.sql` adds the state agents pull and report:
+  `podium_store_meta`, the store's identity and its store-wide counters, one
+  row; `podium_agent_tasks`, the tasks agents reported, orphans included, by
+  agent and name; and `podium_logs`, the captured output of their tasks, with
+  the columns its tail and its eviction read (`kind`, `stream`, `seq` among
+  them) and their indexes. It only adds tables, so the previous podium runs on
+  the schema it leaves.
+
 - A file runs in one transaction, whoever applies it: no `BEGIN`, `COMMIT`,
   `SAVEPOINT` or other transaction control, and nothing that runs outside a
   transaction, as `CREATE INDEX CONCURRENTLY` or `VACUUM`.

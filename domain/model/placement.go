@@ -5,8 +5,9 @@ import (
 	"unicode/utf8"
 )
 
-// PlacementPlan describes the saved desired state against observed discovery
-// inventory. It is an advisory plan, not a reservation or execution result.
+// PlacementPlan describes the saved desired state against the agents' inventory
+// their polls report. It is an advisory plan, not a reservation or execution
+// result.
 type PlacementPlan struct {
 	SpecID      string
 	SpecVersion int
@@ -85,8 +86,7 @@ type PlacementRunner struct {
 }
 
 // PlacementDetailMaxBytes bounds the detail of a runner where it leaves podium:
-// in a placement over REST, and in the error of a rollout whose push the sync
-// runner refused.
+// in a placement over REST.
 const PlacementDetailMaxBytes = 1 << 10
 
 // BoundPlacementDetail cuts a detail to PlacementDetailMaxBytes at a rune

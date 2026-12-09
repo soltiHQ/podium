@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"net"
 	"net/http"
@@ -304,36 +303,15 @@ func entries(n int) uint64 {
 	return uint64(n)
 }
 
-// agentCAs reads the bundle of tls.server.client_ca_file, as
-// tlsconf.ServerConfig.Build reads it, and fails as Build fails on it, with its
-// error: a bundle that cannot be read, or holds no certificate, fails the start
-// of a raft node, or of a replica of the database mode, here, before the
-// cluster starts. A raft node or a database replica digests what it read
-// (sharedSettings). No listener asks agents for a client certificate: the
-// agents' gRPC listener serves TLS without one (BuildNoClientAuth).
-func agentCAs(cfg config.Config) ([]*x509.Certificate, error) {
-	cas, err := cfg.TLS.Server.ClientCAs()
-	if err != nil {
-		return nil, fmt.Errorf("tls server: client CA: %w", err)
-	}
-	return cas, nil
-}
-
 // sharedSettings are the settings of cfg that every replica of a raft cluster,
 // or of the database mode, must share (cluster.SharedSettings), as the replica
-// applies them: auth with its
-// defaults, trusted_proxies as the client IP resolver parses them, cors with
-// the defaults that the CORS middleware fills in, and cas, the bundle of
-// tls.server.client_ca_file as agentCAs read it.
-// cluster.Fingerprint cannot take cfg itself: config imports cluster.
-func sharedSettings(cfg config.Config, cas []*x509.Certificate) (cluster.SharedSettings, error) {
+// applies them: auth with its defaults, trusted_proxies as the client IP
+// resolver parses them, and cors with the defaults that the CORS middleware
+// fills in. cluster.Fingerprint cannot take cfg itself: config imports cluster.
+func sharedSettings(cfg config.Config) (cluster.SharedSettings, error) {
 	proxies, err := clientip.ParseTrusted(cfg.TrustedProxies)
 	if err != nil {
 		return cluster.SharedSettings{}, fmt.Errorf("trusted_proxies: %w", err)
-	}
-	agentCAs := make([][]byte, 0, len(cas))
-	for _, ca := range cas {
-		agentCAs = append(agentCAs, ca.Raw)
 	}
 	authCfg := cfg.Auth.WithDefaults()
 	return cluster.SharedSettings{
@@ -345,8 +323,6 @@ func sharedSettings(cfg config.Config, cas []*x509.Certificate) (cluster.SharedS
 		EnrollSecret:     cfg.AgentAuth.EnrollSecret,
 		TrustedProxies:   proxies,
 		CORS:             cluster.CORSSettings(cfg.CORS.WithDefaults()),
-		AgentMTLS:        cas != nil,
-		AgentCAs:         agentCAs,
 	}, nil
 }
 
@@ -444,7 +420,7 @@ const (
 // derives at generation 0, and logs what it found (logCredentialSweep). A
 // failure is retried while the term lasts (see [base.NewTermTask]). New runs it
 // only while agent auth is required: with agent_auth.require false podium checks
-// no token and presents none.
+// no token.
 func credentialSweepRunner(logger zerolog.Logger, leadership cluster.Leadership, agents *agent.Service) *base.Runner {
 	return base.NewTermTask("agent-credentials", leadership, logger, func(ctx context.Context) error {
 		res, err := agents.SweepCredentials(ctx)
@@ -499,7 +475,7 @@ func buildMainHandler(cfg config.Config, logger zerolog.Logger, svc services, au
 	}
 	var (
 		secure                 = cookieSecure(cfg.Auth.CookieSecure, resolver)
-		streamLimit            = middleware.NewStreamLimiter(streamsPerIP, resolver)
+		streamLimit            = middleware.NewStreamLimiter(cfg.Streams.MaxPerIP, resolver)
 		logAccess, eventAccess = streamChecks(authModel, logger)
 		apiHandler             = handler.NewAPI(logger, svc.user, svc.access, svc.session, svc.credential, svc.agent, svc.spec, svc.history, svc.desired, svc.logs, feed, eventHub, streamLimit, logAccess, apiOpts...)
 		authMW                 = middleware.Auth(authModel.Verifier, authModel.Session, secure, logger)
@@ -540,10 +516,6 @@ func buildMainHandler(cfg config.Config, logger zerolog.Logger, svc services, au
 	h = m.HTTP("ui")(h)
 	return h, apiHandler
 }
-
-// streamsPerIP caps the concurrent long-lived streams of one client IP: the
-// event stream and the task log streams.
-const streamsPerIP = 10
 
 // streamChecks returns the access re-checks of the two long-lived streams, built
 // on the session service Auth uses: the task log stream needs AgentsGet, like
@@ -592,28 +564,11 @@ func warnForwarding(logger zerolog.Logger, cfg config.Config, backend cluster.Ba
 		Msg(string(backend) + " forwarding runs plaintext: without tls.server a follower forwards the writes it gets, logins, cookies and tokens included, to the leader over plain HTTP and gRPC; set tls.server on every node, tls.forward.ca_file to the CA of the nodes' server certificates, and tls.forward.server_name to a name every one of them carries when the nodes' addresses change")
 }
 
-// outboundTLS builds the client sides of podium's outbound TLS from cfg: client,
-// tls.client's configuration, for the calls to agents, and forward, the same
-// with tls.forward's CA and server name over it, for the forwards of a follower
-// to the leader. Each is nil when nothing configures it: podium then dials
-// agents in plaintext, an https:// endpoint aside, and a follower verifies a
-// leader that serves TLS against the system roots, for the leader's host.
-func outboundTLS(cfg config.Config) (client, forward *tls.Config, err error) {
-	if client, err = cfg.TLS.Client.Build(); err != nil {
-		return nil, nil, err
-	}
-	if forward, err = cfg.TLS.Forward.Build(client); err != nil {
-		return nil, nil, err
-	}
-	return client, forward, nil
-}
-
 // leaderOptions makes a follower forward writes to port on the leader's host:
-// over TLS when tls.server is set (targetTLS), with forwardTLS, the forward
-// configuration of outboundTLS, which verifies the leader's certificate against
-// tls.forward.ca_file, or tls.client.ca_file without one, for
-// tls.forward.server_name, or the leader's host without one, and presents
-// tls.client's certificate when it has one.
+// over TLS when tls.server is set (targetTLS), with forwardTLS, tls.forward's
+// configuration, which verifies the leader's certificate against
+// tls.forward.ca_file, or the system roots without one, for
+// tls.forward.server_name, or the leader's host without one.
 func leaderOptions(port int, targetTLS bool, forwardTLS *tls.Config) middleware.LeaderOptions {
 	return middleware.LeaderOptions{ForwardPort: port, TargetTLS: targetTLS, TLSClientConfig: forwardTLS}
 }
@@ -703,9 +658,9 @@ func agentRPC(method string) string {
 // agentForwarder returns the forwarder of a follower's writes of the agent
 // service, and of the heartbeats of its polls (handler.AgentAPI), with an
 // elected leader, in raft mode and in the database mode; nil in memory. It sends
-// a call through the generated client, over TLS with forwardTLS, the forward
-// configuration of outboundTLS, when the gRPC listener serves TLS (tls.server),
-// as the HTTP listeners forward their writes. The caller closes it.
+// a call through the generated client, over TLS with forwardTLS, tls.forward's
+// configuration, when the gRPC listener serves TLS (tls.server), as the HTTP
+// listeners forward their writes. The caller closes it.
 func agentForwarder(cfg config.Config, leadership cluster.Leadership, forwardTLS *tls.Config) *interceptor.Forwarder {
 	if _, elected := leadership.(cluster.Membership); !elected {
 		return nil

@@ -13,8 +13,8 @@ import (
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 )
 
-// syncParams is what agent-a reports in a poll at the given uptime.
-func syncParams(uptime int64) model.AgentParams {
+// pollParams is what agent-a reports in a poll at the given uptime.
+func pollParams(uptime int64) model.AgentParams {
 	return model.AgentParams{
 		ID:            "agent-a",
 		Name:          "Agent A",
@@ -46,32 +46,32 @@ func TestHeartbeatReportsWhatThePollChanged(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
-		stored bool                                        // the agent has a row before the sync
+		stored bool                                        // the agent has a row before the poll
 		before func(*testing.T, *inmemory.Store, *Service) // changes the row
-		sync   func(*model.AgentParams)                    // changes the sync, which is syncParams(130) otherwise
-		labels map[string]string                           // labels the sync carries itself
+		poll   func(*model.AgentParams)                    // changes the poll, which is pollParams(130) otherwise
+		labels map[string]string                           // labels the poll carries itself
 		keeps  map[string]string                           // labels the row has afterwards
 		want   UpsertResult
 	}{
 		{name: "new agent", want: UpsertResult{Visible: true, Reconnected: true}},
 		{name: "heartbeat", stored: true},
-		{name: "heartbeat at the same uptime", stored: true, sync: func(p *model.AgentParams) { p.UptimeSeconds = 100 }},
+		{name: "heartbeat at the same uptime", stored: true, poll: func(p *model.AgentParams) { p.UptimeSeconds = 100 }},
 		{name: "operator labels survive a heartbeat", stored: true, before: func(t *testing.T, _ *inmemory.Store, svc *Service) {
 			t.Helper()
 			if _, err := svc.PatchLabels(context.Background(), PatchLabels{ID: "agent-a", Labels: map[string]string{"env": "prod"}}); err != nil {
 				t.Fatal(err)
 			}
 		}, keeps: map[string]string{"env": "prod"}},
-		{name: "name", stored: true, sync: func(p *model.AgentParams) { p.Name = "Renamed" }, want: UpsertResult{Visible: true}},
-		{name: "runner added", stored: true, sync: func(p *model.AgentParams) {
+		{name: "name", stored: true, poll: func(p *model.AgentParams) { p.Name = "Renamed" }, want: UpsertResult{Visible: true}},
+		{name: "runner added", stored: true, poll: func(p *model.AgentParams) {
 			p.Capabilities = append(p.Capabilities, model.RunnerCapability{Name: "container"})
 		}, want: UpsertResult{Visible: true}},
-		{name: "runner label", stored: true, sync: func(p *model.AgentParams) { p.Capabilities[0].Labels["zone"] = "us" }, want: UpsertResult{Visible: true}},
-		{name: "runner workload", stored: true, sync: func(p *model.AgentParams) { p.Capabilities[0].Workloads[0].Kind = "Wasm" }, want: UpsertResult{Visible: true}},
-		{name: "label the sync carries", stored: true, labels: map[string]string{"zone": "eu"}, want: UpsertResult{Visible: true}},
-		{name: "inactive agent syncs", stored: true, before: setStatus(enum.AgentStatusInactive), want: UpsertResult{Visible: true, Reconnected: true}},
-		{name: "disconnected agent syncs", stored: true, before: setStatus(enum.AgentStatusDisconnected), want: UpsertResult{Visible: true, Reconnected: true}},
-		{name: "agent restarted", stored: true, sync: func(p *model.AgentParams) { p.UptimeSeconds = 5 }, want: UpsertResult{Reconnected: true}},
+		{name: "runner label", stored: true, poll: func(p *model.AgentParams) { p.Capabilities[0].Labels["zone"] = "us" }, want: UpsertResult{Visible: true}},
+		{name: "runner workload", stored: true, poll: func(p *model.AgentParams) { p.Capabilities[0].Workloads[0].Kind = "Wasm" }, want: UpsertResult{Visible: true}},
+		{name: "label the poll carries", stored: true, labels: map[string]string{"zone": "eu"}, want: UpsertResult{Visible: true}},
+		{name: "inactive agent polls", stored: true, before: setStatus(enum.AgentStatusInactive), want: UpsertResult{Visible: true, Reconnected: true}},
+		{name: "disconnected agent polls", stored: true, before: setStatus(enum.AgentStatusDisconnected), want: UpsertResult{Visible: true, Reconnected: true}},
+		{name: "agent restarted", stored: true, poll: func(p *model.AgentParams) { p.UptimeSeconds = 5 }, want: UpsertResult{Reconnected: true}},
 		{name: "agent returns after lifecycle deleted it", stored: true, before: func(t *testing.T, store *inmemory.Store, _ *Service) {
 			t.Helper()
 			if err := store.DeleteAgent(context.Background(), "agent-a"); err != nil {
@@ -84,7 +84,7 @@ func TestHeartbeatReportsWhatThePollChanged(t *testing.T) {
 			store := storeWithMeta(t)
 			svc := New(store, zerolog.New(io.Discard))
 			if tc.stored {
-				first, err := model.NewAgentFrom(syncParams(100))
+				first, err := model.NewAgentFrom(pollParams(100))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -96,9 +96,9 @@ func TestHeartbeatReportsWhatThePollChanged(t *testing.T) {
 				tc.before(t, store, svc)
 			}
 
-			p := syncParams(130)
-			if tc.sync != nil {
-				tc.sync(&p)
+			p := pollParams(130)
+			if tc.poll != nil {
+				tc.poll(&p)
 			}
 			next, err := model.NewAgentFrom(p)
 			if err != nil {
@@ -115,13 +115,13 @@ func TestHeartbeatReportsWhatThePollChanged(t *testing.T) {
 				t.Fatalf("Heartbeat = %+v, want %+v", got, tc.want)
 			}
 
-			// What the sync reported is stored, whether or not it shows.
+			// What the poll reported is stored, whether or not it shows.
 			stored, err := store.GetAgent(ctx, "agent-a")
 			if err != nil {
 				t.Fatal(err)
 			}
 			if stored.UptimeSeconds() != p.UptimeSeconds || stored.LastSeenAt().Before(next.LastSeenAt()) {
-				t.Fatalf("stored uptime %d, last seen %v, want those of the sync: %d, %v", stored.UptimeSeconds(), stored.LastSeenAt(), p.UptimeSeconds, next.LastSeenAt())
+				t.Fatalf("stored uptime %d, last seen %v, want those of the poll: %d, %v", stored.UptimeSeconds(), stored.LastSeenAt(), p.UptimeSeconds, next.LastSeenAt())
 			}
 			for k, v := range tc.keeps {
 				if got, ok := stored.Label(k); !ok || got != v {
@@ -147,7 +147,7 @@ func TestHeartbeatFailureReportsNothing(t *testing.T) {
 	if got, err := New(inmemory.New(), zerolog.Nop()).Heartbeat(ctx, HeartbeatInput{}); !errors.Is(err, storage.ErrInvalidArgument) || got != (UpsertResult{}) {
 		t.Fatalf("Heartbeat without an agent = %+v, %v, want nothing and ErrInvalidArgument", got, err)
 	}
-	a, err := model.NewAgentFrom(syncParams(100))
+	a, err := model.NewAgentFrom(pollParams(100))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestHeartbeatFailureReportsNothing(t *testing.T) {
 }
 
 // failingUpsert runs transactions on the store it wraps, but fails the write of the
-// agent inside them: by then the callback has worked out what the sync changed,
+// agent inside them: by then the callback has worked out what the poll changed,
 // and has the result in hand.
 type failingUpsert struct {
 	storage.Storage
@@ -189,17 +189,17 @@ func (f failingTx) UpsertAgent(context.Context, *model.Agent) error {
 func TestHeartbeatFailureInsideTheTransactionReportsNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		stored bool // the agent has a row before the sync
-		sync   func(*model.AgentParams)
+		stored bool // the agent has a row before the poll
+		poll   func(*model.AgentParams)
 	}{
 		{name: "new agent"},
-		{name: "renamed agent", stored: true, sync: func(p *model.AgentParams) { p.Name = "Renamed" }},
+		{name: "renamed agent", stored: true, poll: func(p *model.AgentParams) { p.Name = "Renamed" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			store := storeWithMeta(t)
 			if tc.stored {
-				first, err := model.NewAgentFrom(syncParams(100))
+				first, err := model.NewAgentFrom(pollParams(100))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -207,9 +207,9 @@ func TestHeartbeatFailureInsideTheTransactionReportsNothing(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			p := syncParams(130)
-			if tc.sync != nil {
-				tc.sync(&p)
+			p := pollParams(130)
+			if tc.poll != nil {
+				tc.poll(&p)
 			}
 			next, err := model.NewAgentFrom(p)
 			if err != nil {
@@ -228,9 +228,9 @@ func TestHeartbeatFailureInsideTheTransactionReportsNothing(t *testing.T) {
 			stored, err := store.GetAgent(ctx, "agent-a")
 			switch {
 			case tc.stored && (err != nil || stored.UptimeSeconds() != 100):
-				t.Fatalf("the failed sync changed the stored row: %v", err)
+				t.Fatalf("the failed heartbeat changed the stored row: %v", err)
 			case !tc.stored && !errors.Is(err, storage.ErrNotFound):
-				t.Fatalf("the failed sync stored a row: %v", err)
+				t.Fatalf("the failed heartbeat stored a row: %v", err)
 			}
 		})
 	}

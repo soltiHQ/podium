@@ -253,8 +253,8 @@ func TestDeleteAfterIsAFloor(t *testing.T) {
 }
 
 // Deleting an agent drops its row only: its rollouts and its credential stay,
-// for the sync runner and discovery to meet again (see the sync and discovery
-// tests of a deleted agent).
+// for the agent's next poll, which registers it again with that credential and
+// gets those rollouts as its desired state.
 func TestDeletionKeepsRolloutsAndCredential(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, Config{})
@@ -285,8 +285,8 @@ func TestDeletionKeepsRolloutsAndCredential(t *testing.T) {
 	}
 }
 
-// Long after the start, the silence must still run from the agent's last sync, not from the start.
-func TestSteadyStateSilenceRunsFromTheLastSync(t *testing.T) {
+// Long after the start, the silence must still run from the agent's last poll, not from the start.
+func TestSteadyStateSilenceRunsFromTheLastPoll(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		silence time.Duration
@@ -309,7 +309,7 @@ func TestSteadyStateSilenceRunsFromTheLastSync(t *testing.T) {
 }
 
 // A scanned agent with nothing due must not open a transaction: on a store each one is a write that takes the
-// lock that sync's Upsert shares.
+// lock that a poll's heartbeat shares.
 func TestTickOpensNoTransactionForAgentsWithNothingDue(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

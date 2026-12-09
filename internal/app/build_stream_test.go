@@ -28,8 +28,8 @@ import (
 
 // Exercise the composition root, including persisted-session authorization and
 // real HTTP cancellation. Events and task logs must share the same IP budget,
-// streamsPerIP streams. The task log stream of an agent that does not exist
-// answers 404, after it took a slot, which it gives back.
+// streams.max_per_ip streams. The task log stream of an agent that does not
+// exist answers 404, after it took a slot, which it gives back.
 func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -38,6 +38,7 @@ func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 	cfg.Auth.JWTSecret = strings.Repeat("stream-test-only-secret", 2)
 	cfg.Auth.RateAttempts = 1000 // Separate admission pressure from login failures.
 	cfg.Auth = cfg.Auth.WithDefaults()
+	cfg.Streams.MaxPerIP = 2
 	store := inmemory.New()
 	authModel := kit.New(store, cfg.Auth, bcrypt.MinCost)
 	events := event.NewHub(logger)
@@ -146,8 +147,8 @@ func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	occupying := make([]*held, 0, streamsPerIP)
-	for range streamsPerIP {
+	occupying := make([]*held, 0, cfg.Streams.MaxPerIP)
+	for range cfg.Streams.MaxPerIP {
 		occupying = append(occupying, expect(eventPath, allowed, 200))
 	}
 	expect(eventPath, allowed, 429)

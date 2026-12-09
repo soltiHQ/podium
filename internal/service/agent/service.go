@@ -46,8 +46,8 @@ func (refusal) ErrorKind() errkind.Kind { return errkind.FailedPrecondition }
 
 var (
 	// ErrAuthDisabled refuses ResetCredential while agent authentication is off
-	// (agent_auth.require false): podium checks and presents no token, so there is
-	// no credential to reset.
+	// (agent_auth.require false): podium checks no token, so there is no
+	// credential to reset.
 	ErrAuthDisabled = refusal("agent: agent authentication is off, so there is no credential to reset")
 
 	// ErrGenerationExhausted refuses ResetCredential for a derived credential at
@@ -240,7 +240,7 @@ func (s *Service) Tasks(ctx context.Context, agentID string) ([]*model.AgentTask
 //     secret, which the agent got when it was re-provisioned under the current
 //     secret, moves the credential to the current secret, at the same
 //     generation. Without a secret, or with the token of another secret, the
-//     sync is refused with a DerivedCredentialError.
+//     call is refused with a DerivedCredentialError.
 //
 // A missing or wrong token returns ErrUnauthenticated. The read-check-write
 // runs inside one transaction so two concurrent first-contacts can't both
@@ -360,7 +360,7 @@ type CredentialSweep struct {
 // which keeps its enrollment time, and counts what is left (CredentialSweep).
 // It lists the credentials, then converts in one transaction each one that is
 // still such a stored credential when the transaction reads it again; one that
-// a sync converted or changed in between is left as it is. Without a secret it
+// a poll converted or changed in between is left as it is. Without a secret it
 // converts nothing, and a sweep with nothing to convert writes nothing.
 func (s *Service) SweepCredentials(ctx context.Context) (CredentialSweep, error) {
 	creds, err := storage.CollectPages(ctx, func(o storage.ListOptions) (*storage.AgentCredentialListResult, error) {

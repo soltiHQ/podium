@@ -347,12 +347,12 @@ func TestFollowerHTTPWritesLand(t *testing.T) {
 	})
 }
 
-// syncOutcome is how a login attempt ended.
-type syncOutcome string
+// loginOutcome is how a login attempt ended.
+type loginOutcome string
 
 const (
-	unauthenticated syncOutcome = "unauthenticated"
-	limited         syncOutcome = "limited"
+	unauthenticated loginOutcome = "unauthenticated"
+	limited         loginOutcome = "limited"
 )
 
 // A follower refuses a cross-origin browser mutation itself, with the 403 of the
@@ -534,9 +534,9 @@ func TestUntrustedForwardedHeaderIgnored(t *testing.T) {
 		name string
 		// attempt returns how attempt ended, with a forged address of its own: a
 		// login with a wrong password.
-		attempt func(t *testing.T) func(attempt int, token string) syncOutcome
+		attempt func(t *testing.T) func(attempt int, token string) loginOutcome
 	}{
-		{"login", func(t *testing.T) func(int, string) syncOutcome {
+		{"login", func(t *testing.T) func(int, string) loginOutcome {
 			// A user of its own per attempt, so that only the client IP key counts,
 			// each with a cheap hash: an unknown user costs a compare at the full cost.
 			ctx := context.Background()
@@ -554,7 +554,7 @@ func TestUntrustedForwardedHeaderIgnored(t *testing.T) {
 				}
 			}
 			h := mainHandlerOf(t, cfg, leader.store, zerolog.Nop(), leader.leadership, nil)
-			return func(attempt int, _ string) syncOutcome {
+			return func(attempt int, _ string) loginOutcome {
 				form := url.Values{"subject": {fmt.Sprintf("user-%d", attempt)}, "password": {"wrong-password"}}
 				r := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
 				r.Header.Set("Content-Type", formType)
@@ -568,7 +568,7 @@ func TestUntrustedForwardedHeaderIgnored(t *testing.T) {
 				case http.StatusTooManyRequests:
 					return limited
 				}
-				return syncOutcome(fmt.Sprintf("HTTP %d %s", w.Code, w.Body.String()))
+				return loginOutcome(fmt.Sprintf("HTTP %d %s", w.Code, w.Body.String()))
 			}
 		}},
 	} {

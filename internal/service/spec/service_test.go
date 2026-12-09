@@ -720,7 +720,7 @@ func TestPlanTokenChangesWithTargets(t *testing.T) {
 // wasmOnly is runner inventory that cannot run the fixture's Container workload.
 var wasmOnly = []model.RunnerCapability{{Name: "wasm", Workloads: []model.GroupVersionKind{{Group: "solti.io", Version: "v1", Kind: "Wasm"}}}}
 
-// addMissingTarget adds an explicit target that discovery does not know.
+// addMissingTarget adds an explicit target that is no registered agent.
 func addMissingTarget(t *testing.T, svc *Service, _ *inmemory.Store, ts *model.Spec) {
 	t.Helper()
 	ts.SetTargets([]string{"agent-x"})

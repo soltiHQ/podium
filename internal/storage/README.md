@@ -26,6 +26,10 @@ in `cluster.raft.data_dir`. How to run each is in the root `README.md` and
 storage/
 ├── storage.go      store interfaces + aggregate Storage + optional Scanner and Counter
 ├── execution.go    ExecutionStore: the retained terminal runs, and AllExecutions
+├── storemeta.go    StoreMetaStore: the store identity and its revision counter; EnsureStoreMeta, RequireStoreMeta
+├── agenttask.go    AgentTaskStore: the tasks agents reported, orphans included
+├── logrecord.go    LogRecordStore: the task log records, and their usage by run
+├── workloadschema.go WorkloadSchemaStore: the catalog of workload schemas, by fingerprint
 ├── session_clock.go ClockedSessionRotation: refresh rotation at a caller's timestamp
 ├── scan.go         All* helpers: every row of a listing, in one pass when the store is a Scanner;
 │                   CountAgents / CountRollouts, in place when the store is a Counter
@@ -36,7 +40,8 @@ storage/
 ├── readonly.go     MarkReadOnly / IsReadOnly — the contexts a backend's read replica may serve
 │
 ├── inmemory/
-│   ├── storage.go   Store — aggregates GenericStore instances, implements Storage
+│   ├── storage.go   Store — aggregates GenericStore instances, implements Storage; WithSink tells a
+│   │                change feed the keys each commit changed
 │   ├── generic.go   GenericStore[T] — thread-safe CRUD for any domain.Entity[T]
 │   ├── scan.go      Scanner for Store and for its transaction handle
 │   ├── filter.go    concrete filters with builder API (ByLabel, ByStatus, Query …)
@@ -61,6 +66,10 @@ storage/
 ```text
   Storage (aggregate)
   ├── ExecutionStore    Upsert / Get / List / Delete
+  ├── WorkloadSchemaStore  Upsert / Get / List
+  ├── StoreMetaStore    Get / Upsert
+  ├── AgentTaskStore    Upsert / Delete / DeleteByAgent / List
+  ├── LogRecordStore    Append / List / ListRun / Delete / ScanLogUsage
   ├── FilterFactory     BuildExecutionFilter / BuildAgentFilter / BuildUserFilter / BuildRolloutFilter / BuildSpecFilter
   ├── TxStore           WithTx
   ├── AgentStore        Upsert / Get / List / Delete
@@ -230,11 +239,12 @@ It pins:
 
 The groups are subtests, so that a backend can run one at a time
 (`go test -run 'TestContract/Agents'`): `Agents`, `AgentCredentials`, `Specs`,
-`Rollouts`, `Executions`, `Users`, `Credentials`, `Verifiers`, `Sessions`,
-`Roles`, `Pagination`, `Tx`, `Scanner` and `Counter`; the last two skip a store
-that lacks the interface. Every check opens its own store and none runs in
-parallel. The suite imports no backend: the foreign filter and the foreign
-cursor it passes are its own.
+`Rollouts`, `Executions`, `WorkloadSchemas`, `StoreMeta`, `AgentTasks`,
+`LogRecords`, `Users`, `Credentials`, `Verifiers`, `Sessions`, `Roles`,
+`Pagination`, `Tx`, `Scanner` and `Counter`; the last two skip a store that
+lacks the interface. Every check opens its own store and none runs in parallel.
+The suite imports no backend: the foreign filter and the foreign cursor it
+passes are its own.
 
 ## In-memory implementation
 

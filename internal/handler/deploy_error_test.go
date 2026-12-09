@@ -30,7 +30,7 @@ func TestBlockedDeployReportsSafePlacementReasonWithoutSuccess(t *testing.T) {
 		message        string
 	}{
 		{"incompatible runner", true, "Deployment blocked: a target has no compatible runner. Review the placement preview."},
-		{"missing target", false, "Deployment blocked: a target agent is missing from discovery. Review the placement preview."},
+		{"missing target", false, "Deployment blocked: a target agent is not registered. Review the placement preview."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
