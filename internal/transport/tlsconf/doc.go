@@ -4,6 +4,7 @@
 //   - ForwardConfig - a follower forwarding a write to the leader: a CA bundle and a server name that verify the leader's certificate
 //     in place of the system roots and the leader's host.
 //
-// The Build methods return (nil, nil) when TLS is not configured;
-// callers transparently fall back to plaintext - TLS is opt-in.
+// The Build methods return (nil, nil) when their half is not configured. A nil server config serves plaintext: TLS is opt-in.
+// A nil forward config is no plaintext: a follower that forwards over TLS, as it does once the server config is set, verifies the
+// leader against the system roots, for the leader's host.
 package tlsconf

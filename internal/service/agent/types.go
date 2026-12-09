@@ -66,8 +66,7 @@ type UpsertResult struct {
 // IssuedCredential is the credential ResetCredential issued, with its token.
 type IssuedCredential struct {
 	AgentID string
-	// Token is the new token of the agent: the only place podium returns it,
-	// apart from the calls it makes with it.
+	// Token is the new token of the agent: the only place podium returns it.
 	Token string
 	// Derived says whether the credential is derived from the enrollment secret,
 	// which is so while one is set. Then Generation is its generation, at least 1,

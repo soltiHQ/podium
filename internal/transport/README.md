@@ -312,15 +312,18 @@ before, but a health `Watch` (see "gRPC" above).
 ## TLS
 
 `tlsconf` turns PEM file config into `*tls.Config`; the shared `config.TLS`
-block drives it. Both halves are opt-in (empty = plaintext):
+block drives it. Both halves are opt-in:
 
 - `tls.server` → the CP's serving identity for the UI and API listener and the
   agents' gRPC listener. Neither asks for a client certificate: browsers log in,
   and agents authenticate with their bearer token. The ops listener serves plain
-  HTTP.
+  HTTP. Empty, the listeners serve plaintext, and a follower forwards in
+  plaintext.
 - `tls.forward` → how a follower checks the leader it forwards a write to:
   `ca_file` in place of the system roots, `server_name` in place of the leader's
-  host. A follower presents no client certificate.
+  host. A follower presents no client certificate. Empty is no plaintext: a
+  follower that forwards over TLS, as it does with `tls.server`, checks the
+  leader against the system roots, for the leader's host.
 
 Applied uniformly: one server certificate for those listeners, one client config
 for the `Leader` middleware, whose follower forwards writes to the leader over

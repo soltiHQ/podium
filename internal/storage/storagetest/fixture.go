@@ -29,7 +29,7 @@ const (
 	// ExplicitTargets is the number of agents ExplicitSpec lists by ID.
 	ExplicitTargets = 20
 
-	// HeartbeatInterval is the time from each agent's last sync to its
+	// HeartbeatInterval is the time from each agent's last poll to its
 	// staleness deadline.
 	HeartbeatInterval = 30 * time.Second
 

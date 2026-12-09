@@ -213,8 +213,10 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 
 	// TLS: the agents' gRPC listener and the UI listener serve tls.server's
 	// certificate and ask for no client certificate: an agent authenticates with
-	// its token alone. A follower checks the leader it forwards a write to with
-	// tls.forward. Both opt-in (nil = plaintext).
+	// its token alone. Without tls.server (nil) they serve plaintext, and a
+	// follower forwards in plaintext. A follower checks the leader it forwards a
+	// write to over TLS with tls.forward; without it (nil) against the system
+	// roots, for the leader's host.
 	serverTLS, err := cfg.TLS.Server.Build()
 	if err != nil {
 		closeOnError(raftShutdown, eventHub)
