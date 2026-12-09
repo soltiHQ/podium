@@ -239,7 +239,7 @@ func buildCluster(cfg cluster.Config, logger zerolog.Logger, opts ...clusterOpti
 		if _, err := storage.EnsureStoreMeta(o.ctx, inner, now); err != nil {
 			return nil, nil, nil, nil, nil, err
 		}
-		if err := upgrade.Run(o.ctx, inner, now); err != nil {
+		if err := upgrade.Run(o.ctx, inner, now, logger); err != nil {
 			return nil, nil, nil, nil, nil, err
 		}
 		return inner, memory.NewLeadership(), hub, nil, nil, nil
@@ -366,7 +366,7 @@ func seedingRunner(cfg config.Config, logger zerolog.Logger, leadership cluster.
 		if _, err := storage.EnsureStoreMeta(ctx, store, now); err != nil {
 			return err
 		}
-		if err := upgrade.Run(ctx, store, now); err != nil {
+		if err := upgrade.Run(ctx, store, now, logger); err != nil {
 			return err
 		}
 		return bootstrap.Run(ctx, logger, opts, svc.role, svc.user, svc.credential)

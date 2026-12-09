@@ -7,10 +7,11 @@ package upgrade
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"time"
+
+	"github.com/rs/zerolog"
 
 	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
@@ -23,27 +24,46 @@ import (
 // spec has edits that no deploy took.
 const undeployedEdits = "deployed before the agent pull upgrade with undeployed edits; deploy the spec to resume"
 
+// unbuildable begins the error of a rollout deployed before the upgrade whose
+// spec's manifest cannot be built; the error of the build ends it.
+const unbuildable = "deployed before the agent pull upgrade, and its spec's manifest cannot be built: "
+
 // Run upgrades the state of s, in one transaction. A rollout without a
 // manifest gets the manifest of its spec (wire.SpecManifest) when the spec is
 // at the generation the rollout was deployed at, and goes pending at that
 // generation, as its agent has not applied the manifest yet; otherwise it fails
 // with the hint to deploy the spec, and stays out of its agent's desired state
-// until a deploy. A spec that an earlier version soft-deleted
-// (model.Spec.DeletionRequested) is deleted with its rollouts. Each agent whose
-// rollouts got a manifest or were deleted takes the next revision of the store,
-// once (storage.BumpAgentRevision), and the rollouts that got a manifest record
-// it. A rollout whose spec is gone is left as it is, and now is the time of the
-// rollouts Run changes. A rollout that an earlier version was still
-// uninstalling, its intent dropped by the decoders, gets a manifest like any
-// other: its agent takes the old task over under podium's label, and the next
-// deploy of its spec removes it.
+// until a deploy. When the spec's manifest cannot be built, the rollout fails
+// with the build's error instead, which Run logs to logger, and Run goes on. A
+// spec that an earlier version soft-deleted (model.Spec.DeletionRequested) is
+// deleted with its rollouts. Each agent whose rollouts got a manifest or were
+// deleted takes the next revision of the store, once
+// (storage.BumpAgentRevision), and the rollouts that got a manifest record it.
+// A rollout whose spec is gone is left as it is, and now is the time of the
+// rollouts Run changes.
+//
+// The tasks that the earlier version had not uninstalled yet, of a spec it was
+// deleting or of a target it was removing, stay on their agents, unmanaged, as
+// agents touch no task without podium's label. The exception is a removed
+// target whose rollout is at its spec's generation, the spec having changed
+// nothing it runs since its last deploy: the rollout, whose intent the decoders
+// drop, gets a manifest like any other, so that its agent takes the task over
+// under the label and the next deploy of the spec removes it.
 //
 // A second run writes nothing: the first deleted the soft-deleted specs, and
 // Run changes no rollout that holds a manifest, nor one it failed. Without a
-// store meta it writes nothing and returns nil. A spec whose manifest cannot
-// be built fails it with storage.ErrInvalidArgument, as it fails a deploy.
-func Run(ctx context.Context, s storage.Storage, now time.Time) error {
-	return s.WithTx(ctx, func(tx storage.Storage) error {
+// store meta it writes nothing and returns nil.
+func Run(ctx context.Context, s storage.Storage, now time.Time, logger zerolog.Logger) error {
+	// The manifest of each spec, or the error that refused it and how many
+	// rollouts that error failed in this run.
+	type build struct {
+		manifest *taskv1.TaskManifest
+		err      error
+		failed   int
+	}
+	var builds map[string]*build
+	err := s.WithTx(ctx, func(tx storage.Storage) error {
+		builds = map[string]*build{}
 		meta, err := tx.GetStoreMeta(ctx)
 		switch {
 		case errors.Is(err, storage.ErrNotFound):
@@ -65,9 +85,8 @@ func Run(ctx context.Context, s storage.Storage, now time.Time) error {
 		}
 
 		var (
-			manifests = map[string]*taskv1.TaskManifest{}
-			affected  = map[string]bool{}
-			given     = map[string][]*model.Rollout{}
+			affected = map[string]bool{}
+			given    = map[string][]*model.Rollout{}
 		)
 		for _, r := range rollouts {
 			ts := byID[r.SpecID()]
@@ -80,24 +99,28 @@ func Run(ctx context.Context, s storage.Storage, now time.Time) error {
 			case r.Manifest() != nil:
 				continue
 			case ts.Generation() != r.DesiredGeneration():
-				if r.Status() == enum.SyncStatusFailed && r.Error() == undeployedEdits {
-					continue
-				}
-				r.MarkFailed(undeployedEdits)
-				r.SetUpdatedAt(now)
-				if err := tx.UpsertRollout(ctx, r); err != nil {
+				if _, err := fail(ctx, tx, r, undeployedEdits, now); err != nil {
 					return err
 				}
 				continue
 			}
-			m, ok := manifests[ts.ID()]
+			b, ok := builds[ts.ID()]
 			if !ok {
-				if m, err = wire.SpecManifest(ts, meta.ID()); err != nil {
-					return fmt.Errorf("%w: spec %s: %v", storage.ErrInvalidArgument, ts.ID(), err)
-				}
-				manifests[ts.ID()] = m
+				m, err := wire.SpecManifest(ts, meta.ID())
+				b = &build{manifest: m, err: err}
+				builds[ts.ID()] = b
 			}
-			r.SetManifest(m)
+			if b.err != nil {
+				failed, err := fail(ctx, tx, r, unbuildable+b.err.Error(), now)
+				if err != nil {
+					return err
+				}
+				if failed {
+					b.failed++
+				}
+				continue
+			}
+			r.SetManifest(b.manifest)
 			r.MarkPending(r.DesiredGeneration())
 			r.SetUpdatedAt(now)
 			affected[r.AgentID()] = true
@@ -132,4 +155,25 @@ func Run(ctx context.Context, s storage.Storage, now time.Time) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	for _, specID := range slices.Sorted(maps.Keys(builds)) {
+		if b := builds[specID]; b.failed > 0 {
+			logger.Warn().Err(b.err).Str("spec_id", specID).Int("rollouts", b.failed).
+				Msg("upgrade: the manifest of a spec cannot be built, so its rollouts deployed before the upgrade failed: fix the spec and deploy it")
+		}
+	}
+	return nil
+}
+
+// fail marks r failed with reason at now, unless r failed with it already, and
+// reports whether it did.
+func fail(ctx context.Context, tx storage.Storage, r *model.Rollout, reason string, now time.Time) (bool, error) {
+	if r.Status() == enum.SyncStatusFailed && r.Error() == reason {
+		return false, nil
+	}
+	r.MarkFailed(reason)
+	r.SetUpdatedAt(now)
+	return true, tx.UpsertRollout(ctx, r)
 }

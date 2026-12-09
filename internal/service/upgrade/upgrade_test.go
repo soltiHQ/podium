@@ -1,9 +1,12 @@
 package upgrade_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,6 +110,25 @@ func (l *legacy) agent(t *testing.T, id string) {
 // targets the agents targets.
 func (l *legacy) spec(t *testing.T, id string, generation int, deleting bool, targets ...string) {
 	t.Helper()
+	ts := legacySpec(t, id, generation, targets...)
+	ts.SetDeletionRequested(deleting)
+	l.addSpec(t, ts)
+}
+
+// addSpec adds the spec ts.
+func (l *legacy) addSpec(t *testing.T, ts *model.Spec) {
+	t.Helper()
+	m, err := wire.SpecToProto(ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.add(t, 8, m)
+}
+
+// legacySpec is the spec id at generation, which runs the agents' workload and
+// targets the agents targets.
+func legacySpec(t *testing.T, id string, generation int, targets ...string) *model.Spec {
+	t.Helper()
 	ts, err := model.NewSpec(id, "Spec "+id, "slot-"+id)
 	if err != nil {
 		t.Fatal(err)
@@ -115,13 +137,8 @@ func (l *legacy) spec(t *testing.T, id string, generation int, deleting bool, ta
 	ts.SetTargets(targets)
 	ts.SetVersion(generation)
 	ts.SetGeneration(generation)
-	ts.SetDeletionRequested(deleting)
 	ts.SetCreatedAt(created)
-	m, err := wire.SpecToProto(ts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l.add(t, 8, m)
+	return ts
 }
 
 // rollout adds the rollout of the spec specID on the agent agentID, deployed at
@@ -217,7 +234,7 @@ func TestRestoreV4SnapshotThenUpgrade(t *testing.T) {
 	}
 
 	now := time.Unix(1_800_000_000, 0)
-	if err := upgrade.Run(ctx, store, now); err != nil {
+	if err := upgrade.Run(ctx, store, now, zerolog.Nop()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -319,7 +336,7 @@ func TestRestoreV4SnapshotThenUpgrade(t *testing.T) {
 	}
 
 	rollouts := rolloutsOf(t, store)
-	if err := upgrade.Run(ctx, store, now.Add(time.Hour)); err != nil {
+	if err := upgrade.Run(ctx, store, now.Add(time.Hour), zerolog.Nop()); err != nil {
 		t.Fatalf("the second Run: %v", err)
 	}
 	again, err := store.GetStoreMeta(ctx)
@@ -350,7 +367,7 @@ func TestRunWithoutStoreMetaChangesNothing(t *testing.T) {
 	store := l.restore(t)
 	before := rolloutsOf(t, store)
 
-	if err := upgrade.Run(ctx, store, time.Now()); err != nil {
+	if err := upgrade.Run(ctx, store, time.Now(), zerolog.Nop()); err != nil {
 		t.Fatalf("Run without a store meta: %v, want nil", err)
 	}
 	if _, err := store.GetStoreMeta(ctx); !errors.Is(err, storage.ErrNotFound) {
@@ -407,5 +424,186 @@ func TestDeployGivesAPreUpgradeRolloutItsManifest(t *testing.T) {
 	if r.Status() != enum.SyncStatusPending || r.DesiredGeneration() != 2 || a.Revision() != 1 || r.Revision() != 1 || after.Revision() != 1 {
 		t.Fatalf("after Deploy: rollout %s at generation %d recording revision %d, agent at revision %d, store meta at %d; want pending at 2, and one revision, 1, everywhere",
 			r.Status(), r.DesiredGeneration(), r.Revision(), a.Revision(), after.Revision())
+	}
+}
+
+// A target that a deploy dropped before the upgrade, whose task the earlier
+// version had not uninstalled yet, as on an agent that was offline, left a
+// rollout pending with the push path's intent to uninstall, which the decoders
+// drop. When its spec is at the generation of that deploy, the rollout gets the
+// spec's manifest like any other, pending at that generation and at the
+// revision its agent then takes, so that the agent takes the task over under
+// podium's label; the next deploy of the spec deletes the rollout, and its agent
+// takes another revision. When the spec changed what it runs since, the
+// rollout fails like the others and its agent takes no revision; adding the
+// target back and deploying gives the rollout the manifest, and removing the
+// target and deploying again deletes it.
+func TestUnfinishedRemovalComesBackUnderTheLabel(t *testing.T) {
+	ctx := context.Background()
+	l := newLegacy(t)
+	for _, id := range []string{"agent-1", "agent-2", "agent-3"} {
+		l.agent(t, id)
+	}
+	l.spec(t, "spec-current", 2, false, "agent-1")
+	l.spec(t, "spec-edited", 3, false, "agent-1")
+	l.rollout(t, "spec-current", "agent-1", 2, enum.SyncStatusSynced, 2, "", intentNoop)
+	l.rollout(t, "spec-current", "agent-2", 2, enum.SyncStatusPending, 2, "", intentUninstall)
+	l.rollout(t, "spec-edited", "agent-1", 2, enum.SyncStatusSynced, 2, "", intentNoop)
+	l.rollout(t, "spec-edited", "agent-3", 2, enum.SyncStatusPending, 2, "", intentUninstall)
+	store := l.restore(t)
+	meta, err := storage.EnsureStoreMeta(ctx, store, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := upgrade.Run(ctx, store, time.Now(), zerolog.Nop()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	revision := func(agentID string) uint64 {
+		t.Helper()
+		a, err := store.GetAgent(ctx, agentID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.Revision()
+	}
+	rollout := func(specID, agentID string) *model.Rollout {
+		t.Helper()
+		r, err := store.GetRollout(ctx, model.RolloutID(specID, agentID))
+		if err != nil {
+			t.Fatalf("the rollout of %s on %s: %v", specID, agentID, err)
+		}
+		return r
+	}
+	gone := func(what, specID, agentID string) {
+		t.Helper()
+		if _, err := store.GetRollout(ctx, model.RolloutID(specID, agentID)); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("the rollout of %s on %s %s: %v, want it deleted", specID, agentID, what, err)
+		}
+	}
+	specs := spec.New(store, zerolog.Nop())
+	retarget := func(specID string, targets ...string) {
+		t.Helper()
+		ts, err := store.GetSpec(ctx, specID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts.SetTargets(targets)
+		if err := store.UpsertSpec(ctx, ts); err != nil {
+			t.Fatal(err)
+		}
+		if err := specs.Deploy(ctx, specID, nil); err != nil {
+			t.Fatalf("Deploy %s to %v: %v", specID, targets, err)
+		}
+	}
+
+	r := rollout("spec-current", "agent-2")
+	if want := manifestOf(t, store, "spec-current", meta.ID()); !proto.Equal(r.Manifest(), want) || r.Status() != enum.SyncStatusPending ||
+		r.DesiredGeneration() != 2 || r.Revision() == 0 || r.Revision() != revision("agent-2") {
+		t.Fatalf("the unfinished removal after the upgrade: %s at generation %d, revision %d (agent-2 at %d), manifest %v; want pending at 2 with the spec's manifest, at agent-2's new revision",
+			r.Status(), r.DesiredGeneration(), r.Revision(), revision("agent-2"), r.Manifest())
+	}
+	r = rollout("spec-edited", "agent-3")
+	if r.Manifest() != nil || r.Status() != enum.SyncStatusFailed || r.Error() != undeployedEdits || revision("agent-3") != 0 {
+		t.Fatalf("the unfinished removal of an edited spec after the upgrade: %s %q with manifest %v, agent-3 at revision %d; want failed with the hint to deploy, no manifest and no revision",
+			r.Status(), r.Error(), r.Manifest(), revision("agent-3"))
+	}
+
+	took := revision("agent-2")
+	if err := specs.Deploy(ctx, "spec-current", nil); err != nil {
+		t.Fatalf("Deploy spec-current: %v", err)
+	}
+	gone("after the next deploy of its spec", "spec-current", "agent-2")
+	if revision("agent-2") <= took {
+		t.Fatalf("agent-2 at revision %d after the deploy that deleted its rollout, want above %d", revision("agent-2"), took)
+	}
+
+	retarget("spec-edited", "agent-1", "agent-3")
+	r = rollout("spec-edited", "agent-3")
+	if want := manifestOf(t, store, "spec-edited", meta.ID()); !proto.Equal(r.Manifest(), want) || r.Status() != enum.SyncStatusPending || r.DesiredGeneration() != 3 {
+		t.Fatalf("the failed removal once its target is added back and deployed: %s at generation %d with manifest %v; want pending at 3 with the spec's manifest",
+			r.Status(), r.DesiredGeneration(), r.Manifest())
+	}
+	retarget("spec-edited", "agent-1")
+	gone("once its target is removed and deployed again", "spec-edited", "agent-3")
+}
+
+// A spec whose manifest cannot be built, as one with a runner label that no
+// manifest takes, fails its rollouts deployed before the upgrade with the
+// build's error, which Run logs once, at WARN, and the upgrade goes on: the
+// rollout of another spec gets its manifest at its agent's new revision, and
+// Run returns nil. A second run, as at the next leadership term, changes
+// nothing and logs nothing.
+func TestUnbuildableManifestFailsItsRollouts(t *testing.T) {
+	ctx := context.Background()
+	l := newLegacy(t)
+	l.agent(t, "agent-1")
+	l.spec(t, "spec-good", 1, false, "agent-1")
+	bad := legacySpec(t, "spec-bad", 1, "agent-1")
+	bad.SetRunnerLabels(map[string]string{"not a label!": "x"})
+	l.addSpec(t, bad)
+	l.rollout(t, "spec-good", "agent-1", 1, enum.SyncStatusSynced, 1, "", intentNoop)
+	l.rollout(t, "spec-bad", "agent-1", 1, enum.SyncStatusSynced, 1, "", intentNoop)
+	store := l.restore(t)
+	meta, err := storage.EnsureStoreMeta(ctx, store, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, buildErr := wire.SpecManifest(bad, meta.ID())
+	if buildErr == nil {
+		t.Fatal("the manifest of spec-bad builds, want it refused")
+	}
+	var logs bytes.Buffer
+	logger := zerolog.New(&logs)
+
+	if err := upgrade.Run(ctx, store, time.Now(), logger); err != nil {
+		t.Fatalf("Run with a spec whose manifest cannot be built: %v, want nil", err)
+	}
+	a, err := store.GetAgent(ctx, "agent-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := store.GetRollout(ctx, model.RolloutID("spec-good", "agent-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := manifestOf(t, store, "spec-good", meta.ID()); !proto.Equal(good.Manifest(), want) || good.Status() != enum.SyncStatusPending ||
+		good.Revision() != 1 || a.Revision() != 1 {
+		t.Fatalf("the rollout of spec-good: %s at revision %d (agent-1 at %d) with manifest %v; want pending at revision 1 with the spec's manifest",
+			good.Status(), good.Revision(), a.Revision(), good.Manifest())
+	}
+	failed, err := store.GetRollout(ctx, model.RolloutID("spec-bad", "agent-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "deployed before the agent pull upgrade, and its spec's manifest cannot be built: " + buildErr.Error()
+	if failed.Status() != enum.SyncStatusFailed || failed.Error() != want || failed.Manifest() != nil || failed.Revision() != 0 {
+		t.Fatalf("the rollout of spec-bad: %s %q at revision %d with manifest %v; want failed with %q, no manifest and no revision",
+			failed.Status(), failed.Error(), failed.Revision(), failed.Manifest(), want)
+	}
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	var line map[string]any
+	if len(lines) != 1 || json.Unmarshal([]byte(lines[0]), &line) != nil {
+		t.Fatalf("Run logged %q, want one line", logs.String())
+	}
+	if line["level"] != "warn" || line["spec_id"] != "spec-bad" || line["rollouts"] != float64(1) || line["error"] != buildErr.Error() {
+		t.Fatalf("Run logged %v, want a WARN naming spec-bad, its one rollout and the build's error", line)
+	}
+
+	rollouts := rolloutsOf(t, store)
+	logs.Reset()
+	if err := upgrade.Run(ctx, store, time.Now(), logger); err != nil {
+		t.Fatalf("the second Run: %v", err)
+	}
+	again, err := store.GetStoreMeta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Revision() != 1 || logs.Len() != 0 {
+		t.Fatalf("the second Run left the store meta at revision %d and logged %q, want revision 1 and nothing", again.Revision(), logs.String())
+	}
+	for id, was := range rolloutsOf(t, store) {
+		if !proto.Equal(was, rollouts[id]) {
+			t.Errorf("the second Run changed the rollout %s: %v, was %v", id, was, rollouts[id])
+		}
 	}
 }

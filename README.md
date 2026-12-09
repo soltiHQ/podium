@@ -579,8 +579,6 @@ mode: agents of the earlier SDK cannot talk to it, nor it to them.
 - **The store identity** is created on the first leadership term after the
   upgrade, or at the start of a memory node; until then the agents' polls answer
   `Unavailable`, which the SDK retries.
-- **Specs deleted before the upgrade** that were still waiting for their
-  rollouts to finish are removed by the upgrade.
 - **Deployed specs.** The upgrade, which runs right after the store identity is
   created, gives each rollout the manifest of its spec, which its agent's first
   poll gets, and marks the rollout pending until the agent reports the manifest
@@ -588,10 +586,17 @@ mode: agents of the earlier SDK cannot talk to it, nor it to them.
   edit of more than its name or targets, fails instead, and stays out of its
   agent's desired state until the spec is deployed; its error says
   `deployed before the agent pull upgrade with undeployed edits; deploy the spec to resume`.
-- **Unfinished removals.** Targets removed before the upgrade whose uninstall
-  had not finished, for example because the agent was offline, come back as
-  tasks under podium's label: redeploy those specs after the upgrade to remove
-  them.
+- **Unfinished deletions and removals.** The tasks that the earlier version had
+  not uninstalled yet, for example because their agent was offline, stay on
+  their agents, unmanaged by podium, as the SDK touches no task without podium's
+  label: the tasks of the specs deleted before the upgrade, which the upgrade
+  removes with their rollouts. The task of a target removed from a spec comes
+  back under podium's label only when the spec has not changed what it runs
+  since its last deploy: deploy the spec again after the upgrade to remove it.
+  Otherwise the target's rollout fails at the upgrade and its task stays
+  unmanaged: add the target back and deploy, then remove it and deploy again.
+  Let pending deletions and removals finish, with the agents online, before the
+  upgrade; otherwise remove the leftover tasks on the hosts.
 - **Raft** writes version 5 of its codecs, which earlier versions refuse: stop
   every node, upgrade them and start them again, in one full stop and start (see
   [Rolling upgrade](internal/raft/README.md#rolling-upgrade)). **The database
