@@ -303,9 +303,10 @@ func heldUntil(gate <-chan struct{}) func(func(context.Context) error) func(cont
 // of the leader's first term is held, the agent's polls answer Unavailable with
 // a RetryInfo of two seconds, on the leader and through a follower, never with
 // an empty store ID, and no node holds a store identity. Once the work runs,
-// the leader creates the identity once: every node holds the same one, and the
-// agent's poll gets it with the manifest that the upgrade gave its rollout, at
-// the revision the upgrade issued. The next leader, once the first stops and
+// the leader creates the identity once: every node holds the same one and the
+// synced rollout pending with the manifest the upgrade gave it, and the agent's
+// poll gets the identity with that manifest, at the revision the upgrade
+// issued. The next leader, once the first stops and
 // its own term's work is done, holds the identity as it was, created at the
 // same time, and the upgrade it ran again issued no revision.
 func TestRestoreV4SetsStoreIdentityOnce(t *testing.T) {
@@ -359,13 +360,13 @@ func TestRestoreV4SetsStoreIdentityOnce(t *testing.T) {
 	if len(meta.ID()) != 32 || meta.Revision() != 1 {
 		t.Fatalf("store meta %q at revision %d after the first term, want 32 hex characters at revision 1, the upgrade's", meta.ID(), meta.Revision())
 	}
-	nodesHold(t, nodes, "the store identity "+meta.ID()+" and the upgraded rollout", func(s storage.Storage) bool {
+	nodesHold(t, nodes, "the store identity "+meta.ID()+" and the upgraded rollout, pending at revision 1", func(s storage.Storage) bool {
 		m, err := s.GetStoreMeta(ctx)
 		if err != nil || m.ID() != meta.ID() || !m.CreatedAt().Equal(meta.CreatedAt()) {
 			return false
 		}
 		r, err := s.GetRollout(ctx, model.RolloutID("spec-1", "agent-1"))
-		return err == nil && r.Manifest() != nil
+		return err == nil && r.Manifest() != nil && r.Status() == enum.SyncStatusPending && r.DesiredGeneration() == 1 && r.Revision() == meta.Revision()
 	})
 	resp, err := agentClient(t, followers[0].cfg.GRPC.Addr).Poll(asAgent(ctx, "agent-1"), agentPoll("agent-1", "", 0))
 	if err != nil {
@@ -466,10 +467,10 @@ func schema2Body(t *testing.T, body []byte, err error, push map[string]any) []by
 // its first leadership term creates the store identity and runs the upgrade.
 // The user, the role, the credential and its verifier, the session, the specs
 // that remain and the agent's credential are as written, and the agent keeps
-// its row without the endpoint. The rollout deployed at its spec's generation
-// holds the spec's manifest at the revision its agent took; the rollout of a
-// spec edited since fails with the hint to deploy; the spec soft-deleted before
-// the upgrade is gone with its rollout.
+// its row without the endpoint. The rollout synced at its spec's generation
+// holds the spec's manifest, pending at that generation, at the revision its
+// agent took; the rollout of a spec edited since fails with the hint to
+// deploy; the spec soft-deleted before the upgrade is gone with its rollout.
 func TestPostgres0002To0003KeepsData(t *testing.T) {
 	databaseURL := pgtest.NewDatabase(t)
 	db := pgtest.Open(t, databaseURL)
@@ -618,8 +619,9 @@ func TestPostgres0002To0003KeepsData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !proto.Equal(r.Manifest(), want) || r.Revision() != row.Revision() || r.Status() != enum.SyncStatusSynced {
-		t.Errorf("the deployed rollout after the upgrade: %s at revision %d with manifest %v, want synced at %d with %v", r.Status(), r.Revision(), r.Manifest(), row.Revision(), want)
+	if !proto.Equal(r.Manifest(), want) || r.Revision() != row.Revision() || r.Status() != enum.SyncStatusPending || r.DesiredGeneration() != stored.Generation() {
+		t.Errorf("the deployed rollout after the upgrade: %s at generation %d, revision %d, with manifest %v; want pending at %d, revision %d, with %v",
+			r.Status(), r.DesiredGeneration(), r.Revision(), r.Manifest(), stored.Generation(), row.Revision(), want)
 	}
 	r, err = store.GetRollout(ctx, model.RolloutID(edited.ID(), a.ID()))
 	if err != nil {

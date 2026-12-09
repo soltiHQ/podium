@@ -183,10 +183,11 @@ func rolloutsOf(t *testing.T, store storage.Storage) map[string]*raftv1.RolloutM
 
 // A version-4 snapshot restored, its store meta created, the upgrade gives each
 // rollout deployed at its spec's generation the spec's manifest, and the
-// revision its agent then takes, and leaves its status as it was; a rollout of
-// a spec edited since its deploy gets no manifest and fails with the hint to
-// deploy, out of its agent's desired state; a spec soft-deleted before the
-// upgrade is gone with its rollouts. Each agent whose rollouts got a manifest
+// revision its agent then takes, and marks it pending at that generation,
+// whatever it was, an error of the push path dropped: its agent has not applied
+// the manifest yet. A rollout of a spec edited since its deploy gets no
+// manifest and fails with the hint to deploy, out of its agent's desired state;
+// a spec soft-deleted before the upgrade is gone with its rollouts. Each agent whose rollouts got a manifest
 // or were deleted takes one revision, however many it has: agent-2 one for two
 // manifests, agent-3 one for the deleted rollout, and an agent without a row,
 // deleted by the lifecycle, one for its rollout, which records it. agent-4,
@@ -205,7 +206,7 @@ func TestRestoreV4SnapshotThenUpgrade(t *testing.T) {
 	l.rollout(t, "spec-deployed", "agent-1", 2, enum.SyncStatusSynced, 2, "", intentNoop)
 	l.rollout(t, "spec-deployed", "agent-2", 2, enum.SyncStatusPending, 1, "", intentUpdate)
 	l.rollout(t, "spec-deployed", "agent-gone", 2, enum.SyncStatusSynced, 2, "", intentNoop)
-	l.rollout(t, "spec-other", "agent-2", 1, enum.SyncStatusSynced, 1, "", intentNoop)
+	l.rollout(t, "spec-other", "agent-2", 1, enum.SyncStatusFailed, 0, "push failed", intentInstall)
 	l.rollout(t, "spec-edited", "agent-1", 2, enum.SyncStatusSynced, 2, "", intentNoop)
 	l.rollout(t, "spec-edited", "agent-4", 2, enum.SyncStatusFailed, 2, "boom", intentUpdate)
 	l.rollout(t, "spec-deleted", "agent-3", 1, enum.SyncStatusPending, 1, "", intentUninstall)
@@ -246,10 +247,10 @@ func TestRestoreV4SnapshotThenUpgrade(t *testing.T) {
 		status      enum.SyncStatus
 		err         string
 	}{
-		{"spec-deployed", "agent-1", true, enum.SyncStatusSynced, ""},
+		{"spec-deployed", "agent-1", true, enum.SyncStatusPending, ""},
 		{"spec-deployed", "agent-2", true, enum.SyncStatusPending, ""},
-		{"spec-deployed", "agent-gone", true, enum.SyncStatusSynced, ""},
-		{"spec-other", "agent-2", true, enum.SyncStatusSynced, ""},
+		{"spec-deployed", "agent-gone", true, enum.SyncStatusPending, ""},
+		{"spec-other", "agent-2", true, enum.SyncStatusPending, ""},
 		{"spec-edited", "agent-1", false, enum.SyncStatusFailed, undeployedEdits},
 		{"spec-edited", "agent-4", false, enum.SyncStatusFailed, undeployedEdits},
 	} {
@@ -268,6 +269,13 @@ func TestRestoreV4SnapshotThenUpgrade(t *testing.T) {
 		}
 		if want := manifestOf(t, store, tc.spec, meta.ID()); !proto.Equal(r.Manifest(), want) {
 			t.Errorf("the rollout of %s on %s holds manifest %v, want %v", tc.spec, tc.agent, r.Manifest(), want)
+		}
+		ts, err := store.GetSpec(ctx, tc.spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.DesiredGeneration() != ts.Generation() {
+			t.Errorf("the rollout of %s on %s is pending at generation %d, want its spec's %d", tc.spec, tc.agent, r.DesiredGeneration(), ts.Generation())
 		}
 		want, known := revisions[tc.agent]
 		if !known {

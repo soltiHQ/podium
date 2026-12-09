@@ -25,14 +25,18 @@ const undeployedEdits = "deployed before the agent pull upgrade with undeployed 
 
 // Run upgrades the state of s, in one transaction. A rollout without a
 // manifest gets the manifest of its spec (wire.SpecManifest) when the spec is
-// at the generation the rollout was deployed at, and keeps its status;
-// otherwise it fails with the hint to deploy the spec, and stays out of its
-// agent's desired state until a deploy. A spec that an earlier version
-// soft-deleted (model.Spec.DeletionRequested) is deleted with its rollouts.
-// Each agent whose rollouts got a manifest or were deleted takes the next
-// revision of the store, once (storage.BumpAgentRevision), and the rollouts
-// that got a manifest record it. A rollout whose spec is gone is left as it
-// is, and now is the time of the rollouts Run changes.
+// at the generation the rollout was deployed at, and goes pending at that
+// generation, as its agent has not applied the manifest yet; otherwise it fails
+// with the hint to deploy the spec, and stays out of its agent's desired state
+// until a deploy. A spec that an earlier version soft-deleted
+// (model.Spec.DeletionRequested) is deleted with its rollouts. Each agent whose
+// rollouts got a manifest or were deleted takes the next revision of the store,
+// once (storage.BumpAgentRevision), and the rollouts that got a manifest record
+// it. A rollout whose spec is gone is left as it is, and now is the time of the
+// rollouts Run changes. A rollout that an earlier version was still
+// uninstalling, its intent dropped by the decoders, gets a manifest like any
+// other: its agent takes the old task over under podium's label, and the next
+// deploy of its spec removes it.
 //
 // A second run writes nothing: the first deleted the soft-deleted specs, and
 // Run changes no rollout that holds a manifest, nor one it failed. Without a
@@ -94,6 +98,7 @@ func Run(ctx context.Context, s storage.Storage, now time.Time) error {
 				manifests[ts.ID()] = m
 			}
 			r.SetManifest(m)
+			r.MarkPending(r.DesiredGeneration())
 			r.SetUpdatedAt(now)
 			affected[r.AgentID()] = true
 			given[r.AgentID()] = append(given[r.AgentID()], r)

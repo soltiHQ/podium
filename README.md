@@ -583,10 +583,15 @@ mode: agents of the earlier SDK cannot talk to it, nor it to them.
   rollouts to finish are removed by the upgrade.
 - **Deployed specs.** The upgrade, which runs right after the store identity is
   created, gives each rollout the manifest of its spec, which its agent's first
-  poll gets. A rollout whose spec changed what it runs since its last deploy, an
+  poll gets, and marks the rollout pending until the agent reports the manifest
+  applied. A rollout whose spec changed what it runs since its last deploy, an
   edit of more than its name or targets, fails instead, and stays out of its
   agent's desired state until the spec is deployed; its error says
   `deployed before the agent pull upgrade with undeployed edits; deploy the spec to resume`.
+- **Unfinished removals.** Targets removed before the upgrade whose uninstall
+  had not finished, for example because the agent was offline, come back as
+  tasks under podium's label: redeploy those specs after the upgrade to remove
+  them.
 - **Raft** writes version 5 of its codecs, which earlier versions refuse: stop
   every node, upgrade them and start them again, in one full stop and start (see
   [Rolling upgrade](internal/raft/README.md#rolling-upgrade)). **The database
