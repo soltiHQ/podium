@@ -796,7 +796,11 @@ routing condition, as for the API's writes: it is answered `Unavailable` with a
 `RetryInfo` of 2 s, the `x-leader` hint when the leader is known, and the mark
 that makes `UnaryLogger` log the call at WARN, once (`interceptor.HintLeader`).
 A store that cannot serve yet (`storage.ErrUnavailable`), as one without its
-store identity, answers `Unavailable` with a `RetryInfo` of 2 s too.
+store identity, answers `Unavailable` with a `RetryInfo` of 2 s too. So does
+each answer that has the agent call again: a row that is gone, a replica that
+does not hold the agent yet, an agent not registered, logs not resumed in this
+leadership term. `UnaryLogger` logs every `Unavailable` that carries a
+`RetryInfo` at WARN, not ERROR: elections and deletes bring them about.
 
 ### Budgets
 

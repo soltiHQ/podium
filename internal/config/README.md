@@ -480,7 +480,8 @@ SAN for `podium-0.podium:7000`. Replicas whose addresses change, the pod IPs of
 a Deployment, share one certificate that names one host, such as their
 Service's, and set that host as `tls.forward.server_name`. A leader whose
 certificate does not verify gets no write: the follower answers 502 over HTTP,
-`leader unreachable` over gRPC, and logs why, at ERROR. A forward that fails to
+logged at ERROR, and `leader unreachable` over gRPC, with a `RetryInfo` of 2 s,
+logged at WARN, and logs why. A forward that fails to
 connect sent nothing, as at a handover, where the leader that left refuses the
 connection or its pod is gone (a connect gives up after 2 s): the follower waits
 up to 3 s for its view of the leader to move, and serves the write itself once

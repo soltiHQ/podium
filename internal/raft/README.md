@@ -1291,7 +1291,9 @@ to move, and goes to the next leader, or is served by the follower once it
 leads, a `Report` and an `UploadLogs` being safe to repeat; a view that does not
 move leaves `Unavailable` `leader unreachable` with the `x-leader` hint, the
 gRPC address of the leader it tried
-(`TestUnaryLeaderSendsAReportAgainAfterAHandover`). The heartbeat of a poll
+(`TestUnaryLeaderSendsAReportAgainAfterAHandover`). Both of the follower's own
+answers, `leader unreachable` and `not the leader`, carry a `RetryInfo` of 2 s,
+which the SDK waits out before it calls again. The heartbeat of a poll
 waits for no handover: without a reachable leader the poll answers `Unavailable`
 with a `RetryInfo` of 2 s, and the agent polls again. A follower never forwards
 a call that carries `x-podium-forwarded`: it answers it `Unavailable` with the
@@ -1308,8 +1310,9 @@ the mark, and make one hop two. Either mark that a client sets itself only keeps
 its own request from being forwarded, and the leader serves a marked request as
 any other. Either mark counts when it is present, whatever its value.
 `UnaryLogger` logs a `not the leader` answer with the hint at WARN, as the
-access log does a 503 with `X-Leader`, and `leader unreachable`, which keeps its
-hint, at ERROR, as the access log does the 502 of an unreachable leader
+access log does a 503 with `X-Leader`, and every `Unavailable` that carries a
+`RetryInfo` at WARN too, `leader unreachable` included, where the access log
+keeps the 502 of an unreachable leader an ERROR
 (`TestUnaryLoggerLogsRoutingAnswersAtWarn`). A call that `UnaryLeader` passed on
 and that met a leadership error in its handler, such as an agent's report on a
 leader that lost its leadership, gets the hint and the mark from the handler

@@ -100,11 +100,12 @@ refresh token it renews the session (`TestLoggedPathsHideTheSessionID`).
         │   (the metrics interceptor counts and times every unary call, podium_grpc_*;
         │   UnaryAuth / UnaryRequirePermission exist but are not chained yet)
         │   UnaryLeader, raft and the database backend only: a follower forwards a Report or an UploadLogs to the leader (Forwarder,
-        │   never through HTTPS_PROXY) and answers with the leader's answer; any other write is Unavailable, + x-leader when the
-        │   leader is known; a Poll, no write, passes on to the handler, which sends its heartbeat to the leader (Forwarder.Call);
-        │   a call it passes on carries the means to hint the leader, for a handler's leadership error (HintLeader)
-        │   UnaryLogger logs a failed call at ERROR, but a "not the leader" answer with x-leader at WARN
-        │   and a throttle (ResourceExhausted with RetryInfo, status.Throttled) at DEBUG;
+        │   never through HTTPS_PROXY) and answers with the leader's answer; any other write is Unavailable with RetryInfo 2 s,
+        │   + x-leader when the leader is known; a Poll, no write, passes on to the handler, which sends its heartbeat to the
+        │   leader (Forwarder.Call); a call it passes on carries the means to hint the leader, for a handler's leadership error
+        │   (HintLeader)
+        │   UnaryLogger logs a failed call at ERROR, but a "not the leader" answer with x-leader, and an Unavailable with
+        │   RetryInfo, at WARN, and a throttle (ResourceExhausted with RetryInfo, status.Throttled) at DEBUG;
         │   a grpc.health.v1 call at DEBUG whatever its answer
         ▼
   handler/agentapi.go (AgentAPI)
@@ -287,18 +288,24 @@ of a node that does not lead, which refused the call as a forwarded one. The
 heartbeat of a poll, which the agent API sends with `Forwarder.Call`, waits for
 no handover: without a leader it is `Unavailable` with a `RetryInfo` of 2 s, and
 the agent polls again. As for HTTP, it is not sent when no leader is known or
-the gRPC port is unknown, and the raft address is never sent in its place.
+the gRPC port is unknown, and the raft address is never sent in its place. The
+follower's own `Unavailable` answers, `not the leader` and `leader unreachable`,
+carry a `RetryInfo` of 2 s with or without the hint
+(`TestUnaryLeaderAnswersWithTheLeadersGRPCAddress`): the SDK waits it out and
+calls again, where an `Unavailable` without one has it back off.
 
 A `not the leader` answer with the hint is a routing condition, so `UnaryLogger`
-logs it at WARN, where any other failure is an ERROR: an `Unavailable` without
-the hint, and `leader unreachable`, which keeps its hint but is a failure, as
-HTTP logs the 502 of an unreachable leader at ERROR
-(`TestUnaryLoggerLogsRoutingAnswersAtWarn`). A call that `UnaryLeader` passed on
-carries in its context how to ask where the leader is: a handler whose call
-meets a leadership error all the same, as the agent API does on a leader that
-lost its leadership, answers it with `interceptor.HintLeader`, which sets the
-hint of the leader the node knows then, and the mark of a routing answer, so
-`UnaryLogger` logs it at WARN as well; with no leader known it sets neither.
+logs it at WARN. An `Unavailable` that carries a `RetryInfo` tells the client
+when to come back, so `UnaryLogger` logs it at WARN too: the follower's own
+answers, `leader unreachable` included, which HTTP logs as an ERROR 502, and the
+agent API's answers of a node that cannot serve a call yet. An `Unavailable`
+with neither stays an ERROR (`TestUnaryLoggerLogsRoutingAnswersAtWarn`). A call
+that `UnaryLeader` passed on carries in its context how to ask where the leader
+is: a handler whose call meets a leadership error all the same, as the agent API
+does on a leader that lost its leadership, answers it with
+`interceptor.HintLeader`, which sets the hint of the leader the node knows then,
+and the mark of a routing answer, so `UnaryLogger` logs it at WARN as well; with
+no leader known it sets neither.
 `StreamLogger` logs every stream at INFO when it ends, a failed one included, as
 before, but a health `Watch` (see "gRPC" above).
 

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
@@ -18,6 +19,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/transport/clientip"
@@ -40,9 +42,26 @@ const (
 // errForwarderClosed fails the forwards of a Forwarder that Close closed.
 var errForwarderClosed = errors.New("forwarder closed")
 
-// errLeaderUnreachable is the answer to a forward that the leader never answered. forward returns this very
-// value, which UnaryLeader tells from an Unavailable that the leader sent.
-var errLeaderUnreachable = status.Error(codes.Unavailable, "leader unreachable")
+// leaderRetry is the RetryInfo delay of the Unavailable answers UnaryLeader gives itself, as the agent API's
+// Unavailable answers carry: a client comes back once that has passed, at a failover as at any time.
+const leaderRetry = 2 * time.Second
+
+var (
+	// errLeaderUnreachable is the answer to a forward that the leader never answered. forward returns this very
+	// value, which UnaryLeader tells from an Unavailable that the leader sent.
+	errLeaderUnreachable = retryLater("leader unreachable")
+	// errNotLeader is the answer to a write that a follower does not send to a leader.
+	errNotLeader = retryLater("not the leader")
+)
+
+// retryLater is the Unavailable status error with message and a RetryInfo of leaderRetry.
+func retryLater(message string) error {
+	st, err := status.New(codes.Unavailable, message).WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(leaderRetry)})
+	if err != nil {
+		panic(err)
+	}
+	return st.Err()
+}
 
 // LeaderOptions tunes the [UnaryLeader] and [StreamLeader] interceptors.
 type LeaderOptions struct {
@@ -90,6 +109,9 @@ type LeaderOptions struct {
 //     DeadlineExceeded, which is no refusal.
 //   - Any other write on a follower, one that another node forwarded included (see ForwardedKey):
 //     codes.Unavailable "not the leader" with the x-leader hint.
+//
+// Both Unavailable answers carry a RetryInfo of two seconds (leaderRetry), so that a client waits that long and
+// calls again, as it waits out the agent API's own Unavailable answers, rather than backing off.
 //
 // The x-leader hint is the leader's gRPC address, host:port ([cluster.LeaderAddr] with LeaderOptions.Port), in the
 // header metadata. It is not sent when that address cannot be derived: no leader is known, or the port is 0. A call
@@ -162,15 +184,14 @@ func UnaryLeader(leadership cluster.Leadership, opts LeaderOptions) grpc.UnarySe
 			}
 			if err == errLeaderUnreachable {
 				refused(info.FullMethod)
-				// The hint without the not-leader mark: a leader this node cannot reach is a failure, logged at
-				// ERROR, as the HTTP forward logs its 502.
+				// The hint without the not-leader mark: the hint of the leader this node could not reach.
 				setLeaderHint(ctx, leader)
 			}
 			return resp, err
 		}
 		refused(info.FullMethod)
 		hintNotLeader(ctx, leader)
-		return nil, status.Error(codes.Unavailable, "not the leader")
+		return nil, errNotLeader
 	}
 }
 
@@ -196,7 +217,7 @@ func leaderOf(ctx context.Context) string {
 // sets the x-leader hint to the leader's gRPC address as this node knows it then, and marks the call as a routing
 // answer, which UnaryLogger logs at WARN, as it logs a write UnaryLeader refuses. The handler answers the call
 // Unavailable. Without a leader known, or for a call that UnaryLeader did not pass on, it sets nothing, and the call
-// stays a failure, at ERROR, as an Unavailable without the hint is.
+// stays a failure, at ERROR, as an Unavailable without the hint is, unless the answer carries RetryInfo.
 func HintLeader(ctx context.Context) {
 	hintNotLeader(ctx, leaderOf(ctx))
 }
@@ -222,7 +243,7 @@ func setLeaderHint(ctx context.Context, leader string) bool {
 
 // hintNotLeader sets the x-leader hint of a write that a follower does not serve, and marks the hintSlot of ctx
 // once the hint is set: the answer is a routing condition, which UnaryLogger logs at WARN. An unreachable leader
-// sets the hint without the mark, and stays an ERROR.
+// sets the hint without the mark.
 func hintNotLeader(ctx context.Context, leader string) {
 	if !setLeaderHint(ctx, leader) {
 		return

@@ -51,16 +51,18 @@ func (s *logSink) levels(t *testing.T, message string) []string {
 	return levels
 }
 
-// UnaryLogger logs a call at INFO, and one that fails at ERROR, except the
-// "not the leader" answer with the x-leader hint, which it logs at WARN: a write
-// that reached a follower is a routing condition, not a failure of the node, as
-// the HTTP access log has it for a 503 with X-Leader. A follower passes on the
-// routing answer of a node it forwarded to, that node's hint included, and logs
-// it at WARN too, and so does a handler whose call met a leadership error after
-// UnaryLeader passed it on, and that answers it with HintLeader, which gives the
-// hint of the leader the node knows by then. Every other failure stays an
-// ERROR: an Unavailable without the hint, such as a handler's when no leader is
-// known, and "leader unreachable", which keeps its hint, as HTTP's 502 does.
+// UnaryLogger logs a call at INFO, and one that fails at ERROR, except an
+// Unavailable that tells the caller to come back, which it logs at WARN: the
+// "not the leader" answer with the x-leader hint, a routing condition and not a
+// failure of the node, as the HTTP access log has it for a 503 with X-Leader,
+// and an Unavailable with RetryInfo: UnaryLeader's own answers, "leader
+// unreachable" and "not the leader" without a hint, and a handler's, as the
+// agent API answers a call a node cannot serve yet. A follower passes on the
+// answer of a node it forwarded to, that node's hint and details included, and
+// logs it at WARN too, and so does a handler whose call met a leadership error
+// after UnaryLeader passed it on, and that answers it with HintLeader, which
+// gives the hint of the leader the node knows by then. An Unavailable with
+// neither stays an ERROR, such as a handler's when no leader is known.
 func TestUnaryLoggerLogsRoutingAnswersAtWarn(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -87,10 +89,17 @@ func TestUnaryLoggerLogsRoutingAnswersAtWarn(t *testing.T) {
 		}, codes.Unavailable, "10.0.0.3:50051", "warn"},
 		{"a forward the leader never answers", func(t *testing.T, logged grpc.UnaryServerInterceptor) *node {
 			return serve(t, nil, logged, UnaryLeader(&leaderStub{leader: "127.0.0.1:7000"}, LeaderOptions{Port: unreachable, Forwarder: reportForwarder(t)}))
-		}, codes.Unavailable, "127.0.0.1:" + strconv.Itoa(unreachable), "error"},
+		}, codes.Unavailable, "127.0.0.1:" + strconv.Itoa(unreachable), "warn"},
 		{"a write on a follower that knows no leader", func(t *testing.T, logged grpc.UnaryServerInterceptor) *node {
 			return serve(t, nil, logged, UnaryLeader(&leaderStub{}, LeaderOptions{Port: 50051}))
-		}, codes.Unavailable, "", "error"},
+		}, codes.Unavailable, "", "warn"},
+		{"an Unavailable with RetryInfo of the handler", func(t *testing.T, logged grpc.UnaryServerInterceptor) *node {
+			return serve(t, retryInfo(t, codes.Unavailable), logged, UnaryLeader(&leaderStub{leading: true}, LeaderOptions{Port: 50051}))
+		}, codes.Unavailable, "", "warn"},
+		{"an Unavailable with RetryInfo of the leader, forwarded", func(t *testing.T, logged grpc.UnaryServerInterceptor) *node {
+			leader := serve(t, retryInfo(t, codes.Unavailable), UnaryLeader(&leaderStub{leading: true}, LeaderOptions{Port: 50051}))
+			return serve(t, nil, logged, UnaryLeader(&leaderStub{leader: "127.0.0.1:7000"}, LeaderOptions{Port: leader.port, Forwarder: reportForwarder(t)}))
+		}, codes.Unavailable, "", "warn"},
 		{"an Unavailable of the handler", func(t *testing.T, logged grpc.UnaryServerInterceptor) *node {
 			return serve(t, status.Error(codes.Unavailable, "unavailable"), logged, UnaryLeader(&leaderStub{leading: true}, LeaderOptions{Port: 50051}))
 		}, codes.Unavailable, "", "error"},
@@ -150,8 +159,9 @@ func retryInfo(t *testing.T, code codes.Code) error {
 // than its share and was told when to come back, which any client can cause at
 // will, so UnaryLogger logs it at DEBUG, one line per call, not as the ERROR of a
 // failed call. Any other ResourceExhausted stays an ERROR, and only
-// ResourceExhausted is a throttle. A follower passes on the leader's answer with
-// its details, and logs a forwarded throttle at DEBUG too.
+// ResourceExhausted is a throttle: RetryInfo on a code other than it and
+// Unavailable leaves an ERROR. A follower passes on the leader's answer with its
+// details, and logs a forwarded throttle at DEBUG too.
 func TestUnaryLoggerLogsAThrottleAtDebug(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -170,8 +180,8 @@ func TestUnaryLoggerLogsAThrottleAtDebug(t *testing.T) {
 			return serve(t, status.Error(codes.ResourceExhausted, "rate limited"), logged, UnaryLeader(&leaderStub{leading: true}, LeaderOptions{Port: 50051}))
 		}, codes.ResourceExhausted, "error"},
 		{"RetryInfo on another code", func(t *testing.T, logged grpc.UnaryServerInterceptor) *node {
-			return serve(t, retryInfo(t, codes.Unavailable), logged, UnaryLeader(&leaderStub{leading: true}, LeaderOptions{Port: 50051}))
-		}, codes.Unavailable, "error"},
+			return serve(t, retryInfo(t, codes.Aborted), logged, UnaryLeader(&leaderStub{leading: true}, LeaderOptions{Port: 50051}))
+		}, codes.Aborted, "error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := &logSink{}

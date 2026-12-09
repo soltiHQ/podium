@@ -374,12 +374,12 @@ func TestForwarderKeepsOneConnectionPerLeader(t *testing.T) {
 }
 
 // A follower answers a write it does not get an answer to from the leader with
-// Unavailable, and the x-leader hint whenever it can derive the leader's gRPC
-// address: the host of the leader's raft address with the port of its own gRPC
-// listener. A write it forwards and the leader never answers is "leader
-// unreachable"; any other is "not the leader", a call another node forwarded
-// included, which goes no further. Reads, and writes on the leader, are served
-// where they arrive.
+// Unavailable, a RetryInfo of two seconds, and the x-leader hint whenever it
+// can derive the leader's gRPC address: the host of the leader's raft address
+// with the port of its own gRPC listener. A write it forwards and the leader
+// never answers is "leader unreachable"; any other is "not the leader", a call
+// another node forwarded included, which goes no further. Reads, and writes on
+// the leader, are served where they arrive.
 func TestUnaryLeaderAnswersWithTheLeadersGRPCAddress(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -434,6 +434,9 @@ func TestUnaryLeaderAnswersWithTheLeadersGRPCAddress(t *testing.T) {
 			if status.Code(err) != tc.code || (err != nil && status.Convert(err).Message() != tc.message) {
 				t.Fatalf("Report: %v, want %v %q", err, tc.code, tc.message)
 			}
+			if delay, ok := retryDelay(err); err != nil && (!ok || delay != 2*time.Second) {
+				t.Fatalf("Report: RetryInfo %v (%v), want 2s", delay, ok)
+			}
 			if got := header.Get(LeaderKey); (tc.hint == "" && len(got) != 0) || (tc.hint != "" && (len(got) != 1 || got[0] != tc.hint)) {
 				t.Fatalf("x-leader %q, want %q", got, tc.hint)
 			}
@@ -446,6 +449,16 @@ func TestUnaryLeaderAnswersWithTheLeadersGRPCAddress(t *testing.T) {
 			}
 		})
 	}
+}
+
+// retryDelay returns the RetryInfo delay of err, and whether it carries one.
+func retryDelay(err error) (time.Duration, bool) {
+	for _, detail := range status.Convert(err).Details() {
+		if info, ok := detail.(*errdetails.RetryInfo); ok {
+			return info.GetRetryDelay().AsDuration(), true
+		}
+	}
+	return 0, false
 }
 
 // headerStream is a server stream that keeps the header metadata set on it.
