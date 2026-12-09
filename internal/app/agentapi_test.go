@@ -52,17 +52,38 @@ func agentPoll(id, storeID string, revision uint64) *agentv1.PollRequest {
 // agent retries while the leader is not ready, and returns the answer.
 func registered(t *testing.T, client agentv1.AgentServiceClient, id string) *agentv1.PollResponse {
 	t.Helper()
+	return registeredWith(t, client, agentPoll(id, "", 0))
+}
+
+// registeredWith is registered with poll, the poll of the agent it names.
+func registeredWith(t *testing.T, client agentv1.AgentServiceClient, poll *agentv1.PollRequest) *agentv1.PollResponse {
+	t.Helper()
 	var (
 		resp *agentv1.PollResponse
 		err  error
 	)
-	waitFor(t, 15*time.Second, id+" registered with a poll", func() bool {
+	waitFor(t, 15*time.Second, poll.GetId()+" registered with a poll", func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		resp, err = client.Poll(asAgent(ctx, id), agentPoll(id, "", 0))
+		resp, err = client.Poll(asAgent(ctx, poll.GetId()), poll)
 		return err == nil
 	})
 	return resp
+}
+
+// largeFullReport is a full report of 10 MiB of the agent id, which applied the
+// store and the revision of resp: 320 tasks whose errors run to failure, 32
+// KiB.
+func largeFullReport(id string, resp *agentv1.PollResponse) (report *agentv1.ReportRequest, failure string) {
+	failure = strings.Repeat("x", 32<<10)
+	report = &agentv1.ReportRequest{AgentId: id, StoreId: resp.GetStoreId(), AppliedRevision: resp.GetRevision(), Full: true}
+	for i := range 320 {
+		report.Tasks = append(report.Tasks, &agentv1.TaskReport{
+			Name: fmt.Sprintf("task-%03d", i), Uid: "uid", Generation: 1,
+			Status: &taskv1.TaskStatus{ObservedGeneration: 1, Phase: taskv1.TaskPhase_TASK_PHASE_FAILED, Error: &failure},
+		})
+	}
+	return report, failure
 }
 
 // The agents' gRPC listener takes in a message of up to 64 MiB: a full report
@@ -73,14 +94,7 @@ func TestReportAcceptsLargeFullSnapshot(t *testing.T) {
 	client := agentClient(t, r.app.grpc.Addr())
 	resp := registered(t, client, "agent-1")
 
-	failure := strings.Repeat("x", 32<<10)
-	report := &agentv1.ReportRequest{AgentId: "agent-1", StoreId: resp.GetStoreId(), AppliedRevision: resp.GetRevision(), Full: true}
-	for i := range 320 {
-		report.Tasks = append(report.Tasks, &agentv1.TaskReport{
-			Name: fmt.Sprintf("task-%03d", i), Uid: "uid", Generation: 1,
-			Status: &taskv1.TaskStatus{ObservedGeneration: 1, Phase: taskv1.TaskPhase_TASK_PHASE_FAILED, Error: &failure},
-		})
-	}
+	report, failure := largeFullReport("agent-1", resp)
 	if _, err := client.Report(asAgent(context.Background(), "agent-1"), report); err != nil {
 		t.Fatalf("a full report of 10 MiB: %v", err)
 	}

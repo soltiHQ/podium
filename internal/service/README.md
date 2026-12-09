@@ -22,6 +22,7 @@ service/
 ├── role/             role CRUD
 ├── session/          session retrieval, revocation, bulk deletion
 ├── spec/             spec CRUD, deployment (rollouts with the deployed manifest), placement, rollout queries
+├── upgrade/          the state a podium before agent pull wrote, upgraded at each leadership term: manifests for its rollouts, its soft-deleted specs deleted
 ├── user/             user CRUD, cascading deletion, role validation, permission ceilings, last admin
 └── workload/         the catalog of the workload schemas agents offer
 ```
@@ -29,7 +30,8 @@ service/
 ## Service anatomy
 
 Most sub-packages follow the same structure; `desired`, `report` and `logs` keep
-their types in `service.go`:
+their types in `service.go`, and `upgrade` has no service, only its function
+`Run`:
 
 ```text
 <pkg>/

@@ -109,9 +109,11 @@ node always has (`ErrNoDataDir` otherwise), and the password policy for a set
 task of `runner/base`, runs the whole bootstrap at the start of each leadership
 term of the node, once the term's barrier saw every committed write applied,
 after it created the store identity, which the agents' desired state needs,
-unless the state holds one (`storage.EnsureStoreMeta`). A quorum that forms long
-after its nodes started still seeds, at its first leadership gain. A later term
-finds the administrator seeded and the identity there, and changes nothing.
+unless the state holds one (`storage.EnsureStoreMeta`), and upgraded what an
+earlier version wrote (`upgrade.Run`). A quorum that forms long after its nodes
+started still seeds, at its first leadership gain. A later term finds the
+administrator seeded, the identity there and nothing to upgrade, and changes
+nothing.
 
 - A run that fails while the node leads logs one WARN,
   `runner task failed: retrying`, with the error, and runs again after a pause

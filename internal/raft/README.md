@@ -425,8 +425,8 @@ writes commands and snapshots in version 5, which earlier versions cannot read,
 and reads versions 3, 4 and 5, dropping the push path's fields of 3 and 4 (an
 agent's endpoint, a rollout's intent and attempts). Stop all three nodes,
 upgrade them and start them again, in one full stop and start; the leader of the
-first term creates the store identity. See "Upgrading to agent pull" in the
-top-level `README.md`.
+first term creates the store identity and upgrades the state the earlier version
+wrote. See "Upgrading to agent pull" in the top-level `README.md`.
 
 Earlier versions ran the transport on plain TCP, and a node on TLS and a node on
 plain TCP cannot reach each other (`TestRaftRefusesPeerWithoutClusterCert`): a
@@ -567,11 +567,11 @@ term wrote. A function that returns while the node still leads runs again, after
 another barrier, so it must return only once its context ends: one that returns
 early runs again and again, and each barrier is an entry in the raft log. The
 background runners use it: the lifecycle and history runners tick until the term
-ends, and the `bootstrap` runner creates the store identity and seeds at its
-start and then waits for the term to end, see `internal/bootstrap/README.md`;
-nothing waits for a leader at start. A barrier that fails while the node still
-leads, one that timed out on a slow quorum for instance, is no leadership loss:
-one WARN,
+ends, and the `bootstrap` runner creates the store identity, runs the upgrade
+and seeds at its start and then waits for the term to end, see
+`internal/bootstrap/README.md`; nothing waits for a leader at start. A barrier
+that fails while the node still leads, one that timed out on a slow quorum for
+instance, is no leadership loss: one WARN,
 `raft: the applied state is not ready at the start of a leadership term: waiting again`,
 a pause of a second, and another barrier, as long as the term lasts
 (`TestWhenLeaderRetriesAFailedWaitReady`). Only the caller's context, a raft

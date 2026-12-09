@@ -80,11 +80,12 @@ outages and failovers aside. See [Raft cluster](#raft-cluster) and
 What runs where, in `raft` and `database`:
 
 - **On the leader only:** the lifecycle runner, the pruning of the history and
-  the logs, the agent credential sweep and the seeding of the store identity and
-  of the first administrator, at the start of each term; and every write: users,
-  specs, deploys, the agents' heartbeats, reports and log uploads. A replica
-  that receives a write forwards it to the leader, or answers 503 while it knows
-  no leader.
+  the logs, the agent credential sweep and the seeding of the store identity,
+  the upgrade of an earlier version's state and the seeding of the first
+  administrator, at the start of each term; and every write: users, specs,
+  deploys, the agents' heartbeats, reports and log uploads. A replica that
+  receives a write forwards it to the leader, or answers 503 while it knows no
+  leader.
 - **On any replica:** the reads of the UI and the REST API, the agents' polls,
   which wait on the replica once the leader wrote their heartbeat, the event and
   log streams of the clients connected to it, and `/livez`, `/readyz`,
@@ -580,6 +581,12 @@ mode: agents of the earlier SDK cannot talk to it, nor it to them.
   `Unavailable`, which the SDK retries.
 - **Specs deleted before the upgrade** that were still waiting for their
   rollouts to finish are removed by the upgrade.
+- **Deployed specs.** The upgrade, which runs right after the store identity is
+  created, gives each rollout the manifest of its spec, which its agent's first
+  poll gets. A rollout whose spec changed what it runs since its last deploy, an
+  edit of more than its name or targets, fails instead, and stays out of its
+  agent's desired state until the spec is deployed; its error says
+  `deployed before the agent pull upgrade with undeployed edits; deploy the spec to resume`.
 - **Raft** writes version 5 of its codecs, which earlier versions refuse: stop
   every node, upgrade them and start them again, in one full stop and start (see
   [Rolling upgrade](internal/raft/README.md#rolling-upgrade)). **The database

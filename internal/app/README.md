@@ -52,7 +52,8 @@ func DropSchema(ctx, cfg, logger, wait, opts...) error // podium drop-schema: dr
   agent credentials that the enrollment secret derives and logs how many are
   stored or unusable, see "Enrollment secret" in `internal/config/README.md`;
   and in raft mode and in the database mode bootstrap, which also creates the
-  store identity, and config-check, which compares the settings every replica
+  store identity and runs the upgrade of an earlier version's state
+  (`upgrade.Run`), and config-check, which compares the settings every replica
   must share with the leader's, see "Configuration drift" in
   `internal/raft/README.md`: a raft node fetches the leader's digests over the
   raft port, a database replica reads them from the leader's row of the replica
@@ -203,7 +204,7 @@ through it (`watchedLeadership`), as nothing else shows that work's end.
   sharedSettings().Digests()      ← raft and database only: the digests of the settings every replica must share
         │
         ▼
-  buildCluster()                  ← store + leadership + event-hub (+ Raft node, answering its peers with the digests, and its raftpkg.Admin if cfg.Cluster.Backend=raft; + the database mode's pools, leadership, store, events transport, change listener and ping, the store within the startup retry, if database; memory: the store identity)
+  buildCluster()                  ← store + leadership + event-hub (+ Raft node, answering its peers with the digests, and its raftpkg.Admin if cfg.Cluster.Backend=raft; + the database mode's pools, leadership, store, events transport, change listener and ping, the store within the startup retry, if database; memory: the store identity and the upgrade)
         │
         ▼
   kit.New(store, cfg.Auth)        ← auth composition root (JWT, sessions, RBAC, rate-limit)

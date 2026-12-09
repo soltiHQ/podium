@@ -43,6 +43,7 @@ import (
 	"github.com/soltiHQ/control-plane/internal/service/role"
 	"github.com/soltiHQ/control-plane/internal/service/session"
 	"github.com/soltiHQ/control-plane/internal/service/spec"
+	"github.com/soltiHQ/control-plane/internal/service/upgrade"
 	"github.com/soltiHQ/control-plane/internal/service/user"
 	"github.com/soltiHQ/control-plane/internal/service/workload"
 	"github.com/soltiHQ/control-plane/internal/storage"
@@ -215,7 +216,8 @@ func withChangeFeed(f *changefeed.Feed) clusterOption {
 // and, in raft mode, the node's cluster administration, which the cluster service
 // changes the membership through and which gives the node's configuration check
 // (nil in memory and in the database mode). A memory store gets its store meta
-// here; on raft and in the database mode the leader creates it (seedingRunner).
+// here, and then the upgrade (upgrade.Run); on raft and in the database mode the
+// leader runs both (seedingRunner).
 // The change feed learns the keys of the store's commits from the in-memory
 // store in memory, from the inner store that a raft node's FSM applies every
 // command through on every node, and in the database mode from the change
@@ -233,7 +235,11 @@ func buildCluster(cfg cluster.Config, logger zerolog.Logger, opts ...clusterOpti
 	switch cfg.Backend {
 	case "", cluster.BackendMemory:
 		logger.Warn().Msg("backend memory: control-plane state will be lost on restart")
-		if _, err := storage.EnsureStoreMeta(o.ctx, inner, time.Now()); err != nil {
+		now := time.Now()
+		if _, err := storage.EnsureStoreMeta(o.ctx, inner, now); err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		if err := upgrade.Run(o.ctx, inner, now); err != nil {
 			return nil, nil, nil, nil, nil, err
 		}
 		return inner, memory.NewLeadership(), hub, nil, nil, nil
@@ -344,8 +350,9 @@ func bootstrapOptions(cfg config.Config) bootstrap.Options {
 // replica of the database mode. At the start of each leadership term of the
 // replica, once the term's WaitReady saw every committed write applied (the
 // database mode's terms need no wait), it creates the store meta through store
-// unless the state holds one (storage.EnsureStoreMeta), then runs the whole
-// bootstrap.Run: the built-in roles are reconciled to this replica's
+// unless the state holds one (storage.EnsureStoreMeta), upgrades what an
+// earlier version wrote (upgrade.Run), which a later term finds done, then runs
+// the whole bootstrap.Run: the built-in roles are reconciled to this replica's
 // definitions, and the administrator is seeded only when the user table is
 // empty or a first seed stopped halfway, through the store, whose writes only
 // the leader makes. It retries a failure while the replica leads, and leaves a
@@ -355,7 +362,11 @@ func bootstrapOptions(cfg config.Config) bootstrap.Options {
 func seedingRunner(cfg config.Config, logger zerolog.Logger, leadership cluster.Leadership, store storage.Storage, svc services) *base.Runner {
 	opts := bootstrapOptions(cfg)
 	return base.NewTermTask("bootstrap", leadership, logger, func(ctx context.Context) error {
-		if _, err := storage.EnsureStoreMeta(ctx, store, time.Now()); err != nil {
+		now := time.Now()
+		if _, err := storage.EnsureStoreMeta(ctx, store, now); err != nil {
+			return err
+		}
+		if err := upgrade.Run(ctx, store, now); err != nil {
 			return err
 		}
 		return bootstrap.Run(ctx, logger, opts, svc.role, svc.user, svc.credential)
