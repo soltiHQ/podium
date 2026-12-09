@@ -189,7 +189,7 @@ func writeRecords(ctx context.Context, t *testing.T, svc *Service, records ...*m
 func archived(t *testing.T, s storage.Storage) map[string]bool {
 	t.Helper()
 	if c, ok := s.(*countedStore); ok {
-		s = c.counting.Storage
+		s = c.Storage
 	}
 	ids := make(map[string]bool)
 	for _, row := range all(t, s) {
@@ -202,7 +202,7 @@ func archived(t *testing.T, s storage.Storage) map[string]bool {
 // under s, outside its counters, so that writes may run at once: what a report
 // does, without a test's helpers, which may not fail a test from a goroutine.
 func recordAlone(ctx context.Context, svc *Service, s *countedStore, records ...*model.ExecutionRecord) error {
-	return s.counting.Storage.WithTx(ctx, func(tx storage.Storage) error { return svc.RecordInTx(ctx, tx, records) })
+	return s.Storage.WithTx(ctx, func(tx storage.Storage) error { return svc.RecordInTx(ctx, tx, records) })
 }
 
 func all(t *testing.T, s storage.Storage) []*model.ExecutionRecord {
