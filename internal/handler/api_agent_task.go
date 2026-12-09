@@ -45,7 +45,7 @@ func (a *API) AgentTaskDetail(w http.ResponseWriter, r *http.Request) {
 		response.FromError(w, r, mode, err)
 		return
 	}
-	mine, orphans, err := a.agentTasks(r.Context(), agentID)
+	views, err := a.agentTasks(r.Context(), agentID)
 	if err != nil {
 		a.logger.Error().Err(err).Str("agent_id", agentID).Msg("agent task: read failed")
 		response.FromError(w, r, mode, err)
@@ -53,7 +53,7 @@ func (a *API) AgentTaskDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	var detail restv1.AgentTaskDetail
 	found := false
-	for _, t := range slices.Concat(mine, orphans) {
+	for _, t := range slices.Concat(views.mine, views.orphans) {
 		if t.ID == name {
 			detail.Task, found = t, true
 			break

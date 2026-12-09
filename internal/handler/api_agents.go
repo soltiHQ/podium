@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/soltiHQ/control-plane/domain/enum"
@@ -232,7 +234,8 @@ func (a *API) agentResetCredential(w http.ResponseWriter, r *http.Request, mode 
 // time by name: limit of them after the name cursor, and the cursor of the next
 // page. A task of a rollout that podium manages carries it, and its slot is the
 // one of the rollout's manifest. The query filters by the exact slot and phase
-// (status). The page shows the agent's orphans apart; the list leaves them out.
+// (status). The page shows apart the agent's orphans and the rollouts whose task
+// it has not reported; the list leaves them out.
 func (a *API) agentTasksList(w http.ResponseWriter, r *http.Request, mode httpctx.RenderMode, agentID string) {
 	ag, err := a.agentSVC.Get(r.Context(), agentID)
 	if err != nil {
@@ -244,7 +247,7 @@ func (a *API) agentTasksList(w http.ResponseWriter, r *http.Request, mode httpct
 		response.FromError(w, r, mode, err)
 		return
 	}
-	mine, orphans, err := a.agentTasks(r.Context(), agentID)
+	views, err := a.agentTasks(r.Context(), agentID)
 	if err != nil {
 		a.logger.Error().Err(err).Str("agent_id", agentID).Msg("agent tasks: read failed")
 		response.FromError(w, r, mode, err)
@@ -259,7 +262,7 @@ func (a *API) agentTasksList(w http.ResponseWriter, r *http.Request, mode httpct
 		limit  = storage.NormalizeLimit(queryInt(r, "limit", 0))
 		page   = restv1.AgentTaskList{Tasks: []restv1.AgentTask{}}
 	)
-	for _, t := range mine {
+	for _, t := range views.mine {
 		if (slot != "" && t.Slot != slot) || (status != "" && t.Status != status) {
 			continue
 		}
@@ -274,7 +277,7 @@ func (a *API) agentTasksList(w http.ResponseWriter, r *http.Request, mode httpct
 	}
 	response.OK(w, r, mode, &responder.View{
 		Data: page,
-		Component: contentAgent.Tasks(agentID, page, orphans, slot, contentAgent.TasksView{
+		Component: contentAgent.Tasks(agentID, page, views.orphans, views.unreported, slot, contentAgent.TasksView{
 			Policy: policy.BuildAgentDetail(a.identity(r)),
 			Active: ag.Status() == enum.AgentStatusActive,
 			Now:    time.Now(),
@@ -317,21 +320,28 @@ func orphaned(t *model.AgentTask, storeID string) bool {
 	return storeID != "" && t.Orphan(storeID)
 }
 
-// agentTasks returns what the agent agentID reported, as REST tasks: the tasks
-// of this store, by name, each with the rollout that manages it, the agent's
-// rollout of the task's spec that holds a manifest, and apart the orphans.
-func (a *API) agentTasks(ctx context.Context, agentID string) (mine, orphans []restv1.AgentTask, err error) {
+// taskViews is what the store holds of the tasks of an agent, as REST tasks:
+// mine, the tasks it reported of this store, by name, each with the rollout
+// that manages it, the agent's rollout of the task's spec that holds a
+// manifest; orphans, the tasks of other stores; and unreported, by task name,
+// the managing rollouts whose task it has not reported.
+type taskViews struct {
+	mine, orphans, unreported []restv1.AgentTask
+}
+
+// agentTasks returns the taskViews of the agent agentID.
+func (a *API) agentTasks(ctx context.Context, agentID string) (taskViews, error) {
 	storeID, err := a.storeID(ctx)
 	if err != nil {
-		return nil, nil, err
+		return taskViews{}, err
 	}
 	tasks, err := a.agentSVC.Tasks(ctx, agentID)
 	if err != nil {
-		return nil, nil, err
+		return taskViews{}, err
 	}
 	rollouts, err := a.specSVC.Rollouts(ctx, storage.RolloutQueryCriteria{AgentID: agentID})
 	if err != nil {
-		return nil, nil, err
+		return taskViews{}, err
 	}
 	managing := make(map[string]*model.Rollout, len(rollouts))
 	for _, ro := range rollouts {
@@ -339,13 +349,19 @@ func (a *API) agentTasks(ctx context.Context, agentID string) (mine, orphans []r
 			managing[wire.TaskNameForSpec(ro.SpecID())] = ro
 		}
 	}
-	mine = make([]restv1.AgentTask, 0, len(tasks))
+	views := taskViews{mine: make([]restv1.AgentTask, 0, len(tasks))}
 	for _, t := range tasks {
+		ro := managing[t.Name()]
+		delete(managing, t.Name())
 		if orphaned(t, storeID) {
-			orphans = append(orphans, wire.AgentTaskToREST(t, nil))
+			views.orphans = append(views.orphans, wire.AgentTaskToREST(t, nil))
 			continue
 		}
-		mine = append(mine, wire.AgentTaskToREST(t, managing[t.Name()]))
+		views.mine = append(views.mine, wire.AgentTaskToREST(t, ro))
 	}
-	return mine, orphans, nil
+	for _, ro := range managing {
+		views.unreported = append(views.unreported, wire.RolloutTaskToREST(ro))
+	}
+	slices.SortFunc(views.unreported, func(x, y restv1.AgentTask) int { return strings.Compare(x.ID, y.ID) })
+	return views, nil
 }

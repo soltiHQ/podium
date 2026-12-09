@@ -88,6 +88,20 @@ func (f *apiFixture) cancelEpoch(t *testing.T, specID, agentID string) uint64 {
 	return ro.CancelEpoch()
 }
 
+// changeRollout applies change to the rollout of the spec specID on the agent
+// agentID and stores it.
+func (f *apiFixture) changeRollout(t *testing.T, specID, agentID string, change func(*model.Rollout)) {
+	t.Helper()
+	ro, err := f.store.GetRollout(context.Background(), model.RolloutID(specID, agentID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(ro)
+	if err = f.store.UpsertRollout(context.Background(), ro); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // storedAgent returns the row of the agent id.
 func (f *apiFixture) storedAgent(t *testing.T, id string) *model.Agent {
 	t.Helper()
@@ -188,6 +202,54 @@ func TestAgentTasksListFromStore(t *testing.T) {
 
 	if w := f.do(http.MethodGet, "/api/v1/agents/nobody/tasks", "", viewer); w.Code != http.StatusNotFound {
 		t.Errorf("tasks of an unknown agent: %d %s, want 404", w.Code, w.Body.String())
+	}
+}
+
+// The page lists apart the rollouts of the agent whose task it has not
+// reported: a deploy the agent did not apply shows the task's name and slot and
+// the rollout's status, with the hint once it has been pending for more than 2
+// min while the agent is active, and a failed one shows its error. The list
+// itself holds the reported tasks only.
+func TestAgentTasksListShowsRolloutsTheAgentHasNotReported(t *testing.T) {
+	f := newAPIFixture(t)
+	storeID := f.withStoreMeta(t)
+	f.putAgent(t, "agent-1")
+	reported := f.deployTo(t, "agent-1", "spec-1", "lane-1")
+	f.reportTask(t, "agent-1", reported, "uid-1", storeID, taskv1.TaskPhase_TASK_PHASE_RUNNING)
+	pending := f.deployTo(t, "agent-1", "spec-2", "lane-2")
+	f.changeRollout(t, "spec-2", "agent-1", func(ro *model.Rollout) { ro.SetUpdatedAt(time.Now().Add(-3 * time.Minute)) })
+	failed := f.deployTo(t, "agent-1", "spec-3", "lane-3")
+	f.changeRollout(t, "spec-3", "agent-1", func(ro *model.Rollout) { ro.MarkFailed("RunnerNotFound: no runner") })
+	viewer := &identity.Identity{UserID: "viewer", Permissions: []enum.Permission{enum.AgentsGet}}
+	const target = "/api/v1/agents/agent-1/tasks"
+	const hint = "Pending for more than 2 min"
+
+	if got := taskNames(getJSON[restv1.AgentTaskList](t, f, target, viewer).Tasks); !slices.Equal(got, []string{reported}) {
+		t.Fatalf("tasks %v, want the reported %s alone", got, reported)
+	}
+
+	page := f.render(t, target, viewer)
+	at := strings.Index(page, `aria-label="Deployed tasks not reported"`)
+	if at < 0 {
+		t.Fatalf("no block of the rollouts the agent has not reported in %s", page)
+	}
+	block := page[at:]
+	for _, want := range []string{pending, "lane-2", "Rollout pending", hint, failed, "lane-3", "Rollout failed", "RunnerNotFound: no runner"} {
+		if !strings.Contains(block, want) {
+			t.Errorf("the block lacks %q", want)
+		}
+	}
+	if strings.Contains(block, reported) {
+		t.Error("the block lists a task the agent reported")
+	}
+
+	a := f.storedAgent(t, "agent-1")
+	a.SetStatus(enum.AgentStatusInactive)
+	if err := f.store.UpsertAgent(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if page := f.render(t, target, viewer); !strings.Contains(page, pending) || strings.Contains(page, hint) {
+		t.Error("with the agent inactive the block lost the rollout or still shows the hint")
 	}
 }
 

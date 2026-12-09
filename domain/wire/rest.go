@@ -79,12 +79,31 @@ func AgentTaskToREST(t *model.AgentTask, r *model.Rollout) restv1.AgentTask {
 			LastTransitionTime: &at, Reason: c.GetReason(), Message: c.GetMessage(),
 		})
 	}
+	setRollout(&out, r)
+	return out
+}
+
+// RolloutTaskToREST maps r, a rollout of a spec on an agent whose task the
+// agent has not reported, to the REST DTO of that task: its name, the slot of
+// the manifest r deployed, and r.
+func RolloutTaskToREST(r *model.Rollout) restv1.AgentTask {
+	out := restv1.AgentTask{Conditions: []restv1.AgentTaskCondition{}}
 	if r != nil {
-		out.Slot = r.Manifest().GetSpec().GetSlot()
-		entry := RolloutEntryToREST(r)
-		out.Rollout = &entry
+		out.ID = TaskNameForSpec(r.SpecID())
+		setRollout(&out, r)
 	}
 	return out
+}
+
+// setRollout gives t the rollout r that manages it, if any, and the slot of
+// the manifest r deployed.
+func setRollout(t *restv1.AgentTask, r *model.Rollout) {
+	if r == nil {
+		return
+	}
+	t.Slot = r.Manifest().GetSpec().GetSlot()
+	entry := RolloutEntryToREST(r)
+	t.Rollout = &entry
 }
 
 // taskPhaseString is the lowercase name of a task phase: TASK_PHASE_RUNNING is

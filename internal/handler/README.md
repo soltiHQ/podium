@@ -287,9 +287,10 @@ The agent views read the store alone: what agents reported (`Report`,
   that match. `slot` and `status` (the execution phase) filter by exact value. A
   task that podium manages, one of a rollout of the agent that holds a manifest,
   carries the `rollout`, with `pending_since` while it is pending, and the slot
-  of its manifest. The page shows the orphans apart, with the purge for
-  `AgentsEdit`, and says when a rollout stays pending for more than 2 min while
-  the agent is active.
+  of its manifest. The page shows apart the rollouts of the agent whose task it
+  has not reported, with their status and error, and the orphans, with the purge
+  for `AgentsEdit`; it says when a rollout stays pending for more than 2 min
+  while the agent is active.
 - `GET /api/v1/agents/{id}/tasks/{taskID}` answers `{task, runs}`: the task as
   the agent reported it and the newest 50 runs of it the archive holds, of the
   agent, the task's name and its UID.
