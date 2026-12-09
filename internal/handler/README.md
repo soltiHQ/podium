@@ -231,10 +231,12 @@ recording `issue_closed` by the actor when it closed one. `agent_removed` is no
 issue kind, so the dashboard lists an operator's delete in its activity only;
 lifecycle's deletion records `agent_deleted`, which stays an issue. An agent
 that still runs registers again at its next poll with its credential, as a new
-agent with no labels and no rollouts: its desired state then holds no task, and
-the agent deletes the tasks this store labelled. To keep it out, reset its
-credential first: its old token is then refused, and only the new one brings it
-back.
+agent with no labels and no rollouts: its desired state then holds no task, so
+the agent removes the tasks this store labelled, and the tasks of another store
+stay, as orphans. To keep it out, and keep its tasks running on a decommissioned
+agent, reset its credential first: its old token is then refused, so its polls
+fail authentication and it receives no desired state, and only the new token
+brings it back.
 
 Both are leader writes. A follower forwards the reset like any write
 (`TestResetThroughFollowerForwards`, in `internal/app`); no test sends the

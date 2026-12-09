@@ -388,9 +388,11 @@ secret: a leaked token lets nobody enroll another ID. See
   [Enrollment secret](internal/config/README.md#enrollment-secret) gives the
   ways back, re-provisioning each agent or resetting its credential among them.
 - **Deleting an agent** (`DELETE /api/v1/agents/{id}`) keeps its credential, so
-  an agent that still runs registers again at its next poll, with no rollouts,
-  and deletes the tasks podium deployed to it: reset its credential first to
-  keep it out.
+  an agent that still runs registers again at its next poll, with nothing
+  deployed, and removes the tasks podium deployed to it; tasks of another podium
+  store stay, as orphans. To keep it out, and keep its tasks running on a
+  decommissioned agent, reset its credential first: its polls then fail
+  authentication, and it receives no desired state.
 - **Agent budgets.** Each agent ID may poll 10 times in a burst and then once a
   second, report 20 times and then once per 500 ms, and upload logs 40 times and
   then once per 250 ms; beyond that the call is answered `ResourceExhausted`

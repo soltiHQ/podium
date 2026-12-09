@@ -120,9 +120,12 @@ dialog stops the clicks inside it from bubbling to the document. An answer that
 holds no token reopens the confirmation with an error, since the credential is
 reset by then. Delete agent asks for confirmation with a list of what goes, the
 agent and every rollout of it, and what stays, its credential and its execution
-history; it says that an agent that still runs registers again at its next poll,
-and that resetting its credential first keeps it out. On success the browser
-goes to the agents page (`HX-Redirect`).
+history. It says that an agent that still runs registers again at its next poll
+with nothing deployed, so it removes the tasks podium deployed to it, while the
+tasks of another podium store stay, as orphans; and that resetting its
+credential first keeps it out and its tasks running, as its polls then fail
+authentication and it receives no desired state. On success the browser goes to
+the agents page (`HX-Redirect`).
 
 The task list reads the tasks the agent reported from the store, filtered by
 exact slot and phase, a page by task name with a continuation cursor. It shows

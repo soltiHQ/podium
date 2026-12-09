@@ -767,8 +767,11 @@ and moves a stored credential to a derived one.
 has one, every rollout of the ID and every task it reported, so it also drops
 the rollouts that lifecycle deletion leaves, and keeps its credential, as
 lifecycle deletion keeps it: an agent that still runs registers again at its
-next poll with that credential. To keep it out, reset its credential first, so
-that its old token is refused, and delete it after (see "Lifecycle runner" in
+next poll with that credential and nothing deployed, and removes the tasks
+podium deployed to it; the tasks of another podium store stay, as orphans. To
+keep it out, and keep its tasks running on a decommissioned agent, reset its
+credential first, so that its old token is refused and it receives no desired
+state, and delete it after (see "Lifecycle runner" in
 `internal/server/README.md`).
 
 ## Client IPs and trusted proxies

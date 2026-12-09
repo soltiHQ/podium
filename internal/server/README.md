@@ -253,9 +253,12 @@ inactive before its next one.
   unlike lifecycle's `agent_deleted`; it also closes the agent's open
   `agent_inactive` and `agent_disconnected` issues, as a reconnect does. An
   agent that still runs registers again at its next poll with its credential,
-  and comes back with no labels and no rollouts. To keep it out, reset its
+  and comes back with no labels and no rollouts, so it removes the tasks podium
+  deployed to it; the tasks of another podium store stay, as orphans. To keep it
+  out, and keep its tasks running on a decommissioned agent, reset its
   credential first (`POST /api/v1/agents/{id}/credential`): its old token is
-  then refused, so only the new one brings it back.
+  then refused, so it receives no desired state, and only the new one brings it
+  back.
 - **`delete_after` is a floor.** No agent is deleted sooner, whatever
   `delete_multiplier` says. With the defaults (heartbeat 30s, multiplier 10,
   `delete_after` 24h) the multiplier threshold is 5m and never beats the floor.

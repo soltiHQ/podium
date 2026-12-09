@@ -149,14 +149,24 @@ func TestCredentialIssuedDialogShowsTheTokenOnce(t *testing.T) {
 }
 
 // The confirmation of a delete lists what goes and what stays, and says that an
-// agent that still runs registers again, and how to keep it out.
+// agent that still runs registers again with nothing deployed, so it removes the
+// tasks podium deployed to it while those of another store stay, and how to keep
+// it out with its tasks running: a reset credential fails its polls, so it gets
+// no desired state. It never says the tasks keep running after the delete.
 func TestDeleteConfirmationListsWhatGoesAndStays(t *testing.T) {
 	markup := html.UnescapeString(renderDetail(t, "agent-1", policy.AgentDetail{CanDelete: true}))
 	for _, want := range []string{
 		"<li>", "rollout", "credential", "execution history", "registers again", "reset its credential first",
+		"removes the tasks podium deployed to it", "tasks of another podium store stay, as orphans",
+		"keep its tasks running", "fail authentication", "receives no desired state",
 	} {
 		if !strings.Contains(markup, want) {
 			t.Errorf("the confirmation lacks %q", want)
+		}
+	}
+	for _, stale := range []string{"keep running on the agent", "stops managing"} {
+		if strings.Contains(markup, stale) {
+			t.Errorf("the confirmation still says %q", stale)
 		}
 	}
 	if got := strings.Count(markup, "<li>"); got != 4 {
