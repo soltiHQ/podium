@@ -30,16 +30,18 @@ them.
   the migrator runs before it, which a test keeps alike.
 
 - `0002_workload_schemas.sql` adds `podium_workload_schemas`, the catalog of
-  workload schemas, one row per fingerprint. It only adds a table, so the
-  previous podium runs on the schema it leaves.
+  workload schemas, one row per fingerprint. It only adds a table: a previous
+  podium that already runs keeps running on the schema it leaves, until it
+  restarts.
 
 - `0003_agent_pull.sql` adds the state agents pull and report:
   `podium_store_meta`, the store's identity and its store-wide counters, one
   row; `podium_agent_tasks`, the tasks agents reported, orphans included, by
   agent and name; and `podium_logs`, the captured output of their tasks, with
   the columns its tail and its eviction read (`kind`, `stream`, `seq` among
-  them) and their indexes. It only adds tables, so the previous podium runs on
-  the schema it leaves.
+  them) and their indexes. It only adds tables: a previous podium that already
+  runs keeps running on the schema it leaves, until it restarts, and going back
+  to it needs the backup taken before the file was applied.
 
 - A file runs in one transaction, whoever applies it: no `BEGIN`, `COMMIT`,
   `SAVEPOINT` or other transaction control, and nothing that runs outside a

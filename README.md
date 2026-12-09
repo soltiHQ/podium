@@ -600,7 +600,10 @@ mode: agents of the earlier SDK cannot talk to it, nor it to them.
 - **Raft** writes version 5 of its codecs, which earlier versions refuse: stop
   every node, upgrade them and start them again, in one full stop and start (see
   [Rolling upgrade](internal/raft/README.md#rolling-upgrade)). **The database
-  mode** adds migration `0003`, which only adds tables.
+  mode** adds migration `0003`, which only adds tables: a replica of the earlier
+  version that already runs keeps running on it, but refuses it at its next
+  start, so apply the migration and roll out this version back to back. Going
+  back needs the backup taken before the migration.
 
 ## Observe
 

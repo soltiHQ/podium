@@ -1,7 +1,9 @@
 -- podium's schema, version 3: the state agents pull and report. A row is the
 -- ID, its creation time and the body, the protojson of the snapshot message,
--- which carries every field. It only adds tables: the podium of version 2 runs
--- on the schema this file leaves.
+-- which carries every field. It only adds tables: a podium of schema version 2
+-- that already runs keeps running on the schema this file leaves, until it
+-- restarts, as a podium refuses to start on a schema newer than its own. Going
+-- back to version 2 needs the backup taken before this file was applied.
 
 -- The store's identity and its store-wide counters: one row, under the ID
 -- 'meta'.
