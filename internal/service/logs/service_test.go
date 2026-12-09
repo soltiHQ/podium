@@ -626,3 +626,33 @@ func TestAdmitLimitsIngestRate(t *testing.T) {
 	admit(3*mib, true, 0)
 	admit(mib, false, 3*time.Second)
 }
+
+// Refund gives back what Admit took for a batch the logs did not store: at 1
+// MiB/s, a MiB refunded lets the next MiB in at once. The bucket holds no more
+// than a second's worth after a refund, and a batch larger than that, which
+// passed a full bucket and owes the rest, leaves a full bucket once refunded.
+func TestRefundGivesBackWhatAdmitTook(t *testing.T) {
+	c := newClock()
+	svc := logs.New(inmemory.New(), logs.Config{IngestRate: mib}, c.now)
+	admit := func(n int64, wantOK bool) {
+		t.Helper()
+		if _, ok := svc.Admit(int(n)); ok != wantOK {
+			t.Fatalf("Admit(%d) = %v, want %v", n, ok, wantOK)
+		}
+	}
+	admit(mib, true)
+	admit(mib, false)
+	svc.Refund(int(mib))
+	admit(mib, true)
+
+	c.add(10 * time.Second)
+	svc.Refund(int(mib))
+	admit(mib, true)
+	admit(mib/2, false)
+
+	c.add(10 * time.Second)
+	admit(3*mib, true)
+	svc.Refund(int(3 * mib))
+	admit(mib, true)
+	admit(mib/2, false)
+}

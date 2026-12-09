@@ -253,16 +253,36 @@ func (s *Service) Admit(n int) (time.Duration, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refill()
 	rate := float64(s.cfg.IngestRate)
-	if now := s.now(); now.After(s.filled) {
-		s.tokens = min(rate, s.tokens+now.Sub(s.filled).Seconds()*rate)
-		s.filled = now
-	}
 	if need := min(float64(n), rate); s.tokens < need {
 		return time.Duration((need - s.tokens) / rate * float64(time.Second)), false
 	}
 	s.tokens -= float64(n)
 	return 0, true
+}
+
+// Refund gives back to the ingest bucket n bytes that Admit took for a batch
+// the logs did not store, as its append failed. The bucket holds a second's
+// worth at most after it, as after a refill.
+func (s *Service) Refund(n int) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refill()
+	s.tokens = min(float64(s.cfg.IngestRate), s.tokens+float64(n))
+}
+
+// refill adds to the ingest bucket what it took in since it was last filled,
+// at IngestRate bytes a second, up to a second's worth. It expects mu held.
+func (s *Service) refill() {
+	if now := s.now(); now.After(s.filled) {
+		rate := float64(s.cfg.IngestRate)
+		s.tokens = min(rate, s.tokens+now.Sub(s.filled).Seconds()*rate)
+		s.filled = now
+	}
 }
 
 // ready refuses with ErrNotResumed outside a leadership term Resume ran in, and

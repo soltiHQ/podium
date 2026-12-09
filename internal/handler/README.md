@@ -697,8 +697,12 @@ burst of one second's worth: a batch over it is `ResourceExhausted`, with the
 `RetryInfo` of when it fits (`TestUploadLogsOverIngestRateIsThrottled`). The
 logs service stores the rest, within `history.logs.*`, and drops the records it
 holds already, so a batch sent again stores nothing twice
-(`TestUploadLogsStoresAndWakesTail`). `podium_agent_log_bytes_total` counts the
-bytes taken in.
+(`TestUploadLogsStoresAndWakesTail`). The bytes are taken before the logs store
+them, so the rate bounds what is stored, and given back when the store fails,
+so a batch the agent sends again pays once
+(`TestUploadWhoseAppendFailsGivesItsBytesBack`); a commit that failed and may
+have landed gives them back too, and the batch sent again pays for it.
+`podium_agent_log_bytes_total` counts the bytes taken in.
 
 A report or a log upload of an agent without a row, as one deleted while it ran,
 answers `Unavailable` with a `RetryInfo` of 2 s until its next poll registers it

@@ -397,7 +397,11 @@ func (a *AgentAPI) Report(ctx context.Context, r *agentv1.ReportRequest) (*agent
 // (logs.Service.Admit), which refuses the bytes it cannot take in yet with
 // ResourceExhausted and the RetryInfo of when they fit; logs.Service.Append
 // stores the rest, and drops the records it holds already, so an upload sent
-// again stores nothing twice.
+// again stores nothing twice. The bytes are taken before the append, so the
+// rate bounds what is stored, and given back when it fails
+// (logs.Service.Refund): a failed upload that the agent sends again pays once,
+// and so does one whose commit failed and may have landed, its bytes paid by
+// the upload sent again.
 func (a *AgentAPI) UploadLogs(ctx context.Context, r *agentv1.UploadLogsRequest) (*agentv1.UploadLogsResponse, error) {
 	if proto.Size(r) > MaxUploadLogsBytes {
 		a.done(metrics.RPCUploadLogs, metrics.AgentInvalid)
@@ -419,6 +423,7 @@ func (a *AgentAPI) UploadLogs(ctx context.Context, r *agentv1.UploadLogsRequest)
 			return nil, status.Throttled(ctx, retry, "the leader takes in no more logs for now")
 		}
 		if err := a.logs.Append(ctx, id, recs); err != nil {
+			a.logs.Refund(int(size))
 			a.done(metrics.RPCUploadLogs, metrics.AgentUnavailable)
 			return nil, a.failed(ctx, err, id, "log append failed")
 		}

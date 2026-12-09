@@ -906,6 +906,48 @@ func TestUploadLogsOverIngestRateIsThrottled(t *testing.T) {
 	}
 }
 
+// An upload whose append fails, here as the logs are not resumed in the
+// leadership term, gives back the bytes it took from the leader's ingest rate:
+// the same upload sent again once the logs resumed is stored, where a bucket of
+// 1 KiB a second, on a clock that stands still, lets an upload of over 2 KiB
+// through only full. The rate still bounds what is stored: the next upload is
+// throttled.
+func TestUploadWhoseAppendFailsGivesItsBytesBack(t *testing.T) {
+	ctx := context.Background()
+	frozen := time.Now()
+	f := memoryAPI(t, apiOptions{logs: logs.Config{IngestRate: 1 << 10}, clock: func() time.Time { return frozen }})
+	name, _ := pollingAgent(t, f, "agent-1")
+	upload := func(first uint64) *agentv1.UploadLogsRequest {
+		req := &agentv1.UploadLogsRequest{AgentId: "agent-1"}
+		for i := range uint64(4) {
+			req.Records = append(req.Records, &agentv1.LogRecord{TaskName: name, TaskUid: "uid-1", Kind: &agentv1.LogRecord_Chunk{Chunk: &taskv1.OutputChunk{
+				Generation: 1, Attempt: 1, Stream: taskv1.OutputStreamKind_OUTPUT_STREAM_KIND_STDOUT, Seq: first + i, Line: make([]byte, 512),
+			}}})
+		}
+		return req
+	}
+	term, end := context.WithCancel(ctx)
+	if err := f.logs.Resume(term); err != nil {
+		t.Fatal(err)
+	}
+	end()
+	_, err := f.client.UploadLogs(as("agent-1"), upload(0))
+	unavailableWithRetry(t, "an upload while the logs are not resumed", err)
+
+	if err := f.logs.Resume(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.client.UploadLogs(as("agent-1"), upload(0)); err != nil {
+		t.Fatalf("the upload sent again once the logs resumed: %v, want it stored", err)
+	}
+	if tail, err := f.logs.Tail(ctx, "agent-1", "uid-1", 0, 100); err != nil || len(tail) != 4 {
+		t.Fatalf("the tail holds %d records, %v; want the upload's four", len(tail), err)
+	}
+	if _, err := f.client.UploadLogs(as("agent-1"), upload(4)); grpcstatus.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("the upload after the stored one: %v, want ResourceExhausted", err)
+	}
+}
+
 // A request that breaks a limit is InvalidArgument and writes nothing: a poll
 // over 256 KiB, an agent ID that is no valid ID, an upload over 1 MiB.
 func TestAgentCallsOverTheirLimitsAreInvalid(t *testing.T) {
