@@ -26,8 +26,11 @@ color, radius and elevation tokens live in `static/css/app.css` and
 - `static/js/control-plane.js`: shared HTTP failure recovery, live-update
   connection status, and task-log lifecycle. Log viewers are preserved by task
   UID across row refreshes, disconnected when removed, and retain at most 256
-  KiB in the browser. An open dialog prevents a background swap from discarding
-  the user's form.
+  KiB in the browser. A viewer draws the lines that arrived once per animation
+  frame, the last 256 KiB of them, with one write of its text and one check of
+  whether it follows the end; a stream opened afresh starts at the newest 256
+  KiB the store holds, not at the incarnation's first line. An open dialog
+  prevents a background swap from discarding the user's form.
 - `internal/handler/api_agent_task.go`: task inspection and cancellation from
   the store: the task as the agent reported it, and its runs from the archive.
   Inspection checks that the task and run history belong to the same UID.

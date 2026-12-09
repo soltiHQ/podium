@@ -174,6 +174,34 @@ func (s *Service) Tail(ctx context.Context, agentID, taskUID string, afterID uin
 	return s.store.ListLogRecords(storage.ReadPrimary(ctx), storage.LogQuery{AgentID: agentID, TaskUID: taskUID, AfterID: afterID, Limit: limit})
 }
 
+// TailStart returns the afterID of a Tail of the task taskUID of the agent
+// agentID that sends the task's newest records whose bytes (LogRecord.Size)
+// stay within budget, and the newest one whatever its size: the ID of the
+// newest record left out, 0 when none is. It reads the records newest first, a
+// page of storage.MaxLogLimit after another, so at most budget/64 records and
+// a page; and it reads the primary, as Tail does.
+func (s *Service) TailStart(ctx context.Context, agentID, taskUID string, budget int64) (uint64, error) {
+	ctx = storage.ReadPrimary(ctx)
+	q := storage.LogQuery{AgentID: agentID, TaskUID: taskUID, Descending: true, Limit: storage.MaxLogLimit}
+	var used int64
+	for kept := 0; ; {
+		recs, err := s.store.ListLogRecords(ctx, q)
+		if err != nil {
+			return 0, err
+		}
+		for _, r := range recs {
+			if used += r.Size(); used > budget && kept > 0 {
+				return r.ID(), nil
+			}
+			kept++
+		}
+		if len(recs) < storage.MaxLogLimit {
+			return 0, nil
+		}
+		q.BeforeID = recs[len(recs)-1].ID()
+	}
+}
+
 // Prune deletes the records received before the retention, in one
 // transaction, which reads only the runs the count says hold one; it opens none
 // while the oldest record is within the retention.

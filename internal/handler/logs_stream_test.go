@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bufio"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -201,6 +202,54 @@ func TestLogsStreamReplaysThenFollows(t *testing.T) {
 	frame, rec := nextRecord(t, frames)
 	if frame.id != strconv.FormatUint(more[0], 10) || string(rec.GetChunk().GetLine()) != "three" {
 		t.Fatalf("followed frame: id %s, %v; want id %d, the line three", frame.id, rec, more[0])
+	}
+}
+
+// A stream opened afresh, with neither a Last-Event-ID nor an after_id, sends
+// the newest records of the incarnation whose bytes stay within 256 KiB
+// (logStreamStart), not every record it holds, and then follows. One that
+// resumes after a record sends every record after it, and after_id=0 sends the
+// incarnation from its first record.
+func TestLogsStreamOpensAtTheNewestRecords(t *testing.T) {
+	f, srv := newLogsFixture(t)
+	var seq uint64
+	text := make([]string, 400)
+	for i := range text {
+		text[i] = fmt.Sprintf("%04d %s", i, strings.Repeat("x", 995))
+	}
+	ids := appendLines(t, f, "uid-1", &seq, text...)
+	first := len(ids) - int(logStreamStart/(1000+model.LogRecordOverhead))
+	const path = "/api/v1/agents/agent-1/tasks/task-1/logs/stream"
+
+	_, frames := openStream(t, srv, path, nil)
+	for i := first; i < len(ids); i++ {
+		frame, rec := nextRecord(t, frames)
+		if frame.id != strconv.FormatUint(ids[i], 10) || string(rec.GetChunk().GetLine()) != text[i] {
+			t.Fatalf("frame %d of the stream opened afresh: id %s, line %.4q; want the line %d, id %d", i-first, frame.id, rec.GetChunk().GetLine(), i, ids[i])
+		}
+	}
+	more := appendLines(t, f, "uid-1", &seq, "after")
+	if frame, _ := nextRecord(t, frames); frame.id != strconv.FormatUint(more[0], 10) {
+		t.Fatalf("followed frame: id %s, want %d", frame.id, more[0])
+	}
+
+	for _, tc := range []struct {
+		name, query, lastEventID string
+		want                     int
+	}{
+		{"Last-Event-ID", "", strconv.FormatUint(ids[0], 10), 1},
+		{"after_id=0", "&after_id=0", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := http.Header{}
+			if tc.lastEventID != "" {
+				header.Set("Last-Event-ID", tc.lastEventID)
+			}
+			_, frames := openStream(t, srv, path+"?task_uid=uid-1"+tc.query, header)
+			if frame, _ := nextRecord(t, frames); frame.id != strconv.FormatUint(ids[tc.want], 10) {
+				t.Fatalf("first frame: id %s, want %d", frame.id, ids[tc.want])
+			}
+		})
 	}
 }
 

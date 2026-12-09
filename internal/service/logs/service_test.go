@@ -656,3 +656,53 @@ func TestRefundGivesBackWhatAdmitTook(t *testing.T) {
 	admit(mib, true)
 	admit(mib/2, false)
 }
+
+// TailStart is where a tail that holds no record yet starts, so that it sends
+// the newest records of the task whose bytes stay within a budget, the newest
+// one whatever its size: the ID before the oldest of them, 0 when the task
+// holds no more than the budget, or no record. It reads the records newest
+// first, a page after another.
+func TestTailStartKeepsTheNewestWithinBudget(t *testing.T) {
+	eachBackend(t, func(t *testing.T, store storage.Storage, _ int64) {
+		ctx := t.Context()
+		svc := resumed(t, store, logs.DefaultConfig(), newClock())
+		start := func(budget int64) uint64 {
+			t.Helper()
+			after, err := svc.TailStart(ctx, agentID, taskUID, budget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return after
+		}
+		if got := start(kib); got != 0 {
+			t.Fatalf("TailStart of a task without records: %d, want 0", got)
+		}
+		const count, size = 1500, 100
+		if err := svc.Append(ctx, agentID, lines(t, 1, 0, count, size)); err != nil {
+			t.Fatal(err)
+		}
+		oldest, err := svc.Tail(ctx, agentID, taskUID, 0, 1)
+		if err != nil || len(oldest) != 1 {
+			t.Fatalf("Tail of the oldest record: %d records, %v", len(oldest), err)
+		}
+		// One batch takes consecutive IDs: the i-th oldest record has id(i).
+		id := func(i int) uint64 { return oldest[0].ID() + uint64(i) }
+		for _, tc := range []struct {
+			name   string
+			budget int64
+			want   uint64
+		}{
+			{"a budget that holds every record", count * size, 0},
+			{"a budget over every record", count*size + size/2, 0},
+			{"a budget of the newest 1200", 1200 * size, id(count - 1201)},
+			{"a budget short of the 1201st newest", 1201*size - 1, id(count - 1201)},
+			{"a budget of the newest 300", 300 * size, id(count - 301)},
+			{"a budget below the newest record", size / 2, id(count - 2)},
+			{"no budget", 0, id(count - 2)},
+		} {
+			if got := start(tc.budget); got != tc.want {
+				t.Errorf("%s: TailStart %d, want %d", tc.name, got, tc.want)
+			}
+		}
+	})
+}

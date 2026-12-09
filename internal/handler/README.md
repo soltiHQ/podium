@@ -303,8 +303,12 @@ The agent views read the store alone: what agents reported (`Report`,
 - `GET /api/v1/agents/{id}/tasks/{taskID}/logs/stream` sends, as Server-Sent
   Events, the stored records of one incarnation of the task, `task_uid` or the
   one the agent last reported, after the record named by `Last-Event-ID` (as
-  `EventSource` reconnects) or else `after_id`, then the records appended while
-  it is open. Each frame is `id: <record ID>` and
+  `EventSource` reconnects) or else `after_id` (`0` for the first), then the
+  records appended while it is open. A stream opened with neither starts at the
+  incarnation's newest records whose bytes stay within 256 KiB, the newest one
+  whatever its size (`logs.Service.TailStart`, read newest first from the
+  primary), which is about what the browser's viewer keeps
+  (`TestLogsStreamOpensAtTheNewestRecords`). Each frame is `id: <record ID>` and
   `data: <protojson agentv1.LogRecord>`. It watches the agent's logs
   (`changefeed.LogsKey`) before each read and reads again at least every
   `changefeed.Recheck`. 404 for an unknown agent, or without `task_uid` a task

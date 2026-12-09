@@ -121,14 +121,22 @@ const sseKeepalive = ": keepalive\n\n"
 // logFrameJSON encodes the record of a log stream frame.
 var logFrameJSON = protojson.MarshalOptions{EmitUnpopulated: true}
 
+// logStreamStart is the bytes, by model.LogRecord.Size, of the newest records
+// that a log stream opened afresh sends first: about what the log viewer of the
+// browser keeps (ui/static/js/control-plane.js), which drops the older lines.
+const logStreamStart = 256 << 10
+
 // AgentTaskLogsStream streams, as Server-Sent Events, the stored task logs of
 // one incarnation of a task of an agent: task_uid, or without it the one the
 // agent last reported of the task. It sends the records after the one the
 // client holds, the Last-Event-ID an EventSource sends as it reconnects, else
-// after_id, else from the first; then it follows the records appended while it
-// is open. It watches the agent's logs (changefeed.LogsKey) before each read,
-// so that a record appended after the read wakes it, and reads again at least
-// every changefeed.Recheck, as a notification can be lost.
+// after_id, after_id=0 being the first; a stream opened with neither sends the
+// newest records whose bytes stay within logStreamStart, the newest one
+// whatever its size (logs.Service.TailStart). Then it follows the records
+// appended while it is open. It watches the agent's logs (changefeed.LogsKey)
+// before each read, so that a record appended after the read wakes it, and
+// reads again at least every changefeed.Recheck, as a notification can be
+// lost.
 //
 // Frame format: `id: <record ID>\ndata: <protojson agentv1.LogRecord>\n\n`.
 //
@@ -148,12 +156,15 @@ var logFrameJSON = protojson.MarshalOptions{EmitUnpopulated: true}
 func (a *API) AgentTaskLogsStream(w http.ResponseWriter, r *http.Request) {
 	mode := httpctx.ModeFromRequest(r)
 	agentID, name := r.PathValue("id"), r.PathValue("taskID")
-	after, ok := logsAfter(r)
+	after, given, ok := logsAfter(r)
 	if agentID == "" || name == "" || !ok {
 		response.BadRequest(w, r, mode)
 		return
 	}
 	uid, err := a.logsIncarnation(r.Context(), agentID, name, r.URL.Query().Get("task_uid"))
+	if err == nil && !given {
+		after, err = a.logsSVC.TailStart(r.Context(), agentID, uid, logStreamStart)
+	}
 	if err != nil {
 		if !errors.Is(err, storage.ErrNotFound) {
 			a.logger.Error().Err(err).Str("agent_id", agentID).Str("task", name).Msg("agent task logs: lookup failed")
@@ -196,18 +207,18 @@ func (a *API) AgentTaskLogsStream(w http.ResponseWriter, r *http.Request) {
 }
 
 // logsAfter returns the ID of the last record the client of a log stream holds:
-// the Last-Event-ID an EventSource sends as it reconnects, else after_id, else
-// 0 for none; false for one that is no record ID.
-func logsAfter(r *http.Request) (uint64, bool) {
+// the Last-Event-ID an EventSource sends as it reconnects, else after_id; given
+// is false for neither, and ok false for one that is no record ID.
+func logsAfter(r *http.Request) (after uint64, given, ok bool) {
 	raw := r.Header.Get("Last-Event-ID")
 	if raw == "" {
 		raw = r.URL.Query().Get("after_id")
 	}
 	if raw == "" {
-		return 0, true
+		return 0, false, true
 	}
 	id, err := strconv.ParseUint(raw, 10, 64)
-	return id, err == nil
+	return id, true, err == nil
 }
 
 // logsIncarnation returns the UID of the incarnation of the task name of the
