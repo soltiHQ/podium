@@ -252,9 +252,10 @@ func TestDeleteAfterIsAFloor(t *testing.T) {
 	}
 }
 
-// Deleting an agent drops its row only: its rollouts and its credential stay,
-// for the agent's next poll, which registers it again with that credential and
-// gets those rollouts as its desired state.
+// Deleting an agent drops its row and the tasks it reported, orphans included:
+// its rollouts and its credential stay, for the agent's next poll, which
+// registers it again with that credential and gets those rollouts as its
+// desired state; its next full report lists its tasks again.
 func TestDeletionKeepsRolloutsAndCredential(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, Config{})
@@ -273,6 +274,15 @@ func TestDeletionKeepsRolloutsAndCredential(t *testing.T) {
 	if err = f.store.UpsertAgentCredential(ctx, cred); err != nil {
 		t.Fatal(err)
 	}
+	for _, task := range []struct{ name, store string }{{"podium-task", "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4"}, {"orphan", "e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6"}} {
+		row, err := model.NewAgentTask("a", task.name, "uid", 1, task.store, nil, "", f.now, f.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = f.store.UpsertAgentTask(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	f.r.tick(ctx)
 
@@ -282,6 +292,9 @@ func TestDeletionKeepsRolloutsAndCredential(t *testing.T) {
 	}
 	if got, err := f.store.GetAgentCredential(ctx, "a"); err != nil || got.Token() != "stored-token" {
 		t.Fatalf("credential of the deleted agent: %v, want it kept", err)
+	}
+	if tasks, err := f.store.ListAgentTasks(ctx, "a"); err != nil || len(tasks) != 0 {
+		t.Fatalf("tasks of the deleted agent: %d, %v; want none left", len(tasks), err)
 	}
 }
 

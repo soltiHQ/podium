@@ -234,13 +234,15 @@ inactive before its next one.
   already `disconnected` stays so during the grace, and only a poll makes an
   agent `active` again. No event is recorded when the status does not change;
   each change records `agent_inactive`, `agent_disconnected` or `agent_deleted`.
-- **Deletion drops the row only.** Deleting an agent drops its row, and with it
-  the labels operators set on it; its rollouts, the tasks it reported and its
-  credential stay. When it polls again, its credential still authenticates it,
-  and it is created anew, at the store's next revision and without labels: its
-  rollouts are its desired state again, and the next Deploy of a spec that
-  targets it by labels deletes its rollout, unless the labels are restored
-  first.
+- **Deletion drops the row and the reported tasks.** Deleting an agent drops its
+  row, and with it the labels operators set on it, and the tasks it reported,
+  orphans included, in the same transaction
+  (`TestDeletionKeepsRolloutsAndCredential`); its rollouts and its credential
+  stay. When it polls again, its credential still authenticates it, and it is
+  created anew, at the store's next revision and without labels: its rollouts
+  are its desired state again, its next full report lists its tasks again, and
+  the next Deploy of a spec that targets it by labels deletes its rollout,
+  unless the labels are restored first.
 - **An operator's delete drops the rollouts too.** `DELETE /api/v1/agents/{id}`
   (`agents:delete`, see `internal/handler/README.md`) removes the agent's row,
   if it has one, every rollout of the agent ID and every task it reported,

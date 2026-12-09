@@ -152,6 +152,11 @@ func (r *Runner) reconcile(ctx context.Context, now time.Time, observed *model.A
 			if err = tx.DeleteAgent(ctx, a.ID()); err != nil {
 				return err
 			}
+			// The rollouts stay for the agent's return; the tasks it reported go,
+			// which nothing else would remove: it reports them again.
+			if err = tx.DeleteAgentTasksByAgent(ctx, a.ID()); err != nil {
+				return err
+			}
 			kind = event.AgentDeleted
 		case actionDisconnected:
 			a.MarkStatus(enum.AgentStatusDisconnected)
