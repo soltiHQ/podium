@@ -125,7 +125,9 @@ type failure struct {
 // its orphans; a task's error and the refusal of a manifest cut to
 // model.ExecutionErrorMaxBytes; a status's first maxTaskConditions conditions,
 // each condition's type and reason cut to maxConditionTextBytes and its
-// message to model.ExecutionErrorMaxBytes. The reason a rollout keeps is cut to
+// message to model.ExecutionErrorMaxBytes, and none of the fields podium does
+// not know, of the status or of a condition, which no mode keeps then, and
+// whose drop is not logged. The reason a rollout keeps is cut to
 // model.MaxAgentTextBytes. An entry that cannot be stored, a task without a
 // name or with a name, a UID or a store ID over maxTaskKeyBytes, or a run the
 // archive refuses, is left out. What is left out or cut is logged at WARN.
@@ -481,19 +483,24 @@ func specName(ctx context.Context, tx storage.Storage, specID string) string {
 	return ts.Name()
 }
 
-// capStatus returns st cut to what a task's stored status keeps, and whether it
-// cut anything: its error to model.ExecutionErrorMaxBytes, its first
-// maxTaskConditions conditions, each condition's type and reason to
+// capStatus returns st as a task's stored status keeps it, and whether it cut
+// anything: its error cut to model.ExecutionErrorMaxBytes, its first
+// maxTaskConditions conditions, each condition's type and reason cut to
 // maxConditionTextBytes and its message to model.ExecutionErrorMaxBytes, each
-// text on a UTF-8 boundary. A status within these bounds is st itself.
+// text on a UTF-8 boundary. It also drops the fields podium does not know, of
+// the status and of each condition, which a stored status would otherwise keep
+// in memory and raft modes, past these bounds; dropping them is no cut. A
+// status within the bounds and without such fields is st itself.
 func capStatus(st *taskv1.TaskStatus) (*taskv1.TaskStatus, bool) {
-	if st == nil || withinBounds(st) {
+	if st == nil || (withinBounds(st) && !carriesUnknown(st)) {
 		return st, false
 	}
+	cut := !withinBounds(st)
 	c := proto.Clone(st).(*taskv1.TaskStatus)
+	c.ProtoReflect().SetUnknown(nil)
 	if len(c.GetError()) > model.ExecutionErrorMaxBytes {
-		cut := capText(c.GetError())
-		c.Error = &cut
+		text := capText(c.GetError())
+		c.Error = &text
 	}
 	if len(c.Conditions) > maxTaskConditions {
 		c.Conditions = c.Conditions[:maxTaskConditions]
@@ -502,11 +509,26 @@ func capStatus(st *taskv1.TaskStatus) (*taskv1.TaskStatus, bool) {
 		if cond == nil {
 			continue
 		}
+		cond.ProtoReflect().SetUnknown(nil)
 		cond.Type = cutText(cond.GetType(), maxConditionTextBytes)
 		cond.Reason = cutText(cond.GetReason(), maxConditionTextBytes)
 		cond.Message = capText(cond.GetMessage())
 	}
-	return c, true
+	return c, cut
+}
+
+// carriesUnknown reports whether st, or one of its conditions, carries fields
+// podium does not know.
+func carriesUnknown(st *taskv1.TaskStatus) bool {
+	if len(st.ProtoReflect().GetUnknown()) > 0 {
+		return true
+	}
+	for _, cond := range st.GetConditions() {
+		if cond != nil && len(cond.ProtoReflect().GetUnknown()) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // withinBounds reports whether st needs no cut of capStatus.

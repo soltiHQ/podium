@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/rs/zerolog"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/soltiHQ/control-plane/api/gen/solti/agent/v1"
@@ -652,6 +653,47 @@ func TestApplyCapsTheStatusOfATask(t *testing.T) {
 		if !strings.Contains(logs.String(), want) {
 			t.Fatalf("logs %q, want %s", logs.String(), want)
 		}
+	}
+}
+
+// The fields of a status that podium does not know, as an agent of a newer
+// schema sends them or one that would store past the bounds, are not stored:
+// neither those of the status nor those of a condition, of a task or of an
+// orphan. A status keeps its known fields, and the bounds of what is stored
+// hold whatever the message carries. Dropping them alone is no cut: no WARN.
+func TestApplyDropsUnknownFieldsOfStatuses(t *testing.T) {
+	f := newFixture(t)
+	logs := f.logged()
+	name := f.deployed(t, "spec-1", 2, 7)
+	unknown := protowire.AppendBytes(protowire.AppendTag(nil, 99, protowire.BytesType), make([]byte, 1<<20))
+	padded := func() *taskv1.TaskStatus {
+		st := reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)
+		st.ProtoReflect().SetUnknown(unknown)
+		st.Conditions[0].ProtoReflect().SetUnknown(unknown)
+		return st
+	}
+
+	f.apply(t, &agentv1.ReportRequest{
+		AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 7, Full: true,
+		Tasks:   []*agentv1.TaskReport{{Name: name, Uid: "u", Generation: 3, Status: padded()}},
+		Orphans: []*agentv1.OrphanTask{{Name: "orphan", Uid: "o", StoreId: strings.Repeat("e", 32), Status: padded()}},
+	})
+
+	tasks := f.tasks(t)
+	for _, task := range []string{name, "orphan"} {
+		if tasks[task] == nil {
+			t.Fatalf("the report stored no task %s", task)
+		}
+		st := tasks[task].Status()
+		if n, m := len(st.ProtoReflect().GetUnknown()), len(st.GetConditions()[0].ProtoReflect().GetUnknown()); n != 0 || m != 0 {
+			t.Errorf("the stored status of %s keeps %d bytes of unknown fields, and its condition %d; want none", task, n, m)
+		}
+		if want := reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE); !proto.Equal(st, want) {
+			t.Errorf("the stored status of %s, %d bytes encoded, is not its known fields, %d bytes", task, proto.Size(st), proto.Size(want))
+		}
+	}
+	if strings.Contains(logs.String(), `"trimmed"`) {
+		t.Errorf("logs %q: dropping unknown fields logged a cut", logs.String())
 	}
 }
 

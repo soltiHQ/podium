@@ -690,7 +690,11 @@ error, a refused manifest and a condition's message are cut to 32 KiB, a
 condition's type and reason to 1 KiB, a status keeps its first 16 conditions,
 and a rollout's reason is cut to 4 KiB, each text on a UTF-8 boundary
 (`TestApplyCapsTheStatusOfATask`): limits above what the SDK sends, but for the
-counts, which it does not bound. An entry that cannot be stored, a task without
+counts, which it does not bound. The fields of a status or of a condition that
+podium does not know are not stored, so they cannot carry a status past these
+bounds in memory and raft modes, and the database mode, which stores protojson,
+never kept them; their drop is not logged (`TestApplyDropsUnknownFieldsOfStatuses`).
+An entry that cannot be stored, a task without
 a name or with a name, a UID or a store ID over 1 KiB, or a run the archive
 refuses, is left out. What is left out or cut is logged at WARN. The rollout's
 status follows the report as the agent sent it. A report sent again changes
