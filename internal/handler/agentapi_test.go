@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -170,6 +171,10 @@ type apiOptions struct {
 	clock func() time.Time
 	// leadership replaces the replica's: a follower's, for one.
 	leadership cluster.Leadership
+	// leaderPort is the gRPC port of the leader that a follower sends the
+	// heartbeat of a poll to, at the host of its leadership's leader: the API
+	// gets a forwarder, and its listener the port. Zero gives neither.
+	leaderPort int
 	// enrollSecret is the agent service's enrollment secret, none when empty.
 	enrollSecret string
 }
@@ -229,8 +234,13 @@ func newAgentAPI(t *testing.T, backend agentBackend, opts apiOptions) *agentAPIF
 		metrics: metrics.New(buildinfo.Info{}),
 	}
 	limiter := ratelimit.New(ratelimit.Config{MaxAttempts: 5, Window: time.Minute, BlockWindow: time.Minute})
+	var forwarder *interceptor.Forwarder
+	if opts.leaderPort != 0 {
+		forwarder = interceptor.NewForwarder(false, nil, nil)
+		t.Cleanup(func() { _ = forwarder.Close() })
+	}
 	f.api = NewAgentAPI(zerolog.Nop(), f.agents, f.desired, report.New(store, hist, hub, zerolog.Nop()), logSVC, feed,
-		workload.New(store, zerolog.Nop()), leadership, nil, limiter, nil, true)
+		workload.New(store, zerolog.Nop()), leadership, forwarder, limiter, nil, true)
 	f.api.UseHub(hub)
 	f.api.Observe(f.metrics)
 	if f.api.pollWait != PollWait {
@@ -249,7 +259,7 @@ func newAgentAPI(t *testing.T, backend agentBackend, opts apiOptions) *agentAPIF
 	}
 	srv := grpc.NewServer(grpc.MaxRecvMsgSize(64<<20), grpc.ChainUnaryInterceptor(
 		interceptor.UnaryRequestID(),
-		interceptor.UnaryLeader(leadership, interceptor.LeaderOptions{IsWrite: writes}),
+		interceptor.UnaryLeader(leadership, interceptor.LeaderOptions{IsWrite: writes, Port: opts.leaderPort}),
 	))
 	agentv1.RegisterAgentServiceServer(srv, f.api)
 	go func() { _ = srv.Serve(lis) }()
@@ -524,7 +534,7 @@ func TestPollNeverSendsOlderRevision(t *testing.T) {
 		applied := first.GetRevision() + 5
 		ahead := func() *agentv1.PollResponse {
 			t.Helper()
-			resp, err := f.api.await(ctx, pollOf("agent-1", first.GetStoreId(), applied), nil, true)
+			resp, err := f.api.await(ctx, pollOf("agent-1", first.GetStoreId(), applied), nil, true, f.api.clock().Add(wait))
 			if err != nil {
 				t.Fatalf("the wait of a poll ahead of the replica: %v", err)
 			}
@@ -1127,6 +1137,130 @@ func TestPollOnAFollowerWithoutALeaderIsUnavailable(t *testing.T) {
 	}
 	if got := f.requests(t, metrics.RPCPoll, metrics.AgentUnavailable); got != 2 {
 		t.Fatalf("unavailable polls: %v, want 2", got)
+	}
+}
+
+// followerOf is the leadership of a replica that does not lead and knows the
+// leader at its raft address, leader.
+type followerOf struct{ leader string }
+
+func (followerOf) AmLeader() bool          { return false }
+func (f followerOf) CurrentLeader() string { return f.leader }
+func (followerOf) WhenLeader(ctx context.Context, _ func(context.Context) error) error {
+	<-ctx.Done()
+	return nil
+}
+
+// stubLeader stands in for the leader that a follower sends the heartbeat of a
+// poll to: its Poll answers with poll.
+type stubLeader struct {
+	agentv1.UnimplementedAgentServiceServer
+	poll func(ctx context.Context) (*agentv1.PollResponse, error)
+}
+
+func (s *stubLeader) Poll(ctx context.Context, _ *agentv1.PollRequest) (*agentv1.PollResponse, error) {
+	return s.poll(ctx)
+}
+
+// serveLeader serves leader on a loopback port and returns the port.
+func serveLeader(t *testing.T, leader *stubLeader) int {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	agentv1.RegisterAgentServiceServer(srv, leader)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	return lis.Addr().(*net.TCPAddr).Port
+}
+
+// heldAgent stores the agent id on the follower's own store, at its next
+// revision, as the leader's write reaches it, and returns the store's ID and
+// that revision: a poll that applied them waits on the follower.
+func (f *agentAPIFixture) heldAgent(t *testing.T, id string) (string, uint64) {
+	t.Helper()
+	ctx := context.Background()
+	a, err := model.NewAgent(id, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.UpsertAgent(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.BumpAgentRevision(ctx, f.store, id); err != nil {
+		t.Fatal(err)
+	}
+	st, err := f.desired.Read(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.StoreID, st.Revision
+}
+
+// The wait of a poll counts from the poll's entry, on the API's clock, and the
+// time a follower takes to send the heartbeat to the leader is part of it: a
+// heartbeat that the leader answers once the whole wait has passed has the poll
+// answer at once, without a desired state, at the revision it applied.
+func TestPollWaitCountsFromItsEntry(t *testing.T) {
+	const wait = 2 * time.Second
+	var (
+		mu  sync.Mutex
+		now = time.Now()
+	)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	port := serveLeader(t, &stubLeader{poll: func(context.Context) (*agentv1.PollResponse, error) {
+		mu.Lock()
+		now = now.Add(wait)
+		mu.Unlock()
+		return &agentv1.PollResponse{}, nil
+	}})
+	f := memoryAPI(t, apiOptions{pollWait: wait, clock: clock, leadership: followerOf{"127.0.0.1:7000"}, leaderPort: port})
+	storeID, revision := f.heldAgent(t, "agent-1")
+	start := time.Now()
+	resp, err := f.client.Poll(as("agent-1"), pollOf("agent-1", storeID, revision))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took >= wait {
+		t.Fatalf("the poll answered after %s, want at once: the heartbeat took the whole wait", took)
+	}
+	if resp.GetDesired() != nil || resp.GetStoreId() != storeID || resp.GetRevision() != revision {
+		t.Fatalf("the poll answered %v, want no desired state at revision %d", resp, revision)
+	}
+}
+
+// A follower sends the heartbeat of a poll to the leader within the poll's
+// wait: a leader that has not answered by the end of it has the poll answer
+// Unavailable "leader unreachable" with a RetryInfo of two seconds, as one that
+// reached no leader, then and not at the caller's deadline, and the poll counts
+// as unavailable.
+func TestPollHeartbeatEndsWithTheWait(t *testing.T) {
+	const wait = 300 * time.Millisecond
+	port := serveLeader(t, &stubLeader{poll: func(ctx context.Context) (*agentv1.PollResponse, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}})
+	f := memoryAPI(t, apiOptions{pollWait: wait, leadership: followerOf{"127.0.0.1:7000"}, leaderPort: port})
+	ctx, cancel := context.WithTimeout(as("agent-1"), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := f.client.Poll(ctx, pollOf("agent-1", "", 0))
+	took := time.Since(start)
+	unavailableWithRetry(t, "a poll whose heartbeat the leader did not answer", err)
+	if msg := grpcstatus.Convert(err).Message(); msg != "leader unreachable" {
+		t.Fatalf("a poll whose heartbeat the leader did not answer: %q, want leader unreachable", msg)
+	}
+	if took > wait+2*time.Second {
+		t.Fatalf("the poll answered after %s, want once its wait of %s passed", took, wait)
+	}
+	if got := f.requests(t, metrics.RPCPoll, metrics.AgentUnavailable); got != 1 {
+		t.Fatalf("unavailable polls: %v, want 1", got)
 	}
 }
 

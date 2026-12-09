@@ -200,11 +200,14 @@ func (a *AgentAPI) done(rpc, outcome string) { a.metrics.AgentRequest(rpc, outco
 // the store is not the one the agent applied, or the revision is above the one
 // it applied: a replica that lags never sends a state older than the agent has.
 // Until then the poll waits for a change of the agent's revision (changefeed),
-// and reads again at least every changefeed.Recheck, PollWait in all, and then
-// answers without a desired state. A replica that cannot serve yet, without its
-// store meta or with a read that kept changing, answers Unavailable with a
-// RetryInfo of two seconds.
+// and reads again at least every changefeed.Recheck, until its deadline, and
+// then answers without a desired state. The deadline is PollWait after the
+// poll's entry on the API's clock, or the caller's deadline when that comes
+// first: the heartbeat, and a follower's forward of it, take from the wait. A
+// replica that cannot serve yet, without its store meta or with a read that
+// kept changing, answers Unavailable with a RetryInfo of two seconds.
 func (a *AgentAPI) Poll(ctx context.Context, r *agentv1.PollRequest) (*agentv1.PollResponse, error) {
+	deadline := a.pollDeadline(ctx)
 	if proto.Size(r) > MaxPollBytes {
 		a.done(metrics.RPCPoll, metrics.AgentInvalid)
 		return nil, status.Errorf(ctx, codes.InvalidArgument, "poll over %d bytes", MaxPollBytes)
@@ -232,11 +235,22 @@ func (a *AgentAPI) Poll(ctx context.Context, r *agentv1.PollRequest) (*agentv1.P
 		interceptor.HintLeader(ctx)
 		return nil, status.Unavailable(ctx, unavailableRetry, "not the leader")
 	default:
-		if want, err = a.forwardPoll(ctx, r); err != nil {
+		if want, err = a.forwardPoll(ctx, r, deadline); err != nil {
 			return nil, err
 		}
 	}
-	return a.await(ctx, r, want, !leader)
+	return a.await(ctx, r, want, !leader, deadline)
+}
+
+// pollDeadline is when a poll that enters now answers at the latest, on the
+// API's clock: PollWait from now, or the caller's deadline, ctx's, when that
+// comes first.
+func (a *AgentAPI) pollDeadline(ctx context.Context) time.Time {
+	wait := a.pollWait
+	if d, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(d))
+	}
+	return a.clock().Add(wait)
 }
 
 // heartbeat runs the leader's part of the poll r of the agent ag: the token
@@ -263,12 +277,14 @@ func (a *AgentAPI) heartbeat(ctx context.Context, r *agentv1.PollRequest, ag *mo
 }
 
 // forwardPoll sends the poll r to the leader, which writes its heartbeat, and
-// returns the fingerprints the leader wants. The leader counts the poll, and
-// its charge of the agent's budget decides; this node counts a poll it cannot
-// send, and takes the poll it sent from its own budget of the agent. A poll
-// sent to a leader this node knows is a forwarded write of the gRPC listener,
-// whatever the leader answers, as the interceptor counts Report and UploadLogs.
-func (a *AgentAPI) forwardPoll(ctx context.Context, r *agentv1.PollRequest) ([]string, error) {
+// returns the fingerprints the leader wants. It sends it before deadline, the
+// poll's, on the API's clock: a leader that has not answered by then is one
+// that never answered. The leader counts the poll, and its charge of the
+// agent's budget decides; this node counts a poll it cannot send, and takes the
+// poll it sent from its own budget of the agent. A poll sent to a leader this
+// node knows is a forwarded write of the gRPC listener, whatever the leader
+// answers, as the interceptor counts Report and UploadLogs.
+func (a *AgentAPI) forwardPoll(ctx context.Context, r *agentv1.PollRequest, deadline time.Time) ([]string, error) {
 	if a.forwarder == nil {
 		a.done(metrics.RPCPoll, metrics.AgentUnavailable)
 		return nil, status.Unavailable(ctx, unavailableRetry, "no leader to send the heartbeat to")
@@ -276,18 +292,16 @@ func (a *AgentAPI) forwardPoll(ctx context.Context, r *agentv1.PollRequest) ([]s
 	if a.leadership.CurrentLeader() != "" {
 		a.metrics.Forwarded(metrics.ServerGRPC)
 	}
+	sent, cancel := context.WithTimeout(ctx, deadline.Sub(a.clock()))
+	defer cancel()
 	var reply agentv1.PollResponse
-	err := a.forwarder.Call(ctx, agentv1.AgentService_Poll_FullMethodName, r, &reply)
+	err := a.forwarder.Call(sent, agentv1.AgentService_Poll_FullMethodName, r, &reply)
 	switch {
 	case errors.Is(err, interceptor.ErrNoLeader):
-		a.done(metrics.RPCPoll, metrics.AgentUnavailable)
-		// The agent hears that no leader answered; the access log keeps why.
-		why := transportctx.TryError(ctx)
-		err = status.Unavailable(ctx, unavailableRetry, "leader unreachable")
-		if why != "" {
-			transportctx.SetError(ctx, why)
-		}
-		return nil, err
+		return nil, a.leaderUnreachable(ctx)
+	case err != nil && sent.Err() != nil && ctx.Err() == nil:
+		transportctx.SetError(ctx, "the leader did not answer the heartbeat within the poll's wait")
+		return nil, a.leaderUnreachable(ctx)
 	case err != nil:
 		return nil, err
 	}
@@ -295,16 +309,29 @@ func (a *AgentAPI) forwardPoll(ctx context.Context, r *agentv1.PollRequest) ([]s
 	return reply.GetWantSchemas(), nil
 }
 
+// leaderUnreachable is the answer to a poll whose heartbeat no leader answered,
+// which it counts: Unavailable "leader unreachable" with a RetryInfo of two
+// seconds. The access log keeps why, from the error slot.
+func (a *AgentAPI) leaderUnreachable(ctx context.Context) error {
+	a.done(metrics.RPCPoll, metrics.AgentUnavailable)
+	why := transportctx.TryError(ctx)
+	err := status.Unavailable(ctx, unavailableRetry, "leader unreachable")
+	if why != "" {
+		transportctx.SetError(ctx, why)
+	}
+	return err
+}
+
 // await answers the poll r once this replica holds a desired state of the
-// agent that is not the one the agent applied, or once PollWait passed or the
-// API drained, with want, the fingerprints the leader wants. It watches the
-// agent's revision before each read, so that a change committed after the read
-// wakes it. A follower, which may not hold yet the row the leader just wrote,
-// waits for the row as for a change; on the leader a row that is gone, as an
-// operator deleted it, has the agent poll again.
-func (a *AgentAPI) await(ctx context.Context, r *agentv1.PollRequest, want []string, follower bool) (*agentv1.PollResponse, error) {
+// agent that is not the one the agent applied, or once deadline, the poll's on
+// the API's clock, passed or the API drained, with want, the fingerprints the
+// leader wants. It watches the agent's revision before each read, so that a
+// change committed after the read wakes it. A follower, which may not hold yet
+// the row the leader just wrote, waits for the row as for a change; on the
+// leader a row that is gone, as an operator deleted it, has the agent poll
+// again.
+func (a *AgentAPI) await(ctx context.Context, r *agentv1.PollRequest, want []string, follower bool, deadline time.Time) (*agentv1.PollResponse, error) {
 	id := r.GetId()
-	deadline := time.Now().Add(a.pollWait)
 	waits, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(a.drained, cancel)()
@@ -329,7 +356,7 @@ func (a *AgentAPI) await(ctx context.Context, r *agentv1.PollRequest, want []str
 			w.Stop()
 			return nil, a.failed(ctx, err, id, "desired state read failed")
 		}
-		left := time.Until(deadline)
+		left := deadline.Sub(a.clock())
 		if left <= 0 || a.drained.Err() != nil {
 			w.Stop()
 			if held == nil {

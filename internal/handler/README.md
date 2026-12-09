@@ -614,7 +614,9 @@ and gives the agent the leader's error as it is; the leader answers a marked
 poll at once, with the schemas it wants (`TestForwardedPollAnswersAtOnce`), and
 a marked poll that reaches a node that does not lead goes no further. A follower
 that knows no leader, or cannot reach it, answers `Unavailable` with a
-`RetryInfo` of 2 s (`TestPollOnAFollowerWithoutALeaderIsUnavailable`).
+`RetryInfo` of 2 s (`TestPollOnAFollowerWithoutALeaderIsUnavailable`), and so
+does one whose leader has not answered the heartbeat by the poll's deadline
+(`TestPollHeartbeatEndsWithTheWait`).
 
 The replica then reads the agent's desired state (`desired.Service.Read`) and
 answers with it once the store is not the one the agent applied (`store_id`), or
@@ -630,7 +632,10 @@ that the poll answers at once with the store's desired state
 then the poll waits for a change of the agent's revision (`changefeed.RevKey`,
 `TestPollReturnsOnRevisionChange`), and reads again at least every 5 s
 (`changefeed.Recheck`), 25 s in all (`PollWait`,
-`TestPollWaitsAndTimesOutAt25s`); then it answers without a desired state. A
+`TestPollWaitsAndTimesOutAt25s`); then it answers without a desired state. The
+25 s count from the poll's entry, on the API's clock, so the heartbeat and a
+follower's forward of it take from them (`TestPollWaitCountsFromItsEntry`), and
+a caller's deadline that comes first ends the wait at it. A
 follower that does not hold the agent's row yet waits for it as for a change; on
 the leader a row that is gone, as an operator deleted it, answers `Unavailable`,
 and the next poll registers the agent again. As the gRPC listener starts to shut
