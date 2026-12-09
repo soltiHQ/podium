@@ -93,7 +93,7 @@ vars:
   # run in ci/golang/test, so that only their Postgres tests run here, those
   # whose names postgres_app_test_run matches, with the flags
   # postgres_app_test_flags.
-  postgres_app_test_packages: ./internal/app/ ./cmd/...
+  postgres_app_test_packages: ./internal/app/ ./cmd/... ./internal/service/logs/
   postgres_app_test_run: '^(TestDatabase|TestTwoReplicasForwardWrites$|TestBootstrapNeedsPassword$|TestMigrateCommand$|TestDropSchemaCommand$|TestPollOnFollowerForwardsHeartbeatAndWaitsLocally$|TestFollowerForwardsReportAndUploadLogs$|TestPostgres0002To0003KeepsData$|TestUnregisteredAgentWritesThroughFollower$|TestAgentTokenFailuresThroughFollower$)'
   postgres_app_test_flags: -race -count=1 -timeout=10m
   # The Postgres server of ci/golang/test/postgres: the current stable image,

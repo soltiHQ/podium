@@ -1087,7 +1087,7 @@ may paste a URL into the wrong key.
   that long before it falls back to the primary; a URL that sets another keeps
   it (`TestPoolConfig`).
 - `replica_url`, when set, serves the listings of the GET requests of the UI and
-  the API; everything else reads the primary.
+  the API, but for the tail of the live logs; everything else reads the primary.
 - Each pool names itself to the server by `application_name`, which replaces a
   URL's own: `podium` for the primary's, `podium-replica`, `podium-lease` for
   the lease's one connection, `podium-events` for the events listener,

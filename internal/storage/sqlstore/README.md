@@ -171,7 +171,10 @@ Listings, scans and counts read the replica (`Options.Replica`), when there is
 one, for a context marked `storage.MarkReadOnly` outside a transaction, and the
 primary otherwise: runners, auth and transactions decide on what they read, and
 a replica may lag. The HTTP layer marks the GET and HEAD requests of the UI and
-API listener (`middleware.ReadOnly`). `Open` checks the primary's schema alone.
+API listener (`middleware.ReadOnly`); the tail of the live logs unmarks its
+reads (`storage.ReadPrimary`), as it reads again once a commit's notification
+wakes it, which the replica may not hold yet (`TestDatabaseTailReadsThePrimary`
+in `internal/service/logs`). `Open` checks the primary's schema alone.
 
 A marked read that fails on the replica with `storage.ErrUnavailable` (the
 replica down or unreachable, a connection it refused or ended, a statement it
@@ -415,10 +418,10 @@ network, starts the server, waits until it accepts connections over TCP, runs
 every exit. The first invocation tests the Taskfile's `postgres_test_packages`,
 which each package of the database mode joins, with the flags
 `postgres_test_flags` (`-race -count=1 -timeout=10m`); the second runs the tests
-of `internal/app` and `cmd` that need Postgres (`postgres_app_test_packages`,
-the names `postgres_app_test_run` matches) with `postgres_app_test_flags`, the
-same. Each of these variables can be set on the command line, as "Performance"
-does. CI runs the task with the other Go checks.
+of `internal/app`, `cmd` and `internal/service/logs` that need Postgres
+(`postgres_app_test_packages`, the names `postgres_app_test_run` matches) with
+`postgres_app_test_flags`, the same. Each of these variables can be set on the
+command line, as "Performance" does. CI runs the task with the other Go checks.
 
 The server is the current stable image pinned by the digest of its multi-arch
 index, so that it runs on arm64 and amd64 hosts alike:

@@ -166,9 +166,12 @@ func (s *Service) Append(ctx context.Context, agentID string, recs []*model.LogR
 }
 
 // Tail returns the records of the task taskUID of the agent agentID after the
-// ID afterID, by ascending ID, limit of them at most (storage.LogQuery).
+// ID afterID, by ascending ID, limit of them at most (storage.LogQuery). It
+// reads the primary of a store with a read replica, whatever ctx says
+// (storage.ReadPrimary): a tail reads again once the change feed tells of a
+// commit, which the replica may not hold yet.
 func (s *Service) Tail(ctx context.Context, agentID, taskUID string, afterID uint64, limit int) ([]*model.LogRecord, error) {
-	return s.store.ListLogRecords(ctx, storage.LogQuery{AgentID: agentID, TaskUID: taskUID, AfterID: afterID, Limit: limit})
+	return s.store.ListLogRecords(storage.ReadPrimary(ctx), storage.LogQuery{AgentID: agentID, TaskUID: taskUID, AfterID: afterID, Limit: limit})
 }
 
 // Prune deletes the records received before the retention, in one
