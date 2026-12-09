@@ -31,6 +31,26 @@ var ErrUnknownAgent = fmt.Errorf("%w: report: the agent has no row", storage.Err
 // controller took in a task's generation.
 const reconciledType = "Reconciled"
 
+// The bounds of what podium keeps of the tasks an agent reports, well above
+// what an agent of the SDK sends, whose task name is at most 253 bytes, whose
+// condition type, reason and message are at most 316 bytes, 1 KiB and 32 KiB,
+// and whose task error is at most 32 KiB (model.ExecutionErrorMaxBytes). The
+// count of conditions and of tasks is not bounded by the SDK: a few conditions,
+// and hundreds of tasks, are what an agent runs.
+const (
+	// MaxAgentTasks is the most tasks podium keeps of one agent, its orphans
+	// among them.
+	MaxAgentTasks = 1024
+	// maxTaskConditions is the most conditions a task's stored status keeps.
+	maxTaskConditions = 16
+	// maxConditionTextBytes bounds a condition's type and its reason, each; its
+	// message keeps model.ExecutionErrorMaxBytes, as the task's error does.
+	maxConditionTextBytes = 1 << 10
+	// maxTaskKeyBytes bounds a task's name, its UID and the store ID of an
+	// orphan, each: a task over it is left out.
+	maxTaskKeyBytes = 1 << 10
+)
+
 // Service takes in the reports of agents, on the replica that leads.
 type Service struct {
 	logger  zerolog.Logger
@@ -62,6 +82,8 @@ type changes struct {
 	rollouts bool      // the status of a rollout
 	failed   []failure // the rollouts that turned Failed
 	skipped  int       // the entries of the report left out
+	overCap  int       // the tasks left out as the agent holds MaxAgentTasks
+	trimmed  int       // the task statuses cut to the bounds podium keeps
 	archived bool      // whether runs went to the archive, whose counters moved
 	older    uint64    // the applied revision podium holds, when the report is older: left out whole
 }
@@ -91,11 +113,16 @@ type failure struct {
 // of that store. A report of the store the agent applied last whose applied
 // revision is below the one podium holds is older than the agent's last, as
 // one a follower sends again after a leader handover that lands after the
-// agent's next report: it is left out whole, and logged. The text the agent
-// reports is bounded: a task's error and the
-// refusal of a manifest to model.ExecutionErrorMaxBytes, and the reason a
-// rollout keeps to model.MaxAgentTextBytes. An entry that cannot be stored, a
-// task without a name or a run the archive refuses, is left out and logged.
+// agent's next report: it is left out whole, and logged. What podium keeps of
+// the agent's tasks is bounded: MaxAgentTasks tasks of the agent, what the
+// report removes making room first, and a full report's tasks coming before
+// its orphans; a task's error and the refusal of a manifest cut to
+// model.ExecutionErrorMaxBytes; a status's first maxTaskConditions conditions,
+// each condition's type and reason cut to maxConditionTextBytes and its
+// message to model.ExecutionErrorMaxBytes. The reason a rollout keeps is cut to
+// model.MaxAgentTextBytes. An entry that cannot be stored, a task without a
+// name or with a name, a UID or a store ID over maxTaskKeyBytes, or a run the
+// archive refuses, is left out. What is left out or cut is logged at WARN.
 // Applying a report again changes nothing more, so a follower may send it
 // again after a leader handover.
 //
@@ -125,7 +152,16 @@ func (s *Service) Apply(ctx context.Context, agentID string, r *agentv1.ReportRe
 			Msg("report: older than the agent's last, left out")
 	}
 	if c.skipped > 0 {
-		s.logger.Warn().Str("agent_id", agentID).Int("skipped", c.skipped).Msg("report: entries left out: a task without a name, or a run the archive refuses")
+		s.logger.Warn().Str("agent_id", agentID).Int("skipped", c.skipped).
+			Msg("report: entries left out: a task without a name or with a name, UID or store ID over 1 KiB, or a run the archive refuses")
+	}
+	if c.overCap > 0 {
+		s.logger.Warn().Str("agent_id", agentID).Int("over_cap", c.overCap).Int("max_tasks", MaxAgentTasks).
+			Msg("report: tasks left out: podium keeps no more tasks of an agent")
+	}
+	if c.trimmed > 0 {
+		s.logger.Warn().Str("agent_id", agentID).Int("trimmed", c.trimmed).
+			Msg("report: task statuses cut: their error, their conditions past 16, or a condition's text over its bound")
 	}
 	for _, f := range c.failed {
 		s.hub.Record(event.SyncFailed, event.Payload{ID: f.specID, Name: f.specName, Detail: f.reason, By: "report"})
@@ -188,7 +224,7 @@ func (s *Service) apply(ctx context.Context, tx storage.Storage, agentID string,
 
 // storeTasks stores the tasks r reports of the agent agentID, of the store
 // storeID, and for a full report its orphans, and deletes the stored ones it
-// says left.
+// says left, first: the agent keeps MaxAgentTasks tasks at most.
 func (s *Service) storeTasks(ctx context.Context, tx storage.Storage, agentID, storeID string, r *agentv1.ReportRequest, now time.Time, c *changes) error {
 	stored, err := tx.ListAgentTasks(ctx, agentID)
 	if err != nil {
@@ -199,14 +235,57 @@ func (s *Service) storeTasks(ctx context.Context, tx storage.Storage, agentID, s
 		byName[t.Name()] = t
 	}
 	listed := make(map[string]bool, len(r.GetTasks())+len(r.GetOrphans()))
+	for _, t := range r.GetTasks() {
+		listed[t.GetName()] = true
+	}
+	if r.GetFull() {
+		for _, o := range r.GetOrphans() {
+			listed[o.GetName()] = true
+		}
+	}
+	drop := func(name string) error {
+		if byName[name] != nil {
+			c.agents = true
+			delete(byName, name)
+		}
+		return tx.DeleteAgentTask(ctx, agentID, name)
+	}
+	for _, t := range r.GetTasks() {
+		if t.GetName() == "" || !t.GetDeleted() {
+			continue
+		}
+		if err := drop(t.GetName()); err != nil {
+			return err
+		}
+	}
+	if r.GetFull() {
+		for _, t := range stored {
+			if !listed[t.Name()] {
+				if err := drop(t.Name()); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	upsert := func(name, uid string, generation uint64, store string, status *taskv1.TaskStatus, applyError string) error {
-		listed[name] = true
-		createdAt := now
+		if len(name) > maxTaskKeyBytes || len(uid) > maxTaskKeyBytes || len(store) > maxTaskKeyBytes {
+			c.skipped++
+			return nil
+		}
 		old := byName[name]
+		if old == nil && len(byName) >= MaxAgentTasks {
+			c.overCap++
+			return nil
+		}
+		createdAt := now
 		if old != nil {
 			createdAt = old.CreatedAt()
 		}
-		t, err := model.NewAgentTask(agentID, name, uid, generation, store, capStatus(status), capText(applyError), now, createdAt)
+		status, cut := capStatus(status)
+		if cut {
+			c.trimmed++
+		}
+		t, err := model.NewAgentTask(agentID, name, uid, generation, store, status, capText(applyError), now, createdAt)
 		if err != nil {
 			c.skipped++
 			return nil
@@ -214,21 +293,14 @@ func (s *Service) storeTasks(ctx context.Context, tx storage.Storage, agentID, s
 		if old == nil || !sameTask(old, t) {
 			c.agents = true
 		}
+		byName[name] = t
 		return tx.UpsertAgentTask(ctx, t)
 	}
 	for _, t := range r.GetTasks() {
 		switch {
 		case t.GetName() == "":
 			c.skipped++
-		case t.GetDeleted():
-			listed[t.GetName()] = true
-			if byName[t.GetName()] != nil {
-				c.agents = true
-			}
-			if err := tx.DeleteAgentTask(ctx, agentID, t.GetName()); err != nil {
-				return err
-			}
-		default:
+		case !t.GetDeleted():
 			if err := upsert(t.GetName(), t.GetUid(), t.GetGeneration(), storeID, t.GetStatus(), t.GetApplyError()); err != nil {
 				return err
 			}
@@ -239,15 +311,6 @@ func (s *Service) storeTasks(ctx context.Context, tx storage.Storage, agentID, s
 	}
 	for _, o := range r.GetOrphans() {
 		if err := upsert(o.GetName(), o.GetUid(), 0, o.GetStoreId(), o.GetStatus(), ""); err != nil {
-			return err
-		}
-	}
-	for _, t := range stored {
-		if listed[t.Name()] {
-			continue
-		}
-		c.agents = true
-		if err := tx.DeleteAgentTask(ctx, agentID, t.Name()); err != nil {
 			return err
 		}
 	}
@@ -400,25 +463,59 @@ func specName(ctx context.Context, tx storage.Storage, specID string) string {
 	return ts.Name()
 }
 
-// capStatus returns st with its error cut by capText, st itself when it needs
-// no cut.
-func capStatus(st *taskv1.TaskStatus) *taskv1.TaskStatus {
-	if st == nil || len(st.GetError()) <= model.ExecutionErrorMaxBytes {
-		return st
+// capStatus returns st cut to what a task's stored status keeps, and whether it
+// cut anything: its error to model.ExecutionErrorMaxBytes, its first
+// maxTaskConditions conditions, each condition's type and reason to
+// maxConditionTextBytes and its message to model.ExecutionErrorMaxBytes, each
+// text on a UTF-8 boundary. A status within these bounds is st itself.
+func capStatus(st *taskv1.TaskStatus) (*taskv1.TaskStatus, bool) {
+	if st == nil || withinBounds(st) {
+		return st, false
 	}
 	c := proto.Clone(st).(*taskv1.TaskStatus)
-	cut := capText(c.GetError())
-	c.Error = &cut
-	return c
+	if len(c.GetError()) > model.ExecutionErrorMaxBytes {
+		cut := capText(c.GetError())
+		c.Error = &cut
+	}
+	if len(c.Conditions) > maxTaskConditions {
+		c.Conditions = c.Conditions[:maxTaskConditions]
+	}
+	for _, cond := range c.Conditions {
+		if cond == nil {
+			continue
+		}
+		cond.Type = cutText(cond.GetType(), maxConditionTextBytes)
+		cond.Reason = cutText(cond.GetReason(), maxConditionTextBytes)
+		cond.Message = capText(cond.GetMessage())
+	}
+	return c, true
+}
+
+// withinBounds reports whether st needs no cut of capStatus.
+func withinBounds(st *taskv1.TaskStatus) bool {
+	if len(st.GetError()) > model.ExecutionErrorMaxBytes || len(st.GetConditions()) > maxTaskConditions {
+		return false
+	}
+	for _, cond := range st.GetConditions() {
+		if len(cond.GetType()) > maxConditionTextBytes || len(cond.GetReason()) > maxConditionTextBytes || len(cond.GetMessage()) > model.ExecutionErrorMaxBytes {
+			return false
+		}
+	}
+	return true
 }
 
 // capText cuts an agent's error to model.ExecutionErrorMaxBytes, on a UTF-8
 // boundary.
-func capText(s string) string {
-	if len(s) <= model.ExecutionErrorMaxBytes {
+func capText(s string) string { return cutText(s, model.ExecutionErrorMaxBytes) }
+
+// cutText cuts s to limit bytes at most, on a UTF-8 boundary: when the cut
+// would split a rune, it falls before that rune, stepping back three bytes at
+// most.
+func cutText(s string, limit int) string {
+	if len(s) <= limit {
 		return s
 	}
-	cut := model.ExecutionErrorMaxBytes
+	cut := limit
 	for i := 0; i < utf8.UTFMax && cut > 0 && !utf8.RuneStart(s[cut]); i++ {
 		cut--
 	}

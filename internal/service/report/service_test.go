@@ -1,8 +1,10 @@
 package report
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -482,6 +484,126 @@ func TestApplyCapsTheAgentsText(t *testing.T) {
 	}
 	if reason := f.rollout(t, "spec-1").Error(); reason != model.CapAgentText(long) {
 		t.Fatalf("the rollout keeps %d bytes of the refusal, want CapAgentText's %d", len(reason), len(model.CapAgentText(long)))
+	}
+}
+
+// logged makes the fixture's service log into a buffer, which it returns.
+func (f *fixture) logged() *bytes.Buffer {
+	var buf bytes.Buffer
+	f.svc = New(f.store, f.history, f.hub, zerolog.New(&buf))
+	f.svc.now = func() time.Time { return now }
+	return &buf
+}
+
+// storedTasks stores n tasks of agent-1 named task-0000 and on, of the store.
+func (f *fixture) storedTasks(t *testing.T, n int) {
+	t.Helper()
+	for i := range n {
+		row, err := model.NewAgentTask(agentID, fmt.Sprintf("task-%04d", i), "uid", 1, f.meta.ID(), nil, "", now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.UpsertAgentTask(context.Background(), row); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// An agent keeps MaxAgentTasks tasks at most, its orphans among them: a task it
+// reports beyond them is left out, and logged at WARN, while a task it holds
+// already is still replaced. What a report removes, a task reported deleted or
+// one its full list leaves out, makes room first, and a full report keeps its
+// tasks before its orphans.
+func TestApplyCapsTheTasksOfAnAgent(t *testing.T) {
+	f := newFixture(t)
+	logs := f.logged()
+	f.storedTasks(t, MaxAgentTasks-1)
+
+	f.apply(t, &agentv1.ReportRequest{AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 1, Tasks: []*agentv1.TaskReport{
+		{Name: "new-1", Uid: "u"}, {Name: "new-2", Uid: "u"}, {Name: "task-0000", Uid: "uid-replaced"},
+	}})
+	tasks := f.tasks(t)
+	if len(tasks) != MaxAgentTasks || tasks["new-1"] == nil || tasks["new-2"] != nil || tasks["task-0000"].UID() != "uid-replaced" {
+		t.Fatalf("%d tasks, new-1 %v, new-2 %v, task-0000 %v; want %d, new-1 kept, new-2 left out, task-0000 replaced",
+			len(tasks), tasks["new-1"] != nil, tasks["new-2"] != nil, tasks["task-0000"], MaxAgentTasks)
+	}
+	if !strings.Contains(logs.String(), `"level":"warn"`) || !strings.Contains(logs.String(), `"over_cap":1`) {
+		t.Fatalf("logs %q, want a WARN that one task was left out", logs.String())
+	}
+
+	// At the cap, a deletion listed after the new task makes room for it.
+	f.apply(t, &agentv1.ReportRequest{AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 1, Tasks: []*agentv1.TaskReport{
+		{Name: "new-3", Uid: "u"}, {Name: "task-0001", Deleted: true},
+	}})
+	if tasks := f.tasks(t); len(tasks) != MaxAgentTasks || tasks["new-3"] == nil || tasks["task-0001"] != nil {
+		t.Fatalf("%d tasks, new-3 %v, task-0001 %v; want %d, new-3 in place of task-0001", len(tasks), tasks["new-3"] != nil, tasks["task-0001"] != nil, MaxAgentTasks)
+	}
+
+	// A full report over the cap: what it leaves out goes first, then its tasks
+	// fill the cap before its orphans.
+	full := &agentv1.ReportRequest{AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 1, Full: true}
+	for i := range MaxAgentTasks - 1 {
+		full.Tasks = append(full.Tasks, &agentv1.TaskReport{Name: fmt.Sprintf("full-%04d", i), Uid: "u"})
+	}
+	full.Orphans = []*agentv1.OrphanTask{{Name: "orphan-1", Uid: "o", StoreId: strings.Repeat("e", 32)}, {Name: "orphan-2", Uid: "o", StoreId: strings.Repeat("e", 32)}}
+	f.apply(t, full)
+	tasks = f.tasks(t)
+	if len(tasks) != MaxAgentTasks || tasks["full-0000"] == nil || tasks["orphan-1"] == nil || tasks["orphan-2"] != nil || tasks["new-1"] != nil {
+		t.Fatalf("%d tasks after the full report, orphan-1 %v, orphan-2 %v; want %d, its tasks and its first orphan", len(tasks), tasks["orphan-1"] != nil, tasks["orphan-2"] != nil, MaxAgentTasks)
+	}
+}
+
+// What a task's stored status keeps is bounded, well above what an agent of
+// the SDK sends: its first 16 conditions (maxTaskConditions), each condition's
+// type and reason cut to 1 KiB and its message to 32 KiB, as the task's error,
+// each on a UTF-8 boundary, and the cut logged at WARN. A task whose name, UID
+// or store ID runs over 1 KiB is left out. The rollout's status follows the
+// report as it was sent.
+func TestApplyCapsTheStatusOfATask(t *testing.T) {
+	f := newFixture(t)
+	logs := f.logged()
+	name := f.deployed(t, "spec-1", 2, 7)
+	long := func(n int) string { return strings.Repeat("é", n/2+1) } // two bytes a rune, over n bytes
+	status := reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)
+	status.Conditions[0].Type, status.Conditions[0].Reason, status.Conditions[0].Message = long(1<<10), long(1<<10), long(model.ExecutionErrorMaxBytes)
+	for i := range 20 {
+		status.Conditions = append(status.Conditions, &taskv1.TaskCondition{Type: fmt.Sprintf("Extra%02d", i), Status: taskv1.ConditionStatus_CONDITION_STATUS_TRUE})
+	}
+	within := reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)
+
+	f.apply(t, &agentv1.ReportRequest{AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 7, Tasks: []*agentv1.TaskReport{
+		{Name: name, Uid: "u", Generation: 3, Status: status},
+		{Name: "within", Uid: "u", Generation: 3, Status: within},
+		{Name: long(1 << 10), Uid: "u"},
+		{Name: "long-uid", Uid: long(1 << 10)},
+	}})
+
+	tasks := f.tasks(t)
+	if len(tasks) != 2 || tasks["long-uid"] != nil {
+		t.Fatalf("stored %d tasks, want the two whose name and UID are within 1 KiB", len(tasks))
+	}
+	got := tasks[name].Status().GetConditions()
+	if len(got) != 16 {
+		t.Fatalf("stored %d conditions, want 16", len(got))
+	}
+	for field, text := range map[string]struct {
+		got   string
+		limit int
+	}{"type": {got[0].GetType(), 1 << 10}, "reason": {got[0].GetReason(), 1 << 10}, "message": {got[0].GetMessage(), model.ExecutionErrorMaxBytes}} {
+		if len(text.got) > text.limit || len(text.got) < text.limit-1 || !utf8.ValidString(text.got) {
+			t.Errorf("stored condition %s of %d bytes (valid UTF-8: %v), want it cut to %d on a rune", field, len(text.got), utf8.ValidString(text.got), text.limit)
+		}
+	}
+	if !proto.Equal(tasks["within"].Status(), within) {
+		t.Fatalf("a status within the bounds is stored as %v, want it as it was sent", tasks["within"].Status())
+	}
+	if r := f.rollout(t, "spec-1"); r.Status() != enum.SyncStatusSynced {
+		t.Fatalf("rollout %s, want synced, as the report says", r.Status())
+	}
+	for _, want := range []string{`"skipped":2`, `"trimmed":1`} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("logs %q, want %s", logs.String(), want)
+		}
 	}
 }
 

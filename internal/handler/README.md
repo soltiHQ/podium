@@ -660,12 +660,20 @@ agent applied (`TestReportFromAnotherStoreIsIgnored`). A report of the store the
 agent applied last whose applied revision is below the one podium holds is older
 than the agent's last, as one a follower forwards again after a handover that
 lands after the agent's next report: it is left out whole, and logged at INFO
-(`TestApplyIgnoresAnOlderReportOfTheStore` in `internal/service/report`). A
-task's error and a refused manifest are cut to 32 KiB, a rollout's reason to 4
-KiB, each on a UTF-8 boundary; an entry that cannot be stored, a task without a
-name or a run the archive refuses, is left out and logged. A report sent again
-changes nothing more, so a follower may forward it again after a handover. Each
-rollout that turned failed records a `sync_failed` issue.
+(`TestApplyIgnoresAnOlderReportOfTheStore` in `internal/service/report`). Podium
+keeps 1024 tasks of an agent at most, its orphans among them: a task beyond them
+is left out, once what the report removes has made room, and a full report's
+tasks come before its orphans (`TestApplyCapsTheTasksOfAnAgent`). A task's
+error, a refused manifest and a condition's message are cut to 32 KiB, a
+condition's type and reason to 1 KiB, a status keeps its first 16 conditions,
+and a rollout's reason is cut to 4 KiB, each text on a UTF-8 boundary
+(`TestApplyCapsTheStatusOfATask`): limits above what the SDK sends, but for the
+counts, which it does not bound. An entry that cannot be stored, a task without
+a name or with a name, a UID or a store ID over 1 KiB, or a run the archive
+refuses, is left out. What is left out or cut is logged at WARN. The rollout's
+status follows the report as the agent sent it. A report sent again changes
+nothing more, so a follower may forward it again after a handover. Each rollout
+that turned failed records a `sync_failed` issue.
 
 **UploadLogs.** The leader keeps the records of the tasks it knows of the agent,
 those of its rollouts and those it reported, and drops the rest. The bytes go
