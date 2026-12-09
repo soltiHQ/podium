@@ -38,19 +38,6 @@ func (s *Service) PreviewPlacement(ctx context.Context, specID string) (*model.P
 	return plan, err
 }
 
-// CheckTarget evaluates agent a as a target of spec ts, as a placement does:
-// the runner the agent routes the workload to (see [model.PlacementTarget]) and
-// its schema fingerprint. It writes nothing and contacts no agent. A nil agent
-// is missing_agent. The sync runner checks each target with it before every push.
-func CheckTarget(ts *model.Spec, a *model.Agent, now time.Time) model.PlacementTarget {
-	cmp := &schemaCompat{workload: ts.Workload()}
-	t := planTarget(a, ts, now, cmp)
-	if a != nil {
-		t.AgentID = a.ID()
-	}
-	return t
-}
-
 // loadPlacement reads the inventory and the spec's rollouts, and returns the
 // plan with its token and the steps Deploy executes for it. Preview and Deploy
 // both call it, so the same stored state gives them the same token.
@@ -111,15 +98,16 @@ type deployAction string
 const (
 	// deployInstall creates the rollout of a target that has none.
 	deployInstall deployAction = "install"
-	// deployUpdate brings a target's rollout to the spec generation. It writes
-	// nothing when the rollout is already synced at that generation.
+	// deployUpdate deploys a target's rollout again at the spec generation. It
+	// writes nothing when the rollout is synced at that generation with its
+	// manifest.
 	deployUpdate deployAction = "update"
-	// deployUninstall queues the removal of a rollout whose agent is no longer a target.
+	// deployUninstall deletes the rollout of an agent that is no longer a target.
 	deployUninstall deployAction = "uninstall"
 )
 
 // deployStep is one agent of a plan: whether Deploy targets it, whether a target
-// exists in discovery and is eligible, the runner the plan selects for it and
+// is a registered agent and is eligible, the runner the plan selects for it and
 // the action on its rollout (nil for an install).
 type deployStep struct {
 	agentID  string
@@ -135,7 +123,7 @@ type deployStep struct {
 // Deploy executes these steps and the plan token covers their targets, so
 // preview and Deploy derive each agent's action from the same rollout rows in
 // one place. An action depends only on whether a rollout exists: sync progress
-// (status, task ID, observed generation) changes neither the action nor the token.
+// (status, observed generation) changes neither the action nor the token.
 func deploySteps(plan *model.PlacementPlan, rollouts []*model.Rollout) []deployStep {
 	existing := make(map[string]*model.Rollout, len(rollouts))
 	for _, r := range rollouts {
@@ -168,8 +156,8 @@ func deploySteps(plan *model.PlacementPlan, rollouts []*model.Rollout) []deployS
 // length prefixed, so two different plans never share an encoding.
 //
 // Steps that only uninstall are left out: the target set already changes when
-// an agent leaves the plan, and the sync runner deleting such a rollout once its
-// uninstall completes must not ask for a new review. CheckedAt and the heartbeat
+// an agent leaves the plan, and such a rollout deleted in between, as deleting
+// its agent deletes it, must not ask for a new review. CheckedAt and the heartbeat
 // observations (status, last seen, heartbeat due) are left out too: a heartbeat
 // alone never changes the token.
 func planToken(plan *model.PlacementPlan, steps []deployStep) string {
@@ -404,7 +392,7 @@ func planTarget(a *model.Agent, ts *model.Spec, now time.Time, cmp *schemaCompat
 
 // blocked is the targets that stop a deploy.
 type blocked struct {
-	// missing are agents absent from discovery.
+	// missing are targets that are no registered agent.
 	missing []string
 	// unsupported are agents with no runner for the workload type or its labels.
 	unsupported []string

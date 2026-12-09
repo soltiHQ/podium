@@ -25,8 +25,8 @@ vars:
   name: podium
 
   proto_repo: https://github.com/soltiHQ/proto.git
-  proto_ref: v0.2.0
-  proto_packages: agent discover task raft
+  proto_ref: v0.3.0
+  proto_packages: agent task raft
   proto_plugins_dir: .cache/proto-plugins
 
   # The sha256 of the exact file each URL serves. Changing a version means
@@ -84,17 +84,17 @@ vars:
   # The packages ci/golang/test/postgres tests against Postgres: each package
   # whose tests need a database adds itself here. Without Postgres, those tests
   # skip in ci/golang/test.
-  postgres_test_packages: ./internal/storage/sqlstore/... ./internal/cluster/database/...
+  postgres_test_packages: ./internal/storage/sqlstore/... ./internal/cluster/database/... ./internal/handler/
   # The flags of the first invocation: CI runs its tests with the race detector.
-  # BenchmarkAgentSyncs takes its numbers through it without the race detector,
+  # BenchmarkAgentPolls takes its numbers through it without the race detector,
   # with flags of its own (internal/storage/sqlstore/README.md).
   postgres_test_flags: -race -count=1 -timeout=10m
   # The second invocation of ci/golang/test/postgres: packages whose other tests
-  # run in ci/golang/test, where internal/app is near 60 s under -race, so that
-  # only their Postgres tests run here, those whose names postgres_app_test_run
-  # matches, with the flags postgres_app_test_flags.
-  postgres_app_test_packages: ./internal/app/ ./cmd/...
-  postgres_app_test_run: '^(TestDatabase|TestTwoReplicasForwardWrites$|TestBootstrapNeedsPassword$|TestMigrateCommand$|TestDropSchemaCommand$)'
+  # run in ci/golang/test, so that only their Postgres tests run here, those
+  # whose names postgres_app_test_run matches, with the flags
+  # postgres_app_test_flags.
+  postgres_app_test_packages: ./internal/app/ ./cmd/... ./internal/service/logs/
+  postgres_app_test_run: '^(TestDatabase|TestTwoReplicasForwardWrites$|TestBootstrapNeedsPassword$|TestMigrateCommand$|TestDropSchemaCommand$|TestPollOnFollowerForwardsHeartbeatAndWaitsLocally$|TestFollowerForwardsReportAndUploadLogs$|TestPostgres0002To0003KeepsData$|TestUnregisteredAgentWritesThroughFollower$|TestAgentTokenFailuresThroughFollower$|TestMalformedStoreIDsThroughFollowerAreInvalid$)'
   postgres_app_test_flags: -race -count=1 -timeout=10m
   # The Postgres server of ci/golang/test/postgres: the current stable image,
   # postgres:18.7 on 2026-11-13, pinned by the digest of its multi-arch index,
@@ -116,7 +116,6 @@ vars:
     internal/config/README.md
     internal/event/README.md
     internal/handler/README.md
-    internal/proxy/README.md
     internal/raft/README.md
     internal/server/README.md
     internal/service/README.md

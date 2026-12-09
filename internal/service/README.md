@@ -12,19 +12,26 @@ service/
 ├── error.go          ErrNilService, which the handler constructors panic with on a nil service
 │
 ├── access/           authentication: login, logout, permission listing
-├── agent/            agent CRUD, label patching, heartbeat preservation, credential reset, deletion with rollouts
+├── agent/            agent listing, the heartbeat of a poll, label patching, credentials (enrollment, check, sweep, reset), deletion with rollouts and reported tasks
 ├── cluster/          raft membership: status, adding and removing members (over cluster.Admin, not storage)
 ├── credential/       credential lifecycle, password creation, verifier cascade
-├── history/          run history: the archive of observed terminal runs (capture, listing, retention)
+├── desired/          an agent's desired state: the deployed manifests at its revision; task cancel, orphan purge
+├── history/          run history: the archive of finished runs agents report (recording, listing, retention)
+├── logs/             task logs as bounded history: append, tail, the leader's ingest rate, retention
+├── report/           what agents report: their tasks, the rollouts' statuses, finished runs, the applied revision
 ├── role/             role CRUD
 ├── session/          session retrieval, revocation, bulk deletion
-├── spec/             spec CRUD, deployment (rollout fan-out), rollout queries
-└── user/             user CRUD, cascading deletion, role validation, permission ceilings, last admin
+├── spec/             spec CRUD, deployment (rollouts with the deployed manifest), placement, rollout queries
+├── upgrade/          the state a podium before agent pull wrote, upgraded at each leadership term: manifests for its rollouts, its soft-deleted specs deleted
+├── user/             user CRUD, cascading deletion, role validation, permission ceilings, last admin
+└── workload/         the catalog of the workload schemas agents offer
 ```
 
 ## Service anatomy
 
-Every sub-package follows the same structure:
+Most sub-packages follow the same structure; `desired`, `report` and `logs` keep
+their types in `service.go`, and `upgrade` has no service, only its function
+`Run`:
 
 ```text
 <pkg>/
@@ -33,7 +40,9 @@ Every sub-package follows the same structure:
 ```
 
 - `New(store, …)` panics on nil dependencies — fail-fast at startup;
-  `history.New` returns an error instead.
+  `history.New` returns an error instead, `logs.New` panics on a configuration
+  that fails validation, which loading checked before, and `workload.New` checks
+  nothing.
 - Methods accept `context.Context` as first argument.
 - Returned entities are always **clones** — callers cannot mutate storage state.
 - Errors are `storage.Err*` sentinels, a sub-package's own (such as

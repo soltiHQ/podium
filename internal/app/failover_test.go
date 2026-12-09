@@ -47,11 +47,11 @@ func loopbackIPs(t *testing.T, count int) []string {
 }
 
 // wholeNodesAt returns one whole node per ID, none started, node i on the
-// loopback IP hosts[i], all serving raft, HTTP, HTTP discovery and gRPC on one
-// port per listener, and listing every node of ids as its peers.
+// loopback IP hosts[i], all serving raft, HTTP and gRPC on one port per
+// listener, and listing every node of ids as its peers.
 func wholeNodesAt(t *testing.T, hosts []string, ids ...string) []*clusterNode {
 	t.Helper()
-	ports := sharedPorts(t, hosts, 4) // raft, HTTP, HTTP discovery and gRPC
+	ports := sharedPorts(t, hosts, 3) // raft, HTTP and gRPC
 	raftAddrs := make([]string, 0, len(hosts))
 	for _, host := range hosts {
 		raftAddrs = append(raftAddrs, net.JoinHostPort(host, ports[0]))
@@ -59,8 +59,7 @@ func wholeNodesAt(t *testing.T, hosts []string, ids ...string) []*clusterNode {
 	nodes := clusterNodesOf(t, raftConfigsAt(t, raftAddrs, ids...))
 	for i, n := range nodes {
 		n.cfg.HTTP.Addr = net.JoinHostPort(hosts[i], ports[1])
-		n.cfg.HTTPDiscovery.Addr = net.JoinHostPort(hosts[i], ports[2])
-		n.cfg.GRPC.Addr = net.JoinHostPort(hosts[i], ports[3])
+		n.cfg.GRPC.Addr = net.JoinHostPort(hosts[i], ports[2])
 	}
 	return nodes
 }
@@ -100,7 +99,7 @@ func startWholeNodes(t *testing.T, hosts []string, started int, configure func([
 	}
 }
 
-// runWholeNodes starts each of nodes and waits until each serves its three
+// runWholeNodes starts each of nodes and waits until each serves its two
 // listeners, or returns the error of the start, or of the Run that ended
 // before its node served.
 func runWholeNodes(t *testing.T, nodes []*clusterNode) error {
@@ -112,7 +111,7 @@ func runWholeNodes(t *testing.T, nodes []*clusterNode) error {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for _, n := range nodes {
-		for _, addr := range []string{n.cfg.HTTP.Addr, n.cfg.HTTPDiscovery.Addr, n.cfg.GRPC.Addr} {
+		for _, addr := range []string{n.cfg.HTTP.Addr, n.cfg.GRPC.Addr} {
 			for {
 				select {
 				case <-n.runDone:
@@ -134,12 +133,12 @@ func runWholeNodes(t *testing.T, nodes []*clusterNode) error {
 	return nil
 }
 
-// serving waits until each of nodes, started, serves its three listeners: Run
+// serving waits until each of nodes, started, serves its two listeners: Run
 // serves them once New has returned.
 func serving(t *testing.T, nodes ...*clusterNode) {
 	t.Helper()
 	for _, n := range nodes {
-		for _, addr := range []string{n.cfg.HTTP.Addr, n.cfg.HTTPDiscovery.Addr, n.cfg.GRPC.Addr} {
+		for _, addr := range []string{n.cfg.HTTP.Addr, n.cfg.GRPC.Addr} {
 			waitFor(t, 10*time.Second, n.id+" serves "+addr, func() bool {
 				conn, err := net.Dial("tcp", addr)
 				if err == nil {
@@ -264,64 +263,33 @@ func servedAPI(t *testing.T, n *clusterNode, method, path string, status int) bo
 }
 
 // Three whole nodes run as main runs them, each on a loopback IP of its own
-// with one port per listener. Before the failover, each follower forwards one
-// write through each of its three listeners to the leader: a gRPC sync, so that
-// its Forwarder holds a client connection to the leader's gRPC address, an HTTP
-// discovery sync and the creation of a user on the main listener, with the
-// cookies of a login made through one of them. So whichever follower wins the
-// election, the other has forwarded to the leader on every listener before it
-// stops, and a forwarder that keeps its first leader, a connection or an
-// address, fails once the leader is gone; the test logs which follower won. The
-// leader then stops, and the other two elect a new one. Writes sent to the
-// follower that remains then land on the new leader, and both survivors hold
-// them: a gRPC sync, which its Forwarder sends to the new leader's address in
-// place of the dead one's, an HTTP discovery sync and the creation of a user on
-// the main listener, which the Leader middleware of each listener sends to the
-// leader it knows at each request, with the cookies of the login made before the
-// failover. The new leader's access log holds the creation, the follower's does
-// not, and the follower follows the new leader once each write is answered.
-// Every node, which runs without tls.server, logged the WARN of its plaintext
-// forwarding once at start.
+// with one port per listener. Before the failover, each follower forwards the
+// creation of a user on the main listener to the leader, with the cookies of a
+// login made through one of them. So whichever follower wins the election, the
+// other has forwarded to the leader before it stops, and a forwarder that keeps
+// its first leader fails once the leader is gone; the test logs which follower
+// won. The leader then stops, and the other two elect a new one. The creation of
+// a user sent to the follower that remains then lands on the new leader, and
+// both survivors hold it: the Leader middleware sends it to the leader it knows
+// at each request, with the cookies of the login made before the failover. The
+// new leader's access log holds the creation, the follower's does not, and the
+// follower follows the new leader once the write is answered. Every node, which
+// runs without tls.server, logged the WARN of its plaintext forwarding once at
+// start.
 func TestFollowerWritesLandOnTheNewLeaderAfterFailover(t *testing.T) {
 	nodes := startWholeNodes(t, loopbackIPs(t, 3), 3, nil, "n1", "n2", "n3")
 	warnedOfPlaintextForwarding(t, nodes...)
 	leader, followers := readyNodes(t, nodes)
 	ctx := context.Background()
-	agentHeld := func(id string) func(storage.Storage) bool {
-		return func(s storage.Storage) bool {
-			_, err := s.GetAgent(ctx, id)
-			return err == nil
-		}
-	}
 	userHeld := func(subject string) func(storage.Storage) bool {
 		return func(s storage.Storage) bool {
 			_, err := s.GetUserBySubject(ctx, subject)
 			return err == nil
 		}
 	}
-	// httpSyncOf is the body of the HTTP discovery sync of the agent id.
-	httpSyncOf := func(id string) string {
-		return `{"id":"` + id + `","endpoint":"http://10.0.0.5:8085","endpointType":"ENDPOINT_TYPE_HTTP","apiVersion":1}`
-	}
-
 	client := httpClient()
 	cookies := loginThrough(t, leader, followers[0], nodes, "writer", enum.UsersGet, enum.UsersAdd)
 	for _, via := range followers {
-		grpcID := "agent-before-through-" + via.id
-		resp, err := discoveryClient(t, via.cfg.GRPC.Addr, nil, nil).Sync(withToken(ctx, "token-of-"+grpcID), syncRequest(grpcID))
-		if err != nil || !resp.GetSuccess() {
-			t.Fatalf("sync through %s over gRPC before the failover: %v %v, want the leader's success", via.id, resp, err)
-		}
-		nodesHold(t, nodes, grpcID, agentHeld(grpcID))
-
-		httpID := "agent-http-before-through-" + via.id
-		httpSync, body := send(t, client, http.MethodPost, "http://"+via.cfg.HTTPDiscovery.Addr+"/api/v1/discovery/sync", jsonType,
-			httpSyncOf(httpID), "token-of-"+httpID, nil)
-		if httpSync.StatusCode != http.StatusOK {
-			t.Fatalf("sync through %s over HTTP before the failover: %d %q, want the leader's 200", via.id, httpSync.StatusCode, body)
-		}
-		nodesHold(t, nodes, httpID, agentHeld(httpID))
-
 		subject := "user-before-through-" + via.id
 		created, body := send(t, client, http.MethodPost, "http://"+via.cfg.HTTP.Addr+"/api/v1/users", jsonType, `{"subject":"`+subject+`"}`, "", cookies)
 		if created.StatusCode != http.StatusNoContent {
@@ -343,21 +311,6 @@ func TestFollowerWritesLandOnTheNewLeaderAfterFailover(t *testing.T) {
 			t.Fatalf("%s no longer follows %s once %s was answered", via.id, next.id, what)
 		}
 	}
-
-	resp, err := discoveryClient(t, via.cfg.GRPC.Addr, nil, nil).Sync(withToken(ctx, "token-of-agent-after-grpc"), syncRequest("agent-after-grpc"))
-	if err != nil || !resp.GetSuccess() {
-		t.Fatalf("sync through %s over gRPC after the failover: %v %v, want %s's success", via.id, resp, err, next.id)
-	}
-	follows("the gRPC sync")
-	nodesHold(t, survivors, "the agent synced over gRPC after the failover", agentHeld("agent-after-grpc"))
-
-	httpSync, body := send(t, client, http.MethodPost, "http://"+via.cfg.HTTPDiscovery.Addr+"/api/v1/discovery/sync", jsonType,
-		httpSyncOf("agent-after-http"), "token-of-agent-after-http", nil)
-	if httpSync.StatusCode != http.StatusOK {
-		t.Fatalf("sync through %s over HTTP after the failover: %d %q, want %s's 200", via.id, httpSync.StatusCode, body, next.id)
-	}
-	follows("the HTTP sync")
-	nodesHold(t, survivors, "the agent synced over HTTP after the failover", agentHeld("agent-after-http"))
 
 	created, body := send(t, client, http.MethodPost, "http://"+via.cfg.HTTP.Addr+"/api/v1/users", jsonType, `{"subject":"after-the-failover"}`, "", cookies)
 	if created.StatusCode != http.StatusNoContent {

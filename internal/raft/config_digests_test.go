@@ -133,15 +133,15 @@ func TestOnlyTheFirstByteIsAConfigRequest(t *testing.T) {
 	})
 }
 
-// The answer has a fixed format, version 1: the version byte, then the
-// digests of the five groups in their order, 32 bytes each, 161 bytes in all.
-// A fetch refuses an answer of another version or size, and an empty one says
-// that the peer serves none.
+// The answer has a fixed format, version 2: the version byte, then the
+// digests of the four groups in their order, 32 bytes each, 129 bytes in all.
+// A fetch refuses an answer of another version or size, version 1's five
+// groups included, and an empty one says that the peer serves none.
 func TestConfigAnswerFormat(t *testing.T) {
 	own := testDigests(5)
 	answer := configAnswer(&own)
-	if len(answer) != 161 || answer[0] != 1 {
-		t.Fatalf("answer of %d bytes, version %d, want 161 bytes of version 1", len(answer), answer[0])
+	if len(answer) != 129 || answer[0] != 2 {
+		t.Fatalf("answer of %d bytes, version %d, want 129 bytes of version 2", len(answer), answer[0])
 	}
 	for i, g := range own {
 		if at := 1 + 32*i; !bytes.Equal(answer[at:at+32], g[:]) {
@@ -156,7 +156,8 @@ func TestConfigAnswerFormat(t *testing.T) {
 		answer []byte
 	}{
 		{"empty", nil},
-		{"of version 2", append([]byte{2}, answer[1:]...)},
+		{"of version 1, five groups", append(append([]byte{1}, answer[1:]...), make([]byte, 32)...)},
+		{"of version 3", append([]byte{3}, answer[1:]...)},
 		{"short", answer[:len(answer)-1]},
 		{"long", append(slices.Clone(answer), 0)},
 	} {

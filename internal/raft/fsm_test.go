@@ -24,7 +24,7 @@ import (
 // included, logs nothing.
 func TestFSMApplyLogsOnlyTheShapeOfAFailedCommand(t *testing.T) {
 	const marker = "marker-4711" // in a value of every command
-	agent, err := model.NewAgent("rolled-back", "name "+marker, "http://agent")
+	agent, err := model.NewAgent("rolled-back", "name "+marker)
 	if err != nil {
 		t.Fatal(err)
 	}

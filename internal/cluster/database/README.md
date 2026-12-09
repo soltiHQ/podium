@@ -19,7 +19,9 @@ in `internal/cluster`, as this package imports it. `internal/app` wires it
 The package also shares the event hub's events between the replicas:
 `EventTransport` is the mode's `event.Writer`, through the table
 `podium_events`, and `NewPostgresWaker` the `LISTEN` that wakes it (see
-"Events").
+"Events"); and it hands every replica the keys of the store's commits:
+`ChangeListener`, the `LISTEN` on `podium_changes` that tells the change feed
+(see "Changes").
 
 ## Package map
 
@@ -33,9 +35,11 @@ database/
 ├── registry.go     the replica registry: the heartbeat, Members, the pruning
 ├── stopped.go      CheckStopped, whether a replica runs: the guard of podium
 │                   drop-schema
-└── events.go       EventTransport, the event.Writer through podium_events: the
-                    queue, the writer, the reader, the pruning; Waker and
-                    NewPostgresWaker, the LISTEN that wakes it
+├── events.go       EventTransport, the event.Writer through podium_events: the
+│                   queue, the writer, the reader, the pruning; Waker and
+│                   NewPostgresWaker, the LISTEN that wakes it
+└── changes.go      ChangeListener, the LISTEN on podium_changes that hands the
+                    keys of the store's commits to the replica's change feed
 ```
 
 ## The lease
@@ -102,8 +106,8 @@ compare.
   `TestNoReleaseWhileLeaderWorkRuns`). The close of the pools waits for the
   queries in flight, so a runner stuck in a query can outlive the lease's
   expiry, until the shutdown's 30 s bound ends the process; until then it can
-  overlap the new leader's work: its database writes stay fenced, its calls to
-  agents are not. The registry row is deleted either way
+  overlap the new leader's work: its database writes stay fenced. The registry
+  row is deleted either way
 - `Options.Observer` is told of the lease's events, for the metrics: `Renewed`
   after each renewal that landed, `Lost` each time a term ends before `Run`'s
   end, at the step-down deadline or once a renewal or a write found the lease
@@ -186,7 +190,7 @@ steps down.
 
 Each replica heartbeats its row of `podium_replicas` every second: its ID, its
 advertise address, the digests of the settings every replica must share
-(`cluster.SharedSettings.Digests`, the five groups in order, 160 bytes), and
+(`cluster.SharedSettings.Digests`, the four groups in order, 128 bytes), and
 `last_seen` in the database's clock. The heartbeat reads the replicas seen
 within three heartbeats, which `Members` answers, each as a `cluster.Peer` of
 its ID and advertise address, by ID. A call reads nothing: it filters the last
@@ -291,6 +295,25 @@ PgBouncer in transaction mode delivers no notification, and every replica then
 sees the others' events only on its reads every 5 s. A notification sent while a
 listener reconnects is lost, and the reconnect's own read covers it.
 
+## Changes
+
+A write transaction of the store notifies, on `podium_changes`, the keys of what
+it changed that a replica waits on: an agent's revision (`changefeed.RevKey`),
+which its polls wait on, and its logs (`changefeed.LogsKey`), which the task log
+streams wait on (see "Change notifications" in
+`internal/storage/sqlstore/README.md`). `ChangeListener` hands them to the
+change feed of its replica, so that the waiters of every replica wake on the
+writes of any. `NewChangeListener` builds it on the primary's URL; it listens
+through a connection of its own, never one of a pool, with `application_name`
+`podium-changes`, and `Run` listens until its context ends. A connection that
+fails or is lost is opened again after a pause, as the events waker's: 100 ms
+after the first failure, doubling up to 5 s. What was notified meanwhile is
+lost, and the waiters find it as they read the store again on their own, every 5
+s (`changefeed.Recheck`). A failure logs a WARN, at most once a minute, that
+names the SQLSTATE of a server's refusal at most, never the connection string.
+As for the events, `LISTEN` needs a direct connection to the primary, or a
+pooler in session mode.
+
 ## Timings
 
 | What | When |
@@ -309,7 +332,7 @@ listener reconnects is lost, and the reconnect's own read covers it.
 | a write of events | 128 at most in one transaction, one attempt within 5 s |
 | a read of events, a prune | within 5 s each |
 | a read of events without a wake-up | every 5 s with a waker, every second without |
-| a reconnect of the waker | 100 ms after the first failure, doubling up to 5 s; its connection and `LISTEN` within 5 s |
+| a reconnect of the waker, or of the change listener | 100 ms after the first failure, doubling up to 5 s; the waker's connection and `LISTEN` within 5 s |
 | the events' pruning | by the leader, every minute, the rows older than ten minutes |
 | a log line of one kind of the transport's failures | once a minute at most |
 
@@ -330,13 +353,14 @@ listener reconnects is lost, and the reconnect's own read covers it.
   leader down
 
 For a moment the old leader's `WhenLeader` work and the new one's may both run:
-the fence refuses the old one's writes; its calls to agents are not fenced.
+the fence refuses the old one's writes.
 
 `TestDatabaseFailoverUnderLoad` (`internal/app`) checks the window of a leader
-cut off the database, as a partition cuts it, while agents sync through three
-replicas: the step-down within two thirds of the lease of the cut, the first
-write answered through the new leader within the lease and a third of it, and no
-write lost that was answered 200 (see `internal/app/README.md`).
+cut off the database, as a partition cuts it, while simulated agents have their
+labels written through three replicas: the step-down within two thirds of the
+lease of the cut, the first write answered through the new leader within the
+lease and a third of it, and no write lost that was answered 204 (see
+`internal/app/README.md`).
 
 ## WhenLeader
 
@@ -452,3 +476,14 @@ so that only the path under test can deliver an event:
 - `TestWakerErrorsNeverCarryURL`: a wrong password, a host that does not
   resolve, a closed port and a URL that does not parse fail the waker without
   its URL, user, host or password
+
+The change listener's tests run it against a store on the database:
+
+- `TestDatabaseNotifyWakesOtherReplica`: an agent and log records of it, written
+  in one transaction, wake the waiters of both keys on the feeds of two replicas
+  within a second
+- `TestDatabaseWaiterRecheckWithoutNotify`: with the listener's connection
+  ended, a waiter that waits at most `changefeed.Recheck`, as a poll does, sees
+  a raised revision no later than that and a second after the write
+- `TestChangeListenerReconnects`: a listener whose session ends logs it without
+  the URL, listens again after its backoff, and wakes its feed on a later write

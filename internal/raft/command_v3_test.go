@@ -24,7 +24,7 @@ func TestRaftVersion3CommandLogCanBeReadAndExtended(t *testing.T) {
 	ctx := context.Background()
 	dir := privateTestDir(t)
 	p, _, hub := openRestartProfile(t, dir)
-	a, err := model.NewAgent("v3-agent", "Before derived credentials", "http://agent")
+	a, err := model.NewAgent("v3-agent", "Before derived credentials")
 	if err != nil {
 		t.Fatal(err)
 	}

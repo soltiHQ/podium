@@ -25,6 +25,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	hraft "github.com/hashicorp/raft"
@@ -95,6 +96,11 @@ type Config struct {
 	// them answers no such request, as a version without the check does, and
 	// has no check.
 	ConfigDigests *cluster.Digests
+
+	// LogSnapshotBytes is the bytes of task log records, by LogRecord.Size, that
+	// the node applies from its raft log between two snapshots: past it the node
+	// takes a snapshot (Profile.NoteLogBytes). Zero takes none for log records.
+	LogSnapshotBytes int64
 }
 
 // Option changes how [New] builds the node.
@@ -140,6 +146,9 @@ type Profile struct {
 	logStore   *boltdb.BoltStore
 	stable     *boltdb.BoltStore
 	snap       hraft.SnapshotStore
+	// logSnapshots takes the snapshots of NoteLogBytes, nil without
+	// Config.LogSnapshotBytes.
+	logSnapshots *logSnapshots
 
 	logger zerolog.Logger
 }
@@ -310,9 +319,17 @@ func New(cfg Config, inner storage.Storage, hub *event.Hub, disco cluster.Discov
 	}
 
 	fsm := NewFSM(inner, hub, logger)
+	var logSnaps *logSnapshots
+	if cfg.LogSnapshotBytes > 0 {
+		logSnaps = &logSnapshots{max: cfg.LogSnapshotBytes, logger: logger}
+		fsm.onLogBytes, fsm.onSnapshot = logSnaps.note, logSnaps.reset
+	}
 	r, err = newRaft(rcfg, fsm, logStore, stable, snap, transport)
 	if err != nil {
 		return nil, fmt.Errorf("raft: new raft: %w", err)
+	}
+	if logSnaps != nil {
+		logSnaps.raft.Store(r)
 	}
 
 	p := &Profile{
@@ -327,6 +344,8 @@ func New(cfg Config, inner storage.Storage, hub *event.Hub, disco cluster.Discov
 		snap:       snap,
 		logger:     logger,
 		leadership: NewLeadership(r, logger),
+
+		logSnapshots: logSnaps,
 	}
 	p.store = NewStore(inner, r)
 	p.store.onCommit = o.onCommit
@@ -404,6 +423,49 @@ func checkIdentity(nodeID, advertise string, logs hraft.LogStore, snaps hraft.Sn
 
 // Store returns the Raft-backed storage.Storage.
 func (p *Profile) Store() storage.Storage { return p.store }
+
+// NoteLogBytes counts n bytes of task log records, by LogRecord.Size, that the
+// node applied from its raft log, and takes a snapshot, in the background, once
+// the bytes counted since the last snapshot exceed Config.LogSnapshotBytes. The
+// FSM counts the records of every command it applies, on every node, the leader
+// included, and starts the count again as the node takes or restores a
+// snapshot. A node without that bound counts nothing.
+func (p *Profile) NoteLogBytes(n int64) {
+	if p.logSnapshots != nil {
+		p.logSnapshots.note(n)
+	}
+}
+
+// logSnapshots takes a snapshot once the task log records counted since the
+// last one exceed max bytes.
+type logSnapshots struct {
+	max     int64
+	pending atomic.Int64
+	running atomic.Bool
+	// raft is the node to snapshot, nil until New has started it: the count
+	// runs from the first command raft applies.
+	raft   atomic.Pointer[hraft.Raft]
+	logger zerolog.Logger
+}
+
+// note counts n bytes, and starts a snapshot, unless one runs, once the count
+// passes max. The FSM calls it on the goroutine that takes the snapshot, so it
+// never waits for one.
+func (l *logSnapshots) note(n int64) {
+	r := l.raft.Load()
+	if l.pending.Add(n) <= l.max || r == nil || !l.running.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer l.running.Store(false)
+		err := r.Snapshot().Error()
+		if err != nil && !errors.Is(err, hraft.ErrNothingNewToSnapshot) && !errors.Is(err, hraft.ErrRaftShutdown) {
+			l.logger.Warn().Err(err).Msg("raft: the snapshot that the task log records started failed")
+		}
+	}()
+}
+
+func (l *logSnapshots) reset() { l.pending.Store(0) }
 
 // Leadership returns the raft-based Leadership.
 func (p *Profile) Leadership() cluster.Leadership { return p.leadership }

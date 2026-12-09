@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/event"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 )
@@ -63,7 +61,7 @@ func (s *txCounter) ScanExecutions(ctx context.Context, f storage.ExecutionFilte
 
 func TestFreshHeartbeatNotOverwrittenByStaleTick(t *testing.T) {
 	s := inmemory.New()
-	old, _ := model.NewAgentFrom(model.AgentParams{ID: "a", Endpoint: "http://127.0.0.1:8085", EndpointType: 2, APIVersion: 1})
+	old, _ := model.NewAgentFrom(model.AgentParams{ID: "a"})
 	old.SetLastSeenAt(time.Now().Add(-time.Hour))
 	_ = s.UpsertAgent(context.Background(), old)
 	fresh := old.Clone()
@@ -81,7 +79,7 @@ func TestLifecycleScansAll503StaleAgents(t *testing.T) {
 	s := inmemory.New()
 	ctx := context.Background()
 	for i := 0; i < 503; i++ {
-		a, _ := model.NewAgentFrom(model.AgentParams{ID: fmt.Sprintf("a-%04d", i), Endpoint: "http://127.0.0.1:8085", EndpointType: 2, APIVersion: 1})
+		a, _ := model.NewAgentFrom(model.AgentParams{ID: fmt.Sprintf("a-%04d", i)})
 		// Silent past the default delete_after (24h), or the tick would keep them.
 		a.SetLastSeenAt(time.Now().Add(-25 * time.Hour))
 		a.SetStaleAt(time.Now().Add(-25 * time.Hour))
@@ -96,29 +94,10 @@ func TestLifecycleScansAll503StaleAgents(t *testing.T) {
 	}
 }
 
-// forgetting records the agents the runner asked the pool to forget.
-type forgetting struct {
-	mu  sync.Mutex
-	ids []string
-}
-
-func (f *forgetting) Forget(agentID string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.ids = append(f.ids, agentID)
-}
-
-func (f *forgetting) forgotten() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.ids)
-}
-
 // fixture runs the lifecycle runner over an in-memory store with a clock the test moves.
 type fixture struct {
 	store *inmemory.Store
 	hub   *event.Hub
-	pool  *forgetting
 	r     *Runner
 	now   time.Time
 }
@@ -126,27 +105,25 @@ type fixture struct {
 // newFixture builds a runner that has no start-up grace.
 func newFixture(t *testing.T, cfg Config) *fixture {
 	t.Helper()
-	f := &fixture{store: inmemory.New(), hub: event.NewHub(zerolog.New(io.Discard)), pool: &forgetting{}, now: time.Now()}
+	f := &fixture{store: inmemory.New(), hub: event.NewHub(zerolog.New(io.Discard)), now: time.Now()}
 	t.Cleanup(f.hub.Close)
 	f.r = &Runner{
 		store:  f.store,
 		cfg:    cfg.withDefaults(),
 		logger: zerolog.New(io.Discard),
-		pool:   f.pool,
 		hub:    f.hub,
 		clock:  func() time.Time { return f.now },
 	}
 	return f
 }
 
-// put stores agent "a" as persisted: last seen at lastSeen, with the heartbeat and status given.
+// put stores agent "a" as persisted: last seen at lastSeen, stale hb after it, with the status given.
 func (f *fixture) put(t *testing.T, lastSeen time.Time, hb time.Duration, status enum.AgentStatus) {
 	t.Helper()
-	a, err := model.NewAgentFrom(model.AgentParams{ID: "a", Endpoint: "http://127.0.0.1:8085", EndpointType: 2, APIVersion: 1})
+	a, err := model.NewAgentFrom(model.AgentParams{ID: "a"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.SetHeartbeatInterval(hb) // NewAgentFrom refuses a heartbeat over an hour
 	a.SetLastSeenAt(lastSeen)
 	a.SetStaleAt(lastSeen.Add(hb))
 	a.SetStatus(status)
@@ -260,15 +237,11 @@ func TestDeleteAfterIsAFloor(t *testing.T) {
 		{"30s heartbeat, exactly 24h is kept", Config{}, 30 * time.Second, 24 * time.Hour, enum.AgentStatusDisconnected, false},
 		{"30s heartbeat, past 24h is deleted", Config{}, 30 * time.Second, 24*time.Hour + time.Second, 0, true},
 		// 6h heartbeat, delete_multiplier 10: inactive past 12h, disconnected past 30h, deleted past max(24h, 60h).
-		{"6h heartbeat, 25h is inactive", Config{}, 6 * time.Hour, 25 * time.Hour, enum.AgentStatusInactive, false},
-		{"6h heartbeat, 31h is disconnected: the floor is below 10x", Config{}, 6 * time.Hour, 31 * time.Hour, enum.AgentStatusDisconnected, false},
-		{"6h heartbeat, past 60h is deleted", Config{}, 6 * time.Hour, 60*time.Hour + time.Second, 0, true},
+		{"6h heartbeat, 25h is inactive", Config{DefaultHeartbeat: 6 * time.Hour}, 6 * time.Hour, 25 * time.Hour, enum.AgentStatusInactive, false},
+		{"6h heartbeat, 31h is disconnected: the floor is below 10x", Config{DefaultHeartbeat: 6 * time.Hour}, 6 * time.Hour, 31 * time.Hour, enum.AgentStatusDisconnected, false},
+		{"6h heartbeat, past 60h is deleted", Config{DefaultHeartbeat: 6 * time.Hour}, 6 * time.Hour, 60*time.Hour + time.Second, 0, true},
 		{"delete_after 48h, 25h is kept", Config{DeleteAfter: 48 * time.Hour}, 30 * time.Second, 25 * time.Hour, enum.AgentStatusDisconnected, false},
 		{"delete_after 48h, past 48h is deleted", Config{DeleteAfter: 48 * time.Hour}, 30 * time.Second, 48*time.Hour + time.Second, 0, true},
-		// No reported heartbeat: default_heartbeat stands in, 6h here, so deleted past max(24h, 60h). Without
-		// it every threshold would be zero, and 31h would be past the 24h floor.
-		{"no heartbeat, default 6h, 31h is disconnected", Config{DefaultHeartbeat: 6 * time.Hour}, 0, 31 * time.Hour, enum.AgentStatusDisconnected, false},
-		{"no heartbeat, default 6h, past 60h is deleted", Config{DefaultHeartbeat: 6 * time.Hour}, 0, 60*time.Hour + time.Second, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, tc.cfg)
@@ -279,9 +252,10 @@ func TestDeleteAfterIsAFloor(t *testing.T) {
 	}
 }
 
-// Deleting an agent drops its row only: its rollouts and its credential stay,
-// for the sync runner and discovery to meet again (see the sync and discovery
-// tests of a deleted agent).
+// Deleting an agent drops its row and the tasks it reported, orphans included:
+// its rollouts and its credential stay, for the agent's next poll, which
+// registers it again with that credential and gets those rollouts as its
+// desired state; its next full report lists its tasks again.
 func TestDeletionKeepsRolloutsAndCredential(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, Config{})
@@ -300,6 +274,15 @@ func TestDeletionKeepsRolloutsAndCredential(t *testing.T) {
 	if err = f.store.UpsertAgentCredential(ctx, cred); err != nil {
 		t.Fatal(err)
 	}
+	for _, task := range []struct{ name, store string }{{"podium-task", "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4"}, {"orphan", "e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6"}} {
+		row, err := model.NewAgentTask("a", task.name, "uid", 1, task.store, nil, "", f.now, f.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = f.store.UpsertAgentTask(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	f.r.tick(ctx)
 
@@ -310,10 +293,13 @@ func TestDeletionKeepsRolloutsAndCredential(t *testing.T) {
 	if got, err := f.store.GetAgentCredential(ctx, "a"); err != nil || got.Token() != "stored-token" {
 		t.Fatalf("credential of the deleted agent: %v, want it kept", err)
 	}
+	if tasks, err := f.store.ListAgentTasks(ctx, "a"); err != nil || len(tasks) != 0 {
+		t.Fatalf("tasks of the deleted agent: %d, %v; want none left", len(tasks), err)
+	}
 }
 
-// Long after the start, the silence must still run from the agent's last sync, not from the start.
-func TestSteadyStateSilenceRunsFromTheLastSync(t *testing.T) {
+// Long after the start, the silence must still run from the agent's last poll, not from the start.
+func TestSteadyStateSilenceRunsFromTheLastPoll(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		silence time.Duration
@@ -336,7 +322,7 @@ func TestSteadyStateSilenceRunsFromTheLastSync(t *testing.T) {
 }
 
 // A scanned agent with nothing due must not open a transaction: on a store each one is a write that takes the
-// lock that sync's Upsert shares.
+// lock that a poll's heartbeat shares.
 func TestTickOpensNoTransactionForAgentsWithNothingDue(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -385,55 +371,6 @@ func TestReconcileDecidesAgainOnTheReReadAgent(t *testing.T) {
 	f.expectKinds(t, "after reconcile", nil)
 }
 
-// failingTx is a store whose transactions fail.
-type failingTx struct{ storage.Storage }
-
-func (failingTx) WithTx(context.Context, func(storage.Storage) error) error {
-	return errors.New("store unavailable")
-}
-
-// The runner that deletes an agent has the pool close its connection, once the
-// deletion is committed. The other transitions, a deletion that lost to a sync and
-// one that did not commit leave it alone.
-func TestDeletionForgetsTheAgentInThePool(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		silence time.Duration
-		store   func(*fixture) storage.Storage // the store the runner reconciles on; nil: the fixture's
-		want    []string
-	}{
-		{"deleted", 25 * time.Hour, nil, []string{"a"}},
-		{"silent for exactly delete_after, which is kept", 24 * time.Hour, nil, nil},
-		{"disconnected", 10 * time.Minute, nil, nil},
-		{"inactive", 61 * time.Second, nil, nil},
-		{"active", 31 * time.Second, nil, nil},
-		{"a deletion that lost to a heartbeat", 25 * time.Hour, func(f *fixture) storage.Storage {
-			fresh, err := f.store.GetAgent(context.Background(), "a")
-			if err != nil {
-				t.Fatal(err)
-			}
-			fresh = fresh.Clone()
-			fresh.SetLastSeenAt(f.now)
-			return &heartbeatBeforeTx{Storage: f.store, fresh: fresh}
-		}, nil},
-		{"a deletion that did not commit", 25 * time.Hour, func(f *fixture) storage.Storage { return failingTx{f.store} }, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newFixture(t, Config{})
-			f.put(t, f.now.Add(-tc.silence), 30*time.Second, enum.AgentStatusActive)
-			if tc.store != nil {
-				f.r.store = tc.store(f)
-			}
-
-			f.r.tick(context.Background())
-
-			if got := f.pool.forgotten(); !slices.Equal(got, tc.want) {
-				t.Fatalf("the pool was asked to forget %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 // terms is a Leadership that leads for one term per start time, each ending a
 // while after it began. clock is the time of the current term; seen gets
 // startedAt as the runner left it at the end of each term.
@@ -467,11 +404,9 @@ func (l *terms) WhenLeader(ctx context.Context, fn func(context.Context) error) 
 func TestEachTermRecordsStartedAt(t *testing.T) {
 	hub := event.NewHub(zerolog.New(io.Discard))
 	defer hub.Close()
-	pool := proxy.NewPool(nil, false)
-	defer func() { _ = pool.Close() }()
 	first := time.Now().Add(time.Hour)
 	leadership := &terms{starts: []time.Time{first, first.Add(48 * time.Hour)}}
-	r, err := New(Config{TickInterval: time.Millisecond}, zerolog.New(io.Discard), inmemory.New(), pool, hub, leadership)
+	r, err := New(Config{TickInterval: time.Millisecond}, zerolog.New(io.Discard), inmemory.New(), hub, leadership)
 	if err != nil {
 		t.Fatal(err)
 	}

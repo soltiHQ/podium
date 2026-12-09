@@ -77,14 +77,14 @@ type AgentStore interface {
 	DeleteAgent(ctx context.Context, id string) error
 }
 
-// AgentCredentialStore persists the per-agent credentials discovery enrolls.
-// The first sync of an unknown agent ID enrolls one: while an enrollment secret
-// is set, a derived credential, which holds no token, for the token derived from
-// that secret for the ID; otherwise a stored credential, which holds the token
-// the agent presented (trust on first use). Older versions stored every token.
-// Keyed by agent ID — one credential per agent. A stored token is raw (the
-// control plane must present it on outbound calls), so it is never surfaced to
-// API/UI and never logged in clear.
+// AgentCredentialStore persists the per-agent credentials that agents' polls
+// enroll. The first poll of an unknown agent ID enrolls one: while an enrollment
+// secret is set, a derived credential, which holds no token, for the token
+// derived from that secret for the ID; otherwise a stored credential, which
+// holds the token the agent presented (trust on first use). Older versions
+// stored every token. Keyed by agent ID — one credential per agent. A stored
+// token is raw, as the agent presented it, so it is never surfaced to API/UI and
+// never logged in clear.
 type AgentCredentialStore interface {
 	// UpsertAgentCredential stores or replaces an agent's credential.
 	//
@@ -550,6 +550,9 @@ type Counter interface {
 type Storage interface {
 	ExecutionStore
 	WorkloadSchemaStore
+	StoreMetaStore
+	AgentTaskStore
+	LogRecordStore
 	CredentialStore
 	FilterFactory
 	VerifierStore

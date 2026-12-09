@@ -88,7 +88,9 @@ func (ts *Spec) Version() int { return ts.version }
 // Generation returns the runtime-change counter (drives re-create on agents).
 func (ts *Spec) Generation() int { return ts.generation }
 
-// DeletionRequested reports whether the spec is soft-deleted and awaiting finalization.
+// DeletionRequested reports whether an earlier version soft-deleted the spec:
+// the upgrade deletes such a spec with its rollouts, and Delete deletes a spec
+// at once.
 func (ts *Spec) DeletionRequested() bool { return ts.deletionRequested }
 
 // CreatedAt returns the creation timestamp.
@@ -252,15 +254,6 @@ func (ts *Spec) IncrementVersion() {
 // BumpGeneration bumps the runtime-change counter.
 func (ts *Spec) BumpGeneration() {
 	ts.generation++
-	ts.updatedAt = time.Now()
-}
-
-// MarkForDeletion flips the soft-delete flag.
-func (ts *Spec) MarkForDeletion() {
-	if ts.deletionRequested {
-		return
-	}
-	ts.deletionRequested = true
 	ts.updatedAt = time.Now()
 }
 

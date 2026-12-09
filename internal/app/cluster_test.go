@@ -67,7 +67,7 @@ func holds(n *raftNode, id string) bool {
 // whose leadership was lost while it committed is safe to repeat.
 func putAgent(t *testing.T, nodes []*raftNode, id string) {
 	t.Helper()
-	agent, err := model.NewAgent(id, id, "http://agent")
+	agent, err := model.NewAgent(id, id)
 	if err != nil {
 		t.Fatal(err)
 	}

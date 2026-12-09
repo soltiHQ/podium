@@ -140,7 +140,7 @@ func TestConfigurationIndexSurvivesCompaction(t *testing.T) {
 	}
 	ctx := context.Background()
 	for i := range 3 * threshold {
-		agent, err := model.NewAgent(fmt.Sprintf("a%d", i), "agent", "http://agent")
+		agent, err := model.NewAgent(fmt.Sprintf("a%d", i), "agent")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -269,7 +269,7 @@ func TestJoiningNodeWaitsToBeAdded(t *testing.T) {
 	first.start(t, first.self())
 	waitFor(t, 5*time.Second, "n1 leads", first.profile.leadership.AmLeader)
 	ctx := context.Background()
-	agent, err := model.NewAgent("written-before-the-join", "agent", "http://agent")
+	agent, err := model.NewAgent("written-before-the-join", "agent")
 	if err != nil {
 		t.Fatal(err)
 	}

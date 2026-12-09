@@ -34,13 +34,13 @@ func TestEveryIDHelperEscapesItsSegment(t *testing.T) {
 		{"ApiAgentLabels", ApiAgentLabels, "/api/v1/agents/{id}/labels"},
 		{"ApiAgentTasks", ApiAgentTasks, "/api/v1/agents/{id}/tasks"},
 		{"ApiAgentCredential", ApiAgentCredential, "/api/v1/agents/{id}/credential"},
+		{"ApiAgentOrphansPurge", ApiAgentOrphansPurge, "/api/v1/agents/{id}/orphans/purge"},
 		{"PageSpecInfoByID", PageSpecInfoByID, "/specs/info/{id}"},
 		{"PageSpecEditByID", PageSpecEditByID, "/specs/edit/{id}"},
 		{"ApiSpecByID", ApiSpecByID, "/api/v1/specs/{id}"},
 		{"ApiSpecDeploy", ApiSpecDeploy, "/api/v1/specs/{id}/deploy"},
 		{"ApiSpecPlacement", ApiSpecPlacement, "/api/v1/specs/{id}/placement"},
 		{"ApiSpecSync", ApiSpecSync, "/api/v1/specs/{id}/sync"},
-		{"ApiSpecForceDelete", ApiSpecForceDelete, "/api/v1/specs/{id}/force"},
 		{"ApiClusterMemberByID", ApiClusterMemberByID, "/api/v1/cluster/members/{id}"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

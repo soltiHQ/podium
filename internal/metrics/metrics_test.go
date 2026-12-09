@@ -184,19 +184,19 @@ func TestMetricsExposition(t *testing.T) {
 	m := New(buildinfo.Info{Version: "v1.2.3", Commit: "0123456789ab", GoVersion: "go1.27.3"})
 	mux := testMux()
 	serve(m, "ui", mux, http.MethodGet, "/api/v1/agents/a-1")
-	serve(m, "discovery", mux, http.MethodPost, "/login")
+	serve(m, "ui", mux, http.MethodPost, "/login")
 
-	info := &grpc.UnaryServerInfo{FullMethod: "/solti.discover.v1.DiscoverService/Sync"}
+	info := &grpc.UnaryServerInfo{FullMethod: "/solti.agent.v1.AgentService/Poll"}
 	_, _ = m.UnaryInterceptor()(context.Background(), nil, info, func(context.Context, any) (any, error) { return nil, nil })
 
-	m.Sync(TransportHTTP, SyncOK)
+	m.AgentRequest(RPCPoll, AgentEnrolled)
+	m.AgentLogBytes(640)
 	m.Login(LoginOK)
-	m.SyncTurn(TurnAnswered, 20*time.Millisecond)
 	m.StoreCommit("raft")(2 * time.Millisecond)
 	m.Forwarded(ServerUI)
 
 	store := inmemory.New()
-	a, err := model.NewAgent("agent-1", "agent-1", "http://10.0.0.1:8085")
+	a, err := model.NewAgent("agent-1", "agent-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,12 +212,11 @@ func TestMetricsExposition(t *testing.T) {
 		"podium_http_request_duration_seconds": {"histogram", "method,route,server"},
 		"podium_grpc_requests_total":           {"counter", "code,method"},
 		"podium_grpc_request_duration_seconds": {"histogram", "method"},
-		"podium_discovery_syncs_total":         {"counter", "outcome,transport"},
+		"podium_agent_requests_total":          {"counter", "outcome,rpc"},
+		"podium_agent_log_bytes_total":         {"counter", ""},
 		"podium_logins_total":                  {"counter", "outcome"},
 		"podium_agents":                        {"gauge", "status"},
 		"podium_rollouts":                      {"gauge", "status"},
-		"podium_sync_turns_total":              {"counter", "outcome"},
-		"podium_sync_turn_duration_seconds":    {"histogram", ""},
 		"podium_store_commit_duration_seconds": {"histogram", "backend"},
 		"podium_forwarded_writes_total":        {"counter", "server"},
 	}
@@ -241,10 +240,31 @@ func TestMetricsExposition(t *testing.T) {
 	if v, _ := e.value("podium_build_info", map[string]string{"version": "v1.2.3", "commit": "0123456789ab", "goversion": "go1.27.3"}); v != 1 {
 		t.Errorf("podium_build_info = %v, want 1", v)
 	}
-	if v, ok := e.value("podium_discovery_syncs_total", map[string]string{"transport": "grpc", "outcome": "unavailable"}); !ok || v != 0 {
-		t.Errorf("a sync outcome that never happened: %v, %v; want a series at 0", v, ok)
+	// Every outcome an agent call can end with has a series from the start: all
+	// of them for a poll, and those of a report or an upload, which enroll
+	// nothing.
+	for rpc, outcomes := range map[string][]string{
+		RPCPoll:       {AgentOK, AgentEnrolled, AgentUnauthenticated, AgentRefused, AgentInvalid, AgentRateLimited, AgentUnavailable},
+		RPCReport:     {AgentOK, AgentUnauthenticated, AgentRefused, AgentInvalid, AgentRateLimited, AgentUnavailable},
+		RPCUploadLogs: {AgentOK, AgentUnauthenticated, AgentRefused, AgentInvalid, AgentRateLimited, AgentUnavailable},
+	} {
+		for _, outcome := range outcomes {
+			want := 0.0
+			if rpc == RPCPoll && outcome == AgentEnrolled {
+				want = 1
+			}
+			if v, ok := e.value("podium_agent_requests_total", map[string]string{"rpc": rpc, "outcome": outcome}); !ok || v != want {
+				t.Errorf("agent %s calls that ended %s: %v, %v; want a series at %v", rpc, outcome, v, ok, want)
+			}
+		}
 	}
-	for server, want := range map[string]float64{ServerUI: 1, ServerDiscovery: 0, ServerGRPC: 0} {
+	if _, ok := e.value("podium_agent_requests_total", map[string]string{"rpc": RPCReport, "outcome": AgentEnrolled}); ok {
+		t.Error("a report has an enrolled series: only a poll enrolls")
+	}
+	if v, ok := e.value("podium_agent_log_bytes_total", map[string]string{}); !ok || v != 640 {
+		t.Errorf("agent log bytes: %v, %v; want 640", v, ok)
+	}
+	for server, want := range map[string]float64{ServerUI: 1, ServerGRPC: 0} {
 		if v, ok := e.value("podium_forwarded_writes_total", map[string]string{"server": server}); !ok || v != want {
 			t.Errorf("forwarded writes of %s: %v, %v; want a series at %v", server, v, ok, want)
 		}
@@ -254,6 +274,9 @@ func TestMetricsExposition(t *testing.T) {
 	}
 	if _, ok := e.value("podium_http_requests_total", map[string]string{"server": "ui", "route": "GET /api/v1/agents/{id}", "method": "GET", "code": "200"}); !ok {
 		t.Errorf("the ui request has no series under its mux pattern:\n%s", e.text)
+	}
+	if _, ok := e.value("podium_forwarded_writes_total", map[string]string{"server": "discovery"}); ok {
+		t.Error("the forwarded writes still have a discovery series")
 	}
 }
 
@@ -313,7 +336,7 @@ func TestStreamsCountRequestsOnly(t *testing.T) {
 // ones; a stream is counted and not timed.
 func TestGRPCInterceptors(t *testing.T) {
 	m := New(buildinfo.Info{})
-	info := &grpc.UnaryServerInfo{FullMethod: "/solti.discover.v1.DiscoverService/Sync"}
+	info := &grpc.UnaryServerInfo{FullMethod: "/solti.agent.v1.AgentService/Report"}
 	_, _ = m.UnaryInterceptor()(context.Background(), nil, info, func(context.Context, any) (any, error) { return nil, nil })
 	_, _ = m.UnaryInterceptor()(context.Background(), nil, info, func(context.Context, any) (any, error) {
 		return nil, status.Error(codes.ResourceExhausted, "slow down")
@@ -323,11 +346,11 @@ func TestGRPCInterceptors(t *testing.T) {
 	e := scrape(t, m)
 	for code, want := range map[string]float64{"OK": 1, "ResourceExhausted": 1} {
 		if v, _ := e.value("podium_grpc_requests_total", map[string]string{"method": info.FullMethod, "code": code}); v != want {
-			t.Errorf("sync calls with code %s: %v, want %v", code, v, want)
+			t.Errorf("report calls with code %s: %v, want %v", code, v, want)
 		}
 	}
 	if v, _ := e.value("podium_grpc_request_duration_seconds", map[string]string{"method": info.FullMethod}); v != 2 {
-		t.Errorf("timed sync calls: %v, want 2", v)
+		t.Errorf("timed report calls: %v, want 2", v)
 	}
 	if _, ok := e.value("podium_grpc_request_duration_seconds", map[string]string{"method": "/grpc.health.v1.Health/Watch"}); ok {
 		t.Error("the stream has a duration series")
@@ -349,7 +372,7 @@ func TestInventoryIsReadAtScrape(t *testing.T) {
 		t.Fatalf("an empty store: active agents %v, %v; want a zero series", v, ok)
 	}
 	for i, st := range []enum.AgentStatus{enum.AgentStatusActive, enum.AgentStatusActive, enum.AgentStatusInactive, enum.AgentStatusDisconnected} {
-		a, err := model.NewAgent(fmt.Sprintf("agent-%d", i), "n", "http://10.0.0.1:8085")
+		a, err := model.NewAgent(fmt.Sprintf("agent-%d", i), "n")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -373,9 +396,14 @@ func TestInventoryIsReadAtScrape(t *testing.T) {
 			t.Errorf("%s agents: %v, want %v", status, v, want)
 		}
 	}
-	for status, want := range map[string]float64{"pending": 0, "synced": 0, "drift": 0, "failed": 1, "unknown": 0} {
+	for status, want := range map[string]float64{"pending": 0, "synced": 0, "failed": 1} {
 		if v, ok := e.value("podium_rollouts", map[string]string{"status": status}); !ok || v != want {
 			t.Errorf("%s rollouts: %v, %v; want %v", status, v, ok, want)
+		}
+	}
+	for _, status := range []string{"drift", "unknown"} {
+		if v, ok := e.value("podium_rollouts", map[string]string{"status": status}); ok {
+			t.Errorf("%s rollouts: %v, a series of a status no rollout takes any more", status, v)
 		}
 	}
 
@@ -417,9 +445,9 @@ func TestStoreCommitBuckets(t *testing.T) {
 // without metrics pass nil.
 func TestNilMetricsIsInert(t *testing.T) {
 	var m *Metrics
-	m.Sync(TransportHTTP, SyncOK)
+	m.AgentRequest(RPCPoll, AgentOK)
+	m.AgentLogBytes(1)
 	m.Login(LoginOK)
-	m.SyncTurn(TurnAnswered, time.Second)
 	m.StoreCommit("raft")(time.Second)
 	m.Inventory(inmemory.New())
 	m.Forwarded(ServerGRPC)

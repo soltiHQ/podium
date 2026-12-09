@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/soltiHQ/control-plane/internal/storage"
 )
 
@@ -47,6 +49,9 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Storage) {
 		{"Rollouts", rollouts},
 		{"Executions", executions},
 		{"WorkloadSchemas", workloadSchemas},
+		{"StoreMeta", storeMeta},
+		{"AgentTasks", agentTasks},
+		{"LogRecords", logRecords},
 		{"Users", users},
 		{"Credentials", credentials},
 		{"Verifiers", verifiers},
@@ -164,6 +169,15 @@ func (f fields) same(name string, got, want any) {
 func (f fields) instant(name string, got, want time.Time) {
 	f.t.Helper()
 	if !got.Equal(want) {
+		f.t.Errorf("%s: %s = %v, want %v", f.what, name, got, want)
+	}
+}
+
+// message compares protobuf messages as proto.Equal does, a nil message apart
+// from an empty one.
+func (f fields) message(name string, got, want proto.Message) {
+	f.t.Helper()
+	if !proto.Equal(got, want) {
 		f.t.Errorf("%s: %s = %v, want %v", f.what, name, got, want)
 	}
 }

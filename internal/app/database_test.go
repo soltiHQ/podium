@@ -57,7 +57,7 @@ const (
 	dbAdminPassword = "database-admin-password"
 	// databaseForwardingWarning is the WARN of a replica of the database mode
 	// that forwards in plaintext.
-	databaseForwardingWarning = "database forwarding runs plaintext: without tls.server a follower forwards the writes it gets, logins, cookies and tokens included, and the agents' syncs to the leader over plain HTTP and gRPC; set tls.server on every node, tls.forward.ca_file to the CA of the nodes' server certificates, and tls.forward.server_name to a name every one of them carries when the nodes' addresses change"
+	databaseForwardingWarning = "database forwarding runs plaintext: without tls.server a follower forwards the writes it gets, logins, cookies and tokens included, to the leader over plain HTTP and gRPC; set tls.server on every node, tls.forward.ca_file to the CA of the nodes' server certificates, and tls.forward.server_name to a name every one of them carries when the nodes' addresses change"
 )
 
 // databaseNodes returns one replica of the database mode per host, none
@@ -67,9 +67,9 @@ const (
 // for one, and advertises hosts[i]:0.
 func databaseNodes(t *testing.T, databaseURL string, hosts ...string) []*clusterNode {
 	t.Helper()
-	ports := []string{"0", "0", "0", "0"}
+	ports := []string{"0", "0", "0"}
 	if len(hosts) > 1 {
-		ports = sharedPorts(t, hosts, 4) // HTTP, HTTP discovery, gRPC and ops
+		ports = sharedPorts(t, hosts, 3) // HTTP, gRPC and ops
 	}
 	nodes := make([]*clusterNode, 0, len(hosts))
 	for i, host := range hosts {
@@ -82,9 +82,8 @@ func databaseNodes(t *testing.T, databaseURL string, hosts ...string) []*cluster
 		cfg.Cluster.Database.Lease = dbLease
 		cfg.BootstrapAdminPassword = dbAdminPassword
 		cfg.HTTP.Addr = net.JoinHostPort(host, ports[0])
-		cfg.HTTPDiscovery.Addr = net.JoinHostPort(host, ports[1])
-		cfg.GRPC.Addr = net.JoinHostPort(host, ports[2])
-		cfg.Ops.Addr = net.JoinHostPort(host, ports[3])
+		cfg.GRPC.Addr = net.JoinHostPort(host, ports[1])
+		cfg.Ops.Addr = net.JoinHostPort(host, ports[2])
 		nodes = append(nodes, &clusterNode{id: fmt.Sprintf("db%d", i+1), cfg: cfg, logs: &syncBuffer{}, opts: []Option{withDatabaseTimings(dbTimings)}})
 	}
 	return nodes
@@ -211,13 +210,14 @@ func noSecrets(t *testing.T, secrets []string, texts map[string]string) {
 	}
 }
 
-// An app on Postgres serves: it migrates the empty database, takes the lease
-// and seeds the administrator with SOLTI_BOOTSTRAP_ADMIN_PASSWORD, /readyz and
-// /leaderz answer 200, a user created through the API is read back through it,
+// An app on Postgres serves: it migrates the empty database, takes the lease,
+// creates the store meta and seeds the administrator with
+// SOLTI_BOOTSTRAP_ADMIN_PASSWORD, /readyz and /leaderz answer 200, a user
+// created through the API is read back through it,
 // the listing through the replica's pool, and the metrics show the leader, the
-// three pools and a store that serves. Each pool and the events listener name
-// themselves in pg_stat_activity. No log line, metric or /version carries the
-// URL or its credentials.
+// three pools and a store that serves. Each pool, the events listener and the
+// change listener name themselves in pg_stat_activity. No log line, metric or
+// /version carries the URL or its credentials.
 func TestDatabaseModeServes(t *testing.T) {
 	databaseURL := pgtest.NewDatabase(t)
 	n := databaseNodes(t, databaseURL, "127.0.0.1")[0]
@@ -229,6 +229,9 @@ func TestDatabaseModeServes(t *testing.T) {
 	opsAnswers(t, ops(), "/readyz", 200, "ok")
 	opsAnswers(t, ops(), "/leaderz", 200, "ok")
 	waitFor(t, 10*time.Second, "the leader seeding the administrator", func() bool { return adminSeeded(n.app.store, dbAdminPassword) })
+	if _, err := n.app.store.GetStoreMeta(context.Background()); err != nil {
+		t.Fatalf("the store meta once the leader seeded: %v", err)
+	}
 	// The seed writes through the store: its lines name the primary and the
 	// replica that seeded. It logs its line once the commit that adminSeeded saw
 	// returned.
@@ -274,7 +277,8 @@ func TestDatabaseModeServes(t *testing.T) {
 		t.Errorf("podium_database_lease_renewals_total: %v, %v; want a series", v, ok)
 	}
 
-	// Each pool, and the events listener, names itself to the server.
+	// Each pool, the events listener and the change listener name themselves to
+	// the server.
 	var names []string
 	rows, err := serverDB(t).QueryContext(context.Background(), `SELECT DISTINCT application_name FROM pg_stat_activity WHERE datname = $1`, databaseName(t, databaseURL))
 	if err != nil {
@@ -288,7 +292,7 @@ func TestDatabaseModeServes(t *testing.T) {
 		names = append(names, name)
 	}
 	_ = rows.Close()
-	for _, want := range []string{"podium", "podium-replica", "podium-lease", "podium-events"} {
+	for _, want := range []string{"podium", "podium-replica", "podium-lease", "podium-events", "podium-changes"} {
 		if !slices.Contains(names, want) {
 			t.Errorf("no session of %s on the database, which has %q", want, names)
 		}
@@ -430,12 +434,12 @@ func TestBootstrapNeedsPassword(t *testing.T) {
 
 // The database goes away under a running app, as at a restart or a failover:
 // it takes no connection, and a superuser ends every session of podium, each
-// pool's and the events listener's, which name themselves. Requests answer 503,
-// /readyz says "storage failed", podium_store_failed is 1, the gRPC health
-// service NOT_SERVING, and the leader steps down. Once the database takes
-// connections again, all of it recovers without a restart: reads and writes
-// answer, /readyz is ready, and the lease is taken again. No log line carries
-// the URL or its credentials.
+// pool's and the events and change listeners', which name themselves. Requests
+// answer 503, /readyz says "storage failed", podium_store_failed is 1, the gRPC
+// health service NOT_SERVING, and the leader steps down. Once the database
+// takes connections again, all of it recovers without a restart: reads and
+// writes answer, /readyz is ready, and the lease is taken again. No log line
+// carries the URL or its credentials.
 func TestDatabaseOutageRecovers(t *testing.T) {
 	databaseURL := pgtest.NewDatabase(t)
 	name := databaseName(t, databaseURL)
@@ -470,7 +474,7 @@ func TestDatabaseOutageRecovers(t *testing.T) {
 	// Until /readyz says so and the leader, whose renewals stop landing, stepped down.
 	endSessionsUntil(t, server, "storage failed and the leader stepping down once podium's sessions ended", func() bool {
 		return storageFailed(ops()) && !n.app.leadership.AmLeader()
-	}, `datname = $1 AND application_name IN ('podium', 'podium-replica', 'podium-lease', 'podium-events')`, name)
+	}, `datname = $1 AND application_name IN ('podium', 'podium-replica', 'podium-lease', 'podium-events', 'podium-changes')`, name)
 
 	waitFor(t, 10*time.Second, "a read answering 503", func() bool { return answers(http.MethodGet, "/api/v1/users", "") == http.StatusServiceUnavailable })
 	if v, ok := series(scrapeOps(t, ops()), "podium_store_failed"); !ok || v != 1 {

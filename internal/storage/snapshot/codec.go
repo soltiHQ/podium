@@ -11,6 +11,7 @@ import (
 	"github.com/soltiHQ/control-plane/domain"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/domain/wire"
+	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -18,10 +19,15 @@ import (
 
 const (
 	Magic = "SOLTI-SNAP"
-	// Version is the version Marshal writes, which carries derived agent
-	// credentials. Unmarshal also reads version 3, which has none.
-	Version = uint32(4)
+	// Version is the version Marshal writes, which carries the store meta, an
+	// agent's revisions and a rollout's deployed manifest. Unmarshal also reads
+	// version 4, which has none of them, and version 3, which has no derived
+	// agent credentials either.
+	Version = uint32(5)
 )
+
+// readable reports whether Unmarshal reads snapshots of version.
+func readable(version uint32) bool { return version == Version || version == 3 || version == 4 }
 
 // Marshal encodes a complete snapshot with deterministic entity/map ordering.
 func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
@@ -39,6 +45,8 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 	content.Rollouts = sortedEntities(content.Rollouts)
 	content.Executions = sortedEntities(content.Executions)
 	content.WorkloadSchemas = sortedEntities(content.WorkloadSchemas)
+	content.AgentTasks = sortedEntities(content.AgentTasks)
+	content.Logs = sortedLogs(content.Logs)
 	msg := &raftv1.Snapshot{
 		Header: &raftv1.SnapshotHeader{
 			Magic:   Magic,
@@ -55,6 +63,9 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 		Rollouts:         make([]*raftv1.RolloutMsg, 0, len(content.Rollouts)),
 		Executions:       make([]*raftv1.ExecutionRecordMsg, 0, len(content.Executions)),
 		WorkloadSchemas:  make([]*raftv1.WorkloadSchemaMsg, 0, len(content.WorkloadSchemas)),
+		StoreMeta:        wire.StoreMetaToProto(content.StoreMeta),
+		AgentTasks:       make([]*raftv1.AgentTaskMsg, 0, len(content.AgentTasks)),
+		Logs:             make([]*raftv1.LogRecordMsg, 0, len(content.Logs)),
 	}
 	for _, a := range content.Agents {
 		msg.Agents = append(msg.Agents, wire.AgentToProto(a))
@@ -94,6 +105,12 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 	for _, w := range content.WorkloadSchemas {
 		msg.WorkloadSchemas = append(msg.WorkloadSchemas, wire.WorkloadSchemaToProto(w))
 	}
+	for _, t := range content.AgentTasks {
+		msg.AgentTasks = append(msg.AgentTasks, wire.AgentTaskToProto(t))
+	}
+	for _, r := range content.Logs {
+		msg.Logs = append(msg.Logs, wire.LogRecordToProto(r))
+	}
 
 	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(msg)
 	if err != nil {
@@ -104,13 +121,19 @@ func Marshal(content inmemory.SnapshotContent) ([]byte, error) {
 
 // Unmarshal validates the header and every entity before returning any state.
 // Duplicate IDs are rejected rather than silently replacing an earlier record.
+// Snapshots of versions 3 and 4 decode with the fields the schema has since
+// reserved discarded: the agent's endpoint, endpoint type, API version and
+// heartbeat interval, and the rollout's task ID, attempts, intent and last push.
+// Their writers wrote no store meta, no agent tasks and no log records.
 func Unmarshal(data []byte) (inmemory.SnapshotContent, error) {
 	var content inmemory.SnapshotContent
-	if err := validateHeader(data); err != nil {
+	version, err := validateHeader(data)
+	if err != nil {
 		return content, err
 	}
 	var snap raftv1.Snapshot
-	if err := proto.Unmarshal(data, &snap); err != nil {
+	opts := proto.UnmarshalOptions{DiscardUnknown: version == 3 || version == 4}
+	if err := opts.Unmarshal(data, &snap); err != nil {
 		return content, fmt.Errorf("storage snapshot: unmarshal: %w", err)
 	}
 
@@ -118,7 +141,7 @@ func Unmarshal(data []byte) (inmemory.SnapshotContent, error) {
 	if hdr.GetMagic() != Magic {
 		return content, fmt.Errorf("storage snapshot: bad magic %q (want %q)", hdr.GetMagic(), Magic)
 	}
-	if hdr.GetVersion() != Version && hdr.GetVersion() != 3 {
+	if !readable(hdr.GetVersion()) {
 		return content, fmt.Errorf("storage snapshot: unsupported version %d (want %d)", hdr.GetVersion(), Version)
 	}
 	if hdr.GetVersion() == 3 {
@@ -209,6 +232,30 @@ func Unmarshal(data []byte) (inmemory.SnapshotContent, error) {
 		content.WorkloadSchemas = append(content.WorkloadSchemas, w)
 	}
 
+	for _, m := range snap.GetAgentTasks() {
+		t, err := wire.AgentTaskFromProto(m)
+		if err != nil {
+			return content, fmt.Errorf("storage snapshot: agent task: %w", err)
+		}
+		content.AgentTasks = append(content.AgentTasks, t)
+	}
+
+	for _, m := range snap.GetLogs() {
+		r, err := wire.LogRecordFromProto(m)
+		if err != nil {
+			return content, fmt.Errorf("storage snapshot: log record: %w", err)
+		}
+		content.Logs = append(content.Logs, r)
+	}
+
+	if m := snap.GetStoreMeta(); m != nil {
+		meta, err := wire.StoreMetaFromProto(m)
+		if err != nil {
+			return content, fmt.Errorf("storage snapshot: store meta: %w", err)
+		}
+		content.StoreMeta = meta
+	}
+
 	if err := validate(content); err != nil {
 		return content, err
 	}
@@ -256,7 +303,37 @@ func validate(c inmemory.SnapshotContent) error {
 	if err := validateEntities(c.WorkloadSchemas); err != nil {
 		return fmt.Errorf("storage snapshot: workload schemas: %w", err)
 	}
+	if err := validateEntities(c.AgentTasks); err != nil {
+		return fmt.Errorf("storage snapshot: agent tasks: %w", err)
+	}
+	if m := c.StoreMeta; m != nil && (m.ID() == "" || m.CreatedAt().IsZero()) {
+		return fmt.Errorf("storage snapshot: invalid store meta")
+	}
+	if err := validateLogs(c.Logs); err != nil {
+		return fmt.Errorf("storage snapshot: log records: %w", err)
+	}
 	return nil
+}
+
+// validateLogs refuses a record no store keeps, and two under one ID.
+func validateLogs(rs []*model.LogRecord) error {
+	seen := make(map[uint64]struct{}, len(rs))
+	for i, r := range rs {
+		if storage.ValidateLogRecord(r) != nil {
+			return fmt.Errorf("invalid log record at index %d", i)
+		}
+		if _, exists := seen[r.ID()]; exists {
+			return fmt.Errorf("duplicate id %d", r.ID())
+		}
+		seen[r.ID()] = struct{}{}
+	}
+	return nil
+}
+
+func sortedLogs(rs []*model.LogRecord) []*model.LogRecord {
+	result := append([]*model.LogRecord(nil), rs...)
+	sort.Slice(result, func(i, j int) bool { return result[i].ID() < result[j].ID() })
+	return result
 }
 
 func validateEntities[T domain.Entity[T]](items []T) error {
@@ -287,45 +364,48 @@ func sortedEntities[T domain.Entity[T]](items []T) []T {
 // Validate the envelope header before parsing entity messages: a legacy agent
 // capabilities payload uses the same field number with an incompatible schema.
 // Skipping entity bytes lets us report version rejection before attempting to
-// interpret that payload. Header duplication is rejected as malformed state.
-func validateHeader(data []byte) error {
+// interpret that payload. Header duplication is rejected as malformed state. It
+// returns the version of the header.
+func validateHeader(data []byte) (uint32, error) {
+	var version uint32
 	found := false
 	for len(data) > 0 {
 		field, kind, n := protowire.ConsumeTag(data)
 		if n < 0 {
-			return fmt.Errorf("storage snapshot: envelope: %w", protowire.ParseError(n))
+			return 0, fmt.Errorf("storage snapshot: envelope: %w", protowire.ParseError(n))
 		}
 		data = data[n:]
 		if field == 1 {
 			if kind != protowire.BytesType || found {
-				return fmt.Errorf("storage snapshot: invalid or duplicate header")
+				return 0, fmt.Errorf("storage snapshot: invalid or duplicate header")
 			}
 			value, n := protowire.ConsumeBytes(data)
 			if n < 0 {
-				return fmt.Errorf("storage snapshot: header: %w", protowire.ParseError(n))
+				return 0, fmt.Errorf("storage snapshot: header: %w", protowire.ParseError(n))
 			}
 			var header raftv1.SnapshotHeader
 			if err := proto.Unmarshal(value, &header); err != nil {
-				return fmt.Errorf("storage snapshot: header: %w", err)
+				return 0, fmt.Errorf("storage snapshot: header: %w", err)
 			}
 			if header.GetMagic() != Magic {
-				return fmt.Errorf("storage snapshot: bad magic %q (want %q)", header.GetMagic(), Magic)
+				return 0, fmt.Errorf("storage snapshot: bad magic %q (want %q)", header.GetMagic(), Magic)
 			}
-			if header.GetVersion() != Version && header.GetVersion() != 3 {
-				return fmt.Errorf("storage snapshot: unsupported version %d (want %d); restore a compatible backup or migrate offline", header.GetVersion(), Version)
+			if !readable(header.GetVersion()) {
+				return 0, fmt.Errorf("storage snapshot: unsupported version %d (want %d); restore a compatible backup or migrate offline", header.GetVersion(), Version)
 			}
+			version = header.GetVersion()
 			found = true
 			data = data[n:]
 			continue
 		}
 		n = protowire.ConsumeFieldValue(field, kind, data)
 		if n < 0 {
-			return fmt.Errorf("storage snapshot: envelope: %w", protowire.ParseError(n))
+			return 0, fmt.Errorf("storage snapshot: envelope: %w", protowire.ParseError(n))
 		}
 		data = data[n:]
 	}
 	if !found {
-		return fmt.Errorf("storage snapshot: missing header")
+		return 0, fmt.Errorf("storage snapshot: missing header")
 	}
-	return nil
+	return version, nil
 }

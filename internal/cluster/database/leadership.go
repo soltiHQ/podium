@@ -122,7 +122,7 @@ var errRunTwice = errors.New("database: the leadership ran already: a Leadership
 
 // workNotEnded is what Run's end logs when the WhenLeader work it cancelled has
 // not returned within its grace, and the lease is left to expire.
-const workNotEnded = "database: the leader-only work has not ended: the lease is not released, and expires a lease after its last renewal, which only delays another replica's leader-only work: the process exit bounds the overlap within the shutdown deadline, and the database writes stay fenced while calls to agents do not"
+const workNotEnded = "database: the leader-only work has not ended: the lease is not released, and expires a lease after its last renewal, which only delays another replica's leader-only work: the process exit bounds the overlap within the shutdown deadline, and its database writes stay fenced"
 
 // Options are what New builds a Leadership from.
 type Options struct {

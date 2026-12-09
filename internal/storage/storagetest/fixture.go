@@ -29,7 +29,8 @@ const (
 	// ExplicitTargets is the number of agents ExplicitSpec lists by ID.
 	ExplicitTargets = 20
 
-	// HeartbeatInterval is the interval every agent reports.
+	// HeartbeatInterval is the time from each agent's last poll to its
+	// staleness deadline.
 	HeartbeatInterval = 30 * time.Second
 
 	// labelSpecs is how many specs, from the first, select agents by label. The
@@ -77,19 +78,14 @@ func SpecID(j int) string { return fmt.Sprintf("spec-%02d", j) }
 // slotName is the task slot of the j-th spec, and the ID an agent gives its task.
 func slotName(j int) string { return fmt.Sprintf("slot-%02d", j) }
 
-// AgentParams is the discovery payload of the i-th agent. Seed builds the agent
+// AgentParams is the agent-supplied payload of the i-th agent. Seed builds the agent
 // from it and a heartbeat benchmark sends it again, as the agent would.
 func AgentParams(i int) model.AgentParams {
 	return model.AgentParams{
-		ID:       AgentID(i),
-		Name:     fmt.Sprintf("edge-%05d", i),
-		Endpoint: fmt.Sprintf("http://10.%d.%d.%d:8085", (i>>16)&0xff, (i>>8)&0xff, i&0xff),
+		ID:   AgentID(i),
+		Name: fmt.Sprintf("edge-%05d", i),
 
-		UptimeSeconds:      3600,
-		HeartbeatIntervalS: int(HeartbeatInterval / time.Second),
-
-		EndpointType: 2,
-		APIVersion:   1,
+		UptimeSeconds: 3600,
 
 		OS:       "linux",
 		Arch:     [...]string{"amd64", "arm64"}[i%2],
@@ -215,8 +211,7 @@ func seedAgent(ctx context.Context, tx storage.Storage, i int) error {
 		if err != nil {
 			return err
 		}
-		ro.RestoreState(enum.SyncStatusSynced, enum.RolloutIntentNoop, 1, 0, "", Epoch, Epoch)
-		ro.SetActualTaskID(slotName(j))
+		ro.RestoreState(enum.SyncStatusSynced, 1, "", Epoch)
 		ro.SetCreatedAt(Epoch)
 		ro.SetUpdatedAt(Epoch)
 		if err = tx.UpsertRollout(ctx, ro); err != nil {

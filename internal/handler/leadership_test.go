@@ -57,7 +57,6 @@ func TestWriteHandlersAnswerLeadershipErrorsWithTheLeader(t *testing.T) {
 			{"agent delete", http.MethodDelete, "/api/v1/agents/agent-1", ""},
 			{"spec update", http.MethodPut, "/api/v1/specs/saved", `{"name":"Renamed","version":1,` + validKind + `}`},
 			{"spec delete", http.MethodDelete, "/api/v1/specs/saved", ""},
-			{"spec force-delete", http.MethodDelete, "/api/v1/specs/saved/force", ""},
 		} {
 			t.Run(failure.name+", "+tc.name, func(t *testing.T) {
 				var logs bytes.Buffer

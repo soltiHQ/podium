@@ -22,7 +22,7 @@ type Workload struct {
 // is "group/version" or a bare "version" (an empty group), and the kind must be set.
 func (w Workload) GVK() (GroupVersionKind, error) {
 	// A version without a group ("v1") is a core type: Group is empty, as
-	// discovery parses a runner's capabilities.
+	// a poll's runner capabilities are parsed.
 	group, version, ok := strings.Cut(w.APIVersion, "/")
 	if !ok {
 		group, version = "", w.APIVersion

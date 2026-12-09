@@ -34,6 +34,11 @@ type FSM struct {
 	store  storage.Storage
 	hub    *event.Hub
 	logger zerolog.Logger
+	// onLogBytes is told the bytes of the task log records (LogRecord.Size) of
+	// each command applied, and onSnapshot runs as the node takes or restores a
+	// snapshot; nil for neither. New sets them before raft runs.
+	onLogBytes func(int64)
+	onSnapshot func()
 }
 
 // NewFSM builds an FSM wrapping store and hub. store must be the plain
@@ -75,6 +80,9 @@ func (f *FSM) Apply(l *hraft.Log) any {
 		if err != nil {
 			f.logFailure(l.Index, cmd)
 			return err
+		}
+		if n := logBytes(storeOps); n > 0 && f.onLogBytes != nil {
+			f.onLogBytes(n)
 		}
 	}
 
@@ -165,9 +173,10 @@ func applyEventOp(hub *event.Hub, op *raftv1.Op) {
 // Snapshot captures the current store state for log compaction.
 //
 // The returned hraft.FSMSnapshot holds a decoupled copy of every entity
-// (shallow-copied maps under each store's read lock, values are clones).
-// Apply may run concurrently with the subsequent Persist call — the
-// snapshot is not observed by later mutations.
+// (shallow-copied maps under each store's read lock, values are clones), and
+// the log records themselves, which are immutable. Apply may run concurrently
+// with the subsequent Persist call — the snapshot is not observed by later
+// mutations.
 //
 // Currently only *inmemory.Store is supported; passing any other backend
 // at construction time results in a descriptive error here.
@@ -175,6 +184,9 @@ func (f *FSM) Snapshot() (hraft.FSMSnapshot, error) {
 	store, ok := f.store.(*inmemory.Store)
 	if !ok {
 		return nil, fmt.Errorf("raft snapshot: requires *inmemory.Store, got %T", f.store)
+	}
+	if f.onSnapshot != nil {
+		f.onSnapshot()
 	}
 	return &fsmSnapshot{content: store.SnapshotForRaft()}, nil
 }
@@ -201,5 +213,8 @@ func (f *FSM) Restore(r io.ReadCloser) error {
 	}
 
 	store.RestoreFromSnapshot(content)
+	if f.onSnapshot != nil {
+		f.onSnapshot()
+	}
 	return nil
 }

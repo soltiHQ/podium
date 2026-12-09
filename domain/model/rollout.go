@@ -3,6 +3,9 @@ package model
 import (
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain"
 	"github.com/soltiHQ/control-plane/domain/enum"
 )
@@ -13,21 +16,21 @@ var _ domain.Entity[*Rollout] = (*Rollout)(nil)
 type Rollout struct {
 	createdAt    time.Time
 	updatedAt    time.Time
-	lastPushedAt time.Time
 	lastSyncedAt time.Time
 
 	desiredGeneration  int
 	observedGeneration int
-	attempts           int
 
-	id           string
-	specID       string
-	agentID      string
-	actualTaskID string
-	errMsg       string
+	id      string
+	specID  string
+	agentID string
+	errMsg  string
 
 	status enum.SyncStatus
-	intent enum.RolloutIntent
+
+	manifest    *taskv1.TaskManifest
+	revision    uint64
+	cancelEpoch uint64
 }
 
 // RolloutID returns the deterministic identifier for a Spec-Agent pair.
@@ -35,7 +38,7 @@ func RolloutID(specID, agentID string) string {
 	return "rid-" + specID + "-" + agentID
 }
 
-// NewRollout creates a new Rollout for a Spec-Agent pair with Install intent.
+// NewRollout creates a new pending Rollout for a Spec-Agent pair.
 func NewRollout(specID, agentID string, desiredGeneration int) (*Rollout, error) {
 	if specID == "" || agentID == "" {
 		return nil, domain.ErrEmptyID
@@ -51,7 +54,6 @@ func NewRollout(specID, agentID string, desiredGeneration int) (*Rollout, error)
 
 		desiredGeneration: desiredGeneration,
 		status:            enum.SyncStatusPending,
-		intent:            enum.RolloutIntentInstall,
 	}, nil
 }
 
@@ -73,23 +75,38 @@ func (ss *Rollout) ObservedGeneration() int { return ss.observedGeneration }
 // Status returns the current sync status.
 func (ss *Rollout) Status() enum.SyncStatus { return ss.status }
 
-// Intent returns what the sync runner should do on the next tick.
-func (ss *Rollout) Intent() enum.RolloutIntent { return ss.intent }
-
-// ActualTaskID returns the TaskId the agent reported on the last successful ApplyTask.
-func (ss *Rollout) ActualTaskID() string { return ss.actualTaskID }
-
-// LastPushedAt returns when the spec was last pushed to the agent.
-func (ss *Rollout) LastPushedAt() time.Time { return ss.lastPushedAt }
-
 // LastSyncedAt returns when the agent last confirmed sync.
 func (ss *Rollout) LastSyncedAt() time.Time { return ss.lastSyncedAt }
 
 // Error returns the last error message.
 func (ss *Rollout) Error() string { return ss.errMsg }
 
-// Attempts returns the retry counter.
-func (ss *Rollout) Attempts() int { return ss.attempts }
+// Manifest returns a copy of the task manifest deployed for the spec on the
+// agent, nil until a deploy stores one.
+func (ss *Rollout) Manifest() *taskv1.TaskManifest { return cloneManifest(ss.manifest) }
+
+// SetManifest sets the deployed task manifest to a copy of m.
+func (ss *Rollout) SetManifest(m *taskv1.TaskManifest) { ss.manifest = cloneManifest(m) }
+
+// Revision returns the agent revision that last changed the rollout.
+func (ss *Rollout) Revision() uint64 { return ss.revision }
+
+// SetRevision sets the agent revision that last changed the rollout.
+func (ss *Rollout) SetRevision(r uint64) { ss.revision = r }
+
+// CancelEpoch returns the rollout's cancel epoch: an increase cancels the
+// task's current run on the agent.
+func (ss *Rollout) CancelEpoch() uint64 { return ss.cancelEpoch }
+
+// SetCancelEpoch restores the cancel epoch (persistence hook).
+func (ss *Rollout) SetCancelEpoch(e uint64) { ss.cancelEpoch = e }
+
+// BumpCancelEpoch raises the cancel epoch, which cancels the task's current run
+// on the agent.
+func (ss *Rollout) BumpCancelEpoch() {
+	ss.cancelEpoch++
+	ss.updatedAt = time.Now()
+}
 
 // CreatedAt returns the creation timestamp.
 func (ss *Rollout) CreatedAt() time.Time { return ss.createdAt }
@@ -103,32 +120,12 @@ func (ss *Rollout) SetCreatedAt(t time.Time) { ss.createdAt = t }
 // SetUpdatedAt restores the modification timestamp (persistence hook).
 func (ss *Rollout) SetUpdatedAt(t time.Time) { ss.updatedAt = t }
 
-// SetIntent records the next reconciliation action the sync runner should take.
-func (ss *Rollout) SetIntent(intent enum.RolloutIntent) {
-	if ss.intent == intent {
-		return
-	}
-	ss.updatedAt = time.Now()
-	ss.intent = intent
-}
-
-// SetActualTaskID records the TaskId the agent returned for this rollout.
-// Pass an empty string to clear (e.g. when the rollout has no live task).
-func (ss *Rollout) SetActualTaskID(taskID string) {
-	if ss.actualTaskID == taskID {
-		return
-	}
-	ss.updatedAt = time.Now()
-	ss.actualTaskID = taskID
-}
-
-// MarkPending resets the rollout so the sync runner treats it as an actionable item on the next tick.
+// MarkPending resets the rollout to pending at desiredGeneration.
 func (ss *Rollout) MarkPending(desiredGeneration int) {
 	ss.desiredGeneration = desiredGeneration
 	ss.updatedAt = time.Now()
 
 	ss.status = enum.SyncStatusPending
-	ss.attempts = 0
 	ss.errMsg = ""
 }
 
@@ -138,39 +135,17 @@ func (ss *Rollout) MarkSynced(observedGeneration int) {
 	ss.lastSyncedAt = time.Now()
 	ss.updatedAt = time.Now()
 
-	ss.intent = enum.RolloutIntentNoop
 	ss.status = enum.SyncStatusSynced
 	ss.errMsg = ""
 }
 
-// MarkDrift marks a version mismatch detected via export.
-func (ss *Rollout) MarkDrift() {
-	ss.status = enum.SyncStatusDrift
-	ss.updatedAt = time.Now()
-}
-
-// MarkFailed records a push failure. errMsg may hold the text of an agent's error,
-// and the model keeps it as given: the caller, the sync runner, cuts it first (see
-// proxy.CapAgentText), as the model cannot import the proxy.
+// MarkFailed records a failure. errMsg may hold the text of an agent's error,
+// and the model keeps it as given: the caller cuts it first (see CapAgentText).
 func (ss *Rollout) MarkFailed(errMsg string) {
 	ss.status = enum.SyncStatusFailed
-	ss.lastPushedAt = time.Now()
 	ss.updatedAt = time.Now()
 
 	ss.errMsg = errMsg
-	ss.attempts++
-}
-
-// MarkUnknown sets the state when the agent is unreachable.
-func (ss *Rollout) MarkUnknown() {
-	ss.status = enum.SyncStatusUnknown
-	ss.updatedAt = time.Now()
-}
-
-// SetLastPushedAt records a push attempt timestamp.
-func (ss *Rollout) SetLastPushedAt(t time.Time) {
-	ss.lastPushedAt = t
-	ss.updatedAt = time.Now()
 }
 
 // IsStaleFor reports whether this rollout still has work to do for a spec at `generation`.
@@ -178,7 +153,7 @@ func (ss *Rollout) IsStaleFor(generation int) bool {
 	if ss == nil {
 		return false
 	}
-	return ss.intent != enum.RolloutIntentNoop || ss.observedGeneration < generation
+	return ss.observedGeneration < generation
 }
 
 // Clone creates a deep copy of the Rollout.
@@ -186,32 +161,36 @@ func (ss *Rollout) Clone() *Rollout {
 	return &Rollout{
 		createdAt:    ss.createdAt,
 		updatedAt:    ss.updatedAt,
-		lastPushedAt: ss.lastPushedAt,
 		lastSyncedAt: ss.lastSyncedAt,
 
-		id:           ss.id,
-		specID:       ss.specID,
-		agentID:      ss.agentID,
-		actualTaskID: ss.actualTaskID,
-		errMsg:       ss.errMsg,
+		id:      ss.id,
+		specID:  ss.specID,
+		agentID: ss.agentID,
+		errMsg:  ss.errMsg,
 
 		desiredGeneration:  ss.desiredGeneration,
 		observedGeneration: ss.observedGeneration,
-		attempts:           ss.attempts,
 
 		status: ss.status,
-		intent: ss.intent,
+
+		manifest:    cloneManifest(ss.manifest),
+		revision:    ss.revision,
+		cancelEpoch: ss.cancelEpoch,
 	}
 }
 
 // RestoreState restores exact persisted observations without invoking lifecycle
-// transitions, which would otherwise replace historical times and retry counts.
-func (ss *Rollout) RestoreState(status enum.SyncStatus, intent enum.RolloutIntent, observedGeneration, attempts int, errMsg string, lastPushedAt, lastSyncedAt time.Time) {
+// transitions, which would otherwise replace historical times.
+func (ss *Rollout) RestoreState(status enum.SyncStatus, observedGeneration int, errMsg string, lastSyncedAt time.Time) {
 	ss.status = status
-	ss.intent = intent
 	ss.observedGeneration = observedGeneration
-	ss.attempts = attempts
 	ss.errMsg = errMsg
-	ss.lastPushedAt = lastPushedAt
 	ss.lastSyncedAt = lastSyncedAt
+}
+
+func cloneManifest(m *taskv1.TaskManifest) *taskv1.TaskManifest {
+	if m == nil {
+		return nil
+	}
+	return proto.Clone(m).(*taskv1.TaskManifest)
 }

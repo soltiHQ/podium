@@ -51,7 +51,7 @@ type LeaderOptions struct {
 	// the leader serves this endpoint, so it sends no X-Leader.
 	//
 	// Leadership.CurrentLeader() returns the Raft TCP address (host:raftPort)
-	// Take only the host and substitute ForwardPort; the same middleware works for main API and discovery.
+	// Take only the host and substitute ForwardPort.
 	ForwardPort int
 
 	// ForwardTimeout caps a single proxied write to the leader (time to first response header).
@@ -66,9 +66,8 @@ type LeaderOptions struct {
 
 	// TLSClientConfig is the client side of a forward to a TLS target: the CAs
 	// that verify the leader's certificate, for its ServerName, or the leader's
-	// host without one, and the client certificate presented when the leader
-	// asks for one. Nil verifies the leader against the system roots, for its
-	// host, with no client certificate.
+	// host without one. Nil verifies the leader against the system roots, for
+	// its host.
 	TLSClientConfig *tls.Config
 
 	// HandoverWait bounds how long a follower waits, once a forward failed to
@@ -158,7 +157,7 @@ func Leader(leadership cluster.Leadership, opts LeaderOptions) func(http.Handler
 		// A leader that takes the connection and stalls the handshake fails the forward too, with a 502 at once:
 		// unlike a failed connect, it may have been up, so the write is not sent again (see unsent).
 		TLSHandshakeTimeout: cluster.ForwardDialTimeout,
-		// A clone: other clients, such as the proxy pool, share the configuration.
+		// A clone: the agents' gRPC forwarder (interceptor.Forwarder) shares the configuration.
 		TLSClientConfig: opts.TLSClientConfig.Clone(),
 	}}
 

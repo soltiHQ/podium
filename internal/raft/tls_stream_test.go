@@ -120,7 +120,7 @@ func TestRaftRefusesPeerWithoutClusterCert(t *testing.T) {
 	rogue.start(t, c.discovery(t), withTLS(rogueTLS))
 
 	ctx := context.Background()
-	agent, err := model.NewAgent("kept-from-the-rogue", "replicated", "http://agent")
+	agent, err := model.NewAgent("kept-from-the-rogue", "replicated")
 	if err != nil {
 		t.Fatal(err)
 	}

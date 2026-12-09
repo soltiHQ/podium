@@ -23,7 +23,7 @@ func LoginIPKey(ip string) string {
 	return "login:ip:" + network(ip)
 }
 
-// AgentKey is the discovery key of an agent ID synced from a client IP: "agent:<id>@<network>".
+// AgentKey is the key of an agent ID calling from a client IP: "agent:<id>@<network>".
 func AgentKey(ip, agentID string) string {
 	return "agent:" + agentID + "@" + network(ip)
 }

@@ -58,6 +58,13 @@ type Tx struct {
 	executions  writes[*model.ExecutionRecord]
 
 	workloadSchemas writes[*model.WorkloadSchema]
+
+	// meta is the store meta the transaction wrote, nil for none.
+	meta *model.StoreMeta
+
+	agentTasks writes[*model.AgentTask]
+
+	logs logWrites
 }
 
 // New starts a transaction over base.

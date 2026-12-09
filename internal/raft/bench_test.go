@@ -122,11 +122,11 @@ func reportCommits(b *testing.B, leader *loopbackNode, first uint64) {
 }
 
 // BenchmarkThreeNodeHeartbeat measures, on the store of a leader of three nodes
-// with mutual TLS on loopback, the heartbeat of an enrolled agent as discovery
-// runs it. Verify the token, a transaction that writes nothing while the token
-// matches, and so commits nothing, but asks a quorum whether the leader still
-// leads, a round trip of heartbeats; read the stored agent, which is local;
-// then upsert the agent, one command. Only the first transaction of the
+// with mutual TLS on loopback, the heartbeat of an enrolled agent's poll as the
+// leader writes it. Verify the token, a transaction that writes nothing while
+// the token matches, and so commits nothing, but asks a quorum whether the
+// leader still leads, a round trip of heartbeats; read the stored agent, which
+// is local; then write its heartbeat, one command. Only the first transaction of the
 // leader's term commits a barrier, and the seed of benchCluster is that one, so
 // a heartbeat commits one entry here. The entry is replicated to a quorum and
 // synced by the leader and a follower before it is acknowledged. The leader's
@@ -146,7 +146,7 @@ func BenchmarkThreeNodeHeartbeat(b *testing.B) {
 			first := leader.profile.raft.LastIndex()
 			refreshes := 0
 			storagetest.Measure(b, func(i int) error {
-				// The payload is built per heartbeat, as discovery does. An agent
+				// The payload is built per heartbeat, as a poll does. An agent
 				// reports a longer uptime each time, or it would look restarted.
 				p := storagetest.AgentParams(i % n)
 				p.UptimeSeconds += int64(i)
@@ -160,7 +160,7 @@ func BenchmarkThreeNodeHeartbeat(b *testing.B) {
 				if _, err = svc.Get(ctx, p.ID); err != nil {
 					return err
 				}
-				res, err := svc.Upsert(ctx, a)
+				res, err := svc.Heartbeat(ctx, agent.HeartbeatInput{Agent: a})
 				if res.Visible || res.Reconnected {
 					refreshes++
 				}

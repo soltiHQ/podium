@@ -8,19 +8,18 @@ import (
 
 var _ domain.Entity[*AgentCredential] = (*AgentCredential)(nil)
 
-// AgentTokenMaxBytes caps the bearer token discovery accepts and enrolls. The
+// AgentTokenMaxBytes caps the bearer token an agent's call presents and enrolls. The
 // store copies and syncs its whole state on every write, so a few huge tokens
 // would slow down or exhaust the control plane. The cap applies to tokens
 // agents send, never to stored credentials: one an older version stored with
 // a longer token still loads.
 const AgentTokenMaxBytes = 1024
 
-// AgentCredential is the bearer credential of one agent, which discovery checks
-// on every sync and podium presents on its own calls to the agent. Keyed by
-// agent ID: one credential per agent. The first sync of an unknown agent ID
-// enrolls it. It outlives the agent row: deleting an agent leaves its
-// credential. An operator's reset issues a new one
-// (agent.Service.ResetCredential). A sync replaces one too, by a derived
+// AgentCredential is the bearer credential of one agent, which podium checks on
+// every call of the agent. Keyed by agent ID: one credential per agent. The
+// first poll of an unknown agent ID enrolls it. It outlives the agent row:
+// deleting an agent leaves its credential. An operator's reset issues a new one
+// (agent.Service.ResetCredential). A poll replaces one too, by a derived
 // credential of the current enrollment secret, when the agent was re-provisioned
 // under that secret at its generation, or when the token of a stored credential
 // is the one the secret derives at generation 0; the sweep at the start of each
@@ -38,8 +37,8 @@ const AgentTokenMaxBytes = 1024
 //     token.
 //
 // A stored token is a raw secret. It is replicated through Raft so any replica
-// can verify inbound discovery and authenticate outbound proxy calls, but it
-// MUST NOT be serialized to any API/UI response or logged in clear. The one
+// can verify an agent's calls, but it MUST NOT be serialized to any API/UI
+// response or logged in clear. The one
 // exception is the answer to a reset, which returns the token it has just
 // issued, once.
 type AgentCredential struct {
@@ -124,8 +123,7 @@ func (c *AgentCredential) SecretID() []byte {
 // one.
 //
 // SECURITY: never serialize this outside the control plane (no API/UI exposure)
-// and never log it in clear. Used only for constant-time verification and for
-// authenticating outbound proxy calls to the agent.
+// and never log it in clear. Used only for constant-time verification.
 func (c *AgentCredential) Token() string { return c.token }
 
 // CreatedAt returns the enrollment (first-seen) timestamp.

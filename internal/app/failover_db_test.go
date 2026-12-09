@@ -9,18 +9,21 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/soltiHQ/control-plane/domain/enum"
+	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/storage/sqlstore"
 	"github.com/soltiHQ/control-plane/internal/storage/sqlstore/pgtest"
 )
 
 // The failover of the database mode under load: three apps on one database,
-// each through a TCP proxy of its own, agents syncing through all three, and
-// the leader cut off the database, as a partition cuts it.
+// each through a TCP proxy of its own, agents' labels written through all
+// three, and the leader cut off the database, as a partition cuts it.
 
 const (
 	// failoverLease is the lease of the failover's replicas. A follower reads the
@@ -30,16 +33,15 @@ const (
 	failoverLease = 4500 * time.Millisecond
 	// leaderOnlyRunners is how many runners of an app of the database mode run
 	// their work under WhenLeader, agent auth required as by default: lifecycle,
-	// sync, history, agent-credentials and bootstrap.
+	// history, logs, agent-credentials and bootstrap.
 	leaderOnlyRunners = 5
-	// failoverAgents agents sync through the apps, each every failoverSyncEvery:
-	// within an agent's sync budget on its leader, ten at once, then one a
-	// second, and often enough together that a sync reaches a replica soon after
-	// the takeover.
-	failoverAgents    = 9
-	failoverSyncEvery = 400 * time.Millisecond
-	// forwardedSyncs is the series of the discovery syncs a follower forwarded.
-	forwardedSyncs = `podium_forwarded_writes_total{server="discovery"}`
+	// failoverAgents agents have their labels written through the apps, each
+	// every failoverWriteEvery: often enough together that a write reaches a
+	// replica soon after the takeover.
+	failoverAgents     = 9
+	failoverWriteEvery = 400 * time.Millisecond
+	// forwardedWrites is the series of the UI writes a follower forwarded.
+	forwardedWrites = `podium_forwarded_writes_total{server="ui"}`
 	// workEndTolerance is how much later than the step-down's bound the
 	// leader-only work of the cut-off leader may end: the step-down cancels the
 	// work's contexts at its deadline, and the runners then return once they
@@ -215,54 +217,62 @@ func (p *dbProxy) close() {
 	p.done.Wait()
 }
 
-// syncAttempt is one sync of a simulated agent: the app it was sent to, the
-// sequence it carried, when it was sent and answered, and the status of the
-// answer, 0 when none came.
-type syncAttempt struct {
+// labelWrite is one write of the labels of a simulated agent: the app it was
+// sent to, the sequence it carried, when it was sent and answered, and the
+// status of the answer, 0 when none came.
+type labelWrite struct {
 	via            *clusterNode
 	seq            int64
 	sent, answered time.Time
 	status         int
 }
 
-// agentLoad is the simulated agents of TestDatabaseFailoverUnderLoad. Each
-// syncs over HTTP discovery, one sync at a time, every failoverSyncEvery,
-// through the apps in turn, as a load balancer would spread them: its k-th sync
-// carries k as its uptime, which the store keeps, so that the stored uptime
-// says which of its syncs landed last. The agents' syncs are spread over the
-// interval.
+// agentLoad is the simulated agents of TestDatabaseFailoverUnderLoad. Each has
+// its labels written over the UI listener, one write at a time, every
+// failoverWriteEvery, through the apps in turn, as a load balancer would spread
+// them: its k-th write carries k as its label seq, which the store keeps, so
+// that the stored label says which of its writes landed last. The agents'
+// writes are spread over the interval.
 type agentLoad struct {
 	ids  []string
 	stop chan struct{}
 	halt func()
 
 	mu sync.Mutex
-	// attempts are each agent's syncs, in order.
-	attempts [][]syncAttempt
+	// attempts are each agent's writes, in order.
+	attempts [][]labelWrite
 }
 
-// startAgentLoad starts failoverAgents agents syncing through nodes, until
-// halt, or the end of the test.
-func startAgentLoad(t *testing.T, nodes []*clusterNode) *agentLoad {
+// startAgentLoad stores failoverAgents agents through leader and starts writing
+// their labels through nodes, until halt, or the end of the test.
+func startAgentLoad(t *testing.T, leader *clusterNode, nodes []*clusterNode) *agentLoad {
 	t.Helper()
-	l := &agentLoad{stop: make(chan struct{}), attempts: make([][]syncAttempt, failoverAgents)}
+	l := &agentLoad{stop: make(chan struct{}), attempts: make([][]labelWrite, failoverAgents)}
 	client := &http.Client{Timeout: 10 * time.Second}
+	token := bearerFor(t, leader.app, leader.cfg, "label-writer", enum.AgentsEdit)
 	var done sync.WaitGroup
 	for a := range failoverAgents {
 		id := fmt.Sprintf("agent-failover-%d", a)
+		ag, err := model.NewAgent(id, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = leader.app.store.UpsertAgent(context.Background(), ag); err != nil {
+			t.Fatal(err)
+		}
 		l.ids = append(l.ids, id)
 		done.Go(func() {
 			// The agents start a share of the interval apart: a deliberate delay,
-			// which spreads their syncs over it.
+			// which spreads their writes over it.
 			select {
 			case <-l.stop:
 				return
-			case <-time.After(time.Duration(a) * failoverSyncEvery / failoverAgents):
+			case <-time.After(time.Duration(a) * failoverWriteEvery / failoverAgents):
 			}
-			tick := time.NewTicker(failoverSyncEvery)
+			tick := time.NewTicker(failoverWriteEvery)
 			defer tick.Stop()
 			for seq := int64(1); ; seq++ {
-				attempt := syncThrough(client, nodes[(a+int(seq))%len(nodes)], id, seq)
+				attempt := labelThrough(client, nodes[(a+int(seq))%len(nodes)], token, id, seq)
 				l.mu.Lock()
 				l.attempts[a] = append(l.attempts[a], attempt)
 				l.mu.Unlock()
@@ -282,17 +292,17 @@ func startAgentLoad(t *testing.T, nodes []*clusterNode) *agentLoad {
 	return l
 }
 
-// syncThrough sends the sync of agent id with sequence seq to via's HTTP
-// discovery listener, with the agent's token, which its first sync enrolls.
-func syncThrough(client *http.Client, via *clusterNode, id string, seq int64) syncAttempt {
-	attempt := syncAttempt{via: via, seq: seq, sent: time.Now()}
-	body := fmt.Sprintf(`{"id":%q,"endpoint":"http://127.0.0.1:1","endpointType":"ENDPOINT_TYPE_HTTP","apiVersion":1,"uptimeSeconds":%d}`, id, seq)
-	r, err := http.NewRequest(http.MethodPost, "http://"+via.cfg.HTTPDiscovery.Addr+"/api/v1/discovery/sync", strings.NewReader(body))
+// labelThrough writes the label seq of agent id, sequence seq, through via's UI
+// listener, with token.
+func labelThrough(client *http.Client, via *clusterNode, token, id string, seq int64) labelWrite {
+	attempt := labelWrite{via: via, seq: seq, sent: time.Now()}
+	body := fmt.Sprintf(`{"seq":"%d"}`, seq)
+	r, err := http.NewRequest(http.MethodPut, "http://"+via.cfg.HTTP.Addr+"/api/v1/agents/"+id+"/labels", strings.NewReader(body))
 	if err != nil {
 		return attempt
 	}
 	r.Header.Set("Content-Type", jsonType)
-	r.Header.Set("Authorization", "Bearer token-of-"+id)
+	r.Header.Set("Authorization", "Bearer "+token)
 	w, err := client.Do(r)
 	attempt.answered = time.Now()
 	if err != nil {
@@ -304,19 +314,19 @@ func syncThrough(client *http.Client, via *clusterNode, id string, seq int64) sy
 	return attempt
 }
 
-// snapshot returns a copy of every agent's syncs so far.
-func (l *agentLoad) snapshot() [][]syncAttempt {
+// snapshot returns a copy of every agent's writes so far.
+func (l *agentLoad) snapshot() [][]labelWrite {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	out := make([][]syncAttempt, len(l.attempts))
+	out := make([][]labelWrite, len(l.attempts))
 	for a, attempts := range l.attempts {
 		out[a] = slices.Clone(attempts)
 	}
 	return out
 }
 
-// every reports whether each agent has a sync that ok holds for.
-func (l *agentLoad) every(ok func(syncAttempt) bool) bool {
+// every reports whether each agent has a write that ok holds for.
+func (l *agentLoad) every(ok func(labelWrite) bool) bool {
 	for _, attempts := range l.snapshot() {
 		if !slices.ContainsFunc(attempts, ok) {
 			return false
@@ -325,9 +335,9 @@ func (l *agentLoad) every(ok func(syncAttempt) bool) bool {
 	return true
 }
 
-// answeredOK reports whether at answered 200 a sync sent after since.
-func answeredOK(at syncAttempt, since time.Time) bool {
-	return at.status == http.StatusOK && at.sent.After(since)
+// answeredOK reports whether at answered 204 a write sent after since.
+func answeredOK(at labelWrite, since time.Time) bool {
+	return at.status == http.StatusNoContent && at.sent.After(since)
 }
 
 // leaderzStepDown polls the /leaderz of n, which led at since, every 5 ms until
@@ -358,9 +368,10 @@ func leaderzStepDown(t *testing.T, n *clusterNode, since time.Time, want, limit 
 // Three apps of the database mode run on one database, each on a loopback IP
 // of its own with the same ports, and each through a TCP proxy of its own,
 // which every pool of the app and its events listener connect through.
-// Simulated agents sync over HTTP discovery through all three, the followers
-// forwarding to the leader, each agent one sync at a time, its sequence carried
-// as its uptime. While they sync, at a random point of the leader's renewal
+// Simulated agents have their labels written over the UI listener through all
+// three, the followers forwarding to the leader, each agent one write at a
+// time, its sequence carried as a label. While they are written, at a random
+// point of the leader's renewal
 // interval, the leader's proxy cuts its connections and refuses new ones: the
 // leader is cut off the database, as a partition cuts it, not stopped, which
 // would release the lease. Measured from the cut:
@@ -373,16 +384,16 @@ func leaderzStepDown(t *testing.T, n *clusterNode, since time.Time, want, limit 
 //     before the new leader's starts;
 //   - between the step-down and the takeover, while no replica leads, a
 //     follower's /readyz answers 200: readiness waits for no leader;
-//   - the first sync sent after the cut that is answered 200, through the new
+//   - the first write sent after the cut that is answered 204, through the new
 //     leader, is answered within the lease and one renewal interval (a renewal
 //     in flight at the cut may still commit, and extend the lease from the
-//     cut); no sync sent to the cut-off replica after the cut is answered 200;
-//   - every agent's syncs sent after the takeover are answered 200, the
+//     cut); no write sent to the cut-off replica after the cut is answered 204;
+//   - every agent's writes sent after the takeover are answered 204, the
 //     remaining follower forwarding its share to the new leader, and the
-//     followers count their forwarded syncs;
+//     followers count their forwarded writes;
 //   - read from the database through a store of the test's own, every agent
-//     holds at least the sequence of its last sync answered 200: no write that
-//     was acknowledged is lost (a later sync that got no answer may have landed).
+//     holds at least the sequence of its last write answered 204: no write that
+//     was acknowledged is lost (a later write that got no answer may have landed).
 //
 // No log line of any of the three carries the database URL or its
 // credentials.
@@ -415,18 +426,18 @@ func TestDatabaseFailoverUnderLoad(t *testing.T) {
 		return work[old].state().running == leaderOnlyRunners
 	})
 
-	load := startAgentLoad(t, nodes)
-	waitFor(t, 10*time.Second, "every agent's syncs answered 200 twice", func() bool {
+	load := startAgentLoad(t, old, nodes)
+	waitFor(t, 10*time.Second, "every agent's writes answered 204 twice", func() bool {
 		for _, attempts := range load.snapshot() {
-			if ok := slices.DeleteFunc(attempts, func(at syncAttempt) bool { return at.status != http.StatusOK }); len(ok) < 2 {
+			if ok := slices.DeleteFunc(attempts, func(at labelWrite) bool { return at.status != http.StatusNoContent }); len(ok) < 2 {
 				return false
 			}
 		}
 		return true
 	})
 	for _, f := range followers {
-		if v, ok := series(scrapeOps(t, f.app.ops.Addr()), forwardedSyncs); !ok || v < 1 {
-			t.Fatalf("%s forwarded %v discovery syncs before the cut, %v; want one at least", f.id, v, ok)
+		if v, ok := series(scrapeOps(t, f.app.ops.Addr()), forwardedWrites); !ok || v < 1 {
+			t.Fatalf("%s forwarded %v UI writes before the cut, %v; want one at least", f.id, v, ok)
 		}
 	}
 
@@ -489,36 +500,36 @@ func TestDatabaseFailoverUnderLoad(t *testing.T) {
 	next, rest := databaseLeader(t, survivors)
 	tookOver := time.Now()
 	via := rest[0]
-	forwardedAtTakeover, _ := series(scrapeOps(t, via.app.ops.Addr()), forwardedSyncs)
-	waitFor(t, 10*time.Second, "every agent's sync sent after the takeover answered 200, one through "+via.id, func() bool {
-		sentAfter := func(at syncAttempt) bool { return answeredOK(at, tookOver) }
-		through := func(at syncAttempt) bool { return at.via == via && answeredOK(at, tookOver) }
+	forwardedAtTakeover, _ := series(scrapeOps(t, via.app.ops.Addr()), forwardedWrites)
+	waitFor(t, 10*time.Second, "every agent's write sent after the takeover answered 204, one through "+via.id, func() bool {
+		sentAfter := func(at labelWrite) bool { return answeredOK(at, tookOver) }
+		through := func(at labelWrite) bool { return at.via == via && answeredOK(at, tookOver) }
 		return load.every(sentAfter) && slices.ContainsFunc(slices.Concat(load.snapshot()...), through)
 	})
 	load.halt()
-	if v, ok := series(scrapeOps(t, via.app.ops.Addr()), forwardedSyncs); !ok || v <= forwardedAtTakeover {
-		t.Errorf("%s forwarded %v discovery syncs, %v, and %v at the takeover: want more, to %s", via.id, v, ok, forwardedAtTakeover, next.id)
+	if v, ok := series(scrapeOps(t, via.app.ops.Addr()), forwardedWrites); !ok || v <= forwardedAtTakeover {
+		t.Errorf("%s forwarded %v UI writes, %v, and %v at the takeover: want more, to %s", via.id, v, ok, forwardedAtTakeover, next.id)
 	}
 
 	attempts := load.snapshot()
-	var first syncAttempt
+	var first labelWrite
 	for _, at := range slices.Concat(attempts...) {
 		if !answeredOK(at, cut) {
 			continue
 		}
 		if at.via == old && at.sent.After(cutDone) {
-			t.Errorf("a sync sent to %s %s after its cut answered 200: a replica cut off the database wrote", old.id, at.sent.Sub(cut))
+			t.Errorf("a write sent to %s %s after its cut answered 204: a replica cut off the database wrote", old.id, at.sent.Sub(cut))
 		}
 		if first.answered.IsZero() || at.answered.Before(first.answered) {
 			first = at
 		}
 	}
 	if first.via == nil {
-		t.Fatal("no sync sent after the cut answered 200")
+		t.Fatal("no write sent after the cut answered 204")
 	}
 	resumed := first.answered.Sub(cut)
 	if bound := failoverLease + failoverLease/3; resumed > bound {
-		t.Errorf("the first sync sent after the cut answered 200 %s after it, through %s, want within %s, the lease and one renewal interval", resumed, first.via.id, bound)
+		t.Errorf("the first write sent after the cut answered 204 %s after it, through %s, want within %s, the lease and one renewal interval", resumed, first.via.id, bound)
 	}
 
 	waitFor(t, 10*time.Second, next.id+" running the work of its leader-only runners", func() bool {
@@ -540,7 +551,7 @@ func TestDatabaseFailoverUnderLoad(t *testing.T) {
 		var acked, sent int64
 		for _, at := range attempts[a] {
 			sent = at.seq
-			if at.status == http.StatusOK {
+			if at.status == http.StatusNoContent {
 				acked = at.seq
 			}
 		}
@@ -549,8 +560,10 @@ func TestDatabaseFailoverUnderLoad(t *testing.T) {
 			t.Errorf("%s read from the database: %v", id, err)
 			continue
 		}
-		if got := agent.UptimeSeconds(); got < acked || got > sent {
-			t.Errorf("%s holds sequence %d in the database, want at least %d, its last sync answered 200, and at most %d, its last sent", id, got, acked, sent)
+		label, _ := agent.Label("seq")
+		got, _ := strconv.ParseInt(label, 10, 64)
+		if got < acked || got > sent {
+			t.Errorf("%s holds sequence %d in the database, want at least %d, its last write answered 204, and at most %d, its last sent", id, got, acked, sent)
 		}
 	}
 
@@ -559,7 +572,7 @@ func TestDatabaseFailoverUnderLoad(t *testing.T) {
 		texts[n.id+"'s log"] = n.logs.String()
 	}
 	noSecrets(t, secrets, texts)
-	// What the agents' syncs sent after the cut were answered, by status (0: no
+	// What the agents' writes sent after the cut were answered, by status (0: no
 	// answer).
 	statuses := map[int]int{}
 	for _, at := range slices.Concat(attempts...) {
@@ -567,6 +580,6 @@ func TestDatabaseFailoverUnderLoad(t *testing.T) {
 			statuses[at.status]++
 		}
 	}
-	t.Logf("%s cut off the database: its last /leaderz 200 was sent %s after the cut and its first 503 answered %s after (bound %s), its leader-only work ended %s after (bound %s); %s took over, and the first sync sent after the cut answered 200 through %s %s after it (bound %s); the syncs sent after the cut, by status: %v",
+	t.Logf("%s cut off the database: its last /leaderz 200 was sent %s after the cut and its first 503 answered %s after (bound %s), its leader-only work ended %s after (bound %s); %s took over, and the first write sent after the cut answered 204 through %s %s after it (bound %s); the writes sent after the cut, by status: %v",
 		old.id, lastLeading.Sub(cut), stepDownSeen.Sub(cut), stepDown, ended.ended.Sub(cut), stepDown+workEndTolerance, next.id, first.via.id, resumed, failoverLease+failoverLease/3, statuses)
 }

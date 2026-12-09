@@ -107,7 +107,7 @@ func scanner(t *testing.T, newStore storeFunc) {
 			t.Fatalf("ScanRollouts: %d rows, %v, want one", len(rolloutRows), err)
 		}
 		rolloutRows[0].SetUpdatedAt(wantRollout.UpdatedAt().Add(time.Hour))
-		rolloutRows[0].SetActualTaskID("changed")
+		rolloutRows[0].MarkFailed("changed")
 		rolloutsAgain, err := sc.ScanRollouts(ctx, nil)
 		gotRows(t, "ScanRollouts after a change of a scanned row", rolloutsAgain, err, []*model.Rollout{wantRollout}, equalRollout)
 		gotRollout, err := s.GetRollout(ctx, wantRollout.ID())

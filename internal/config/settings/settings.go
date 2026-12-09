@@ -50,8 +50,7 @@ func (s Setting) Key() string { return strings.Join(s.Path, ".") }
 // Walk returns every setting of dst, which must be a pointer to a struct, in
 // field order. prefix starts every derived variable name. Two settings of one
 // variable make Walk panic: keys that hold "_" can join to one name, as
-// http.discovery_addr would with http_discovery.addr, and that variable would
-// set both.
+// http.ops_addr would with http_ops.addr, and that variable would set both.
 func Walk(prefix string, dst any) []Setting {
 	v := reflect.ValueOf(dst)
 	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {

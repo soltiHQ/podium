@@ -9,6 +9,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/domain/wire"
@@ -109,17 +110,14 @@ var (
 // each string, and reads it back.
 func TestEntityJSONRoundTrip(t *testing.T) {
 	t.Run("agent", func(t *testing.T) {
-		a, err := model.NewAgent("agent"+nul+"a", "edge"+nul+"name", "https://edge"+nul+".example.net:8443")
+		a, err := model.NewAgent("agent"+nul+"a", "edge"+nul+"name")
 		if err != nil {
 			t.Fatal(err)
 		}
-		a.SetEndpointType(enum.EndpointHTTP)
-		a.SetAPIVersion(1)
 		a.SetOS("linux" + nul)
 		a.SetArch("arm64" + nul)
 		a.SetPlatform("ubuntu" + nul)
 		a.SetUptimeSeconds(3600)
-		a.SetHeartbeatInterval(15 * time.Second)
 		a.SetStatus(enum.AgentStatusDisconnected)
 		a.SetMetadata(map[string]string{"host" + nul: "edge" + nul + ".dc1"})
 		a.SetLabels(map[string]string{"env" + nul: "prod" + nul})
@@ -132,6 +130,11 @@ func TestEntityJSONRoundTrip(t *testing.T) {
 		a.SetStaleAt(created.Add(2 * time.Minute))
 		a.SetCreatedAt(created)
 		a.SetUpdatedAt(created.Add(3 * time.Minute))
+		a.SetRevision(12)
+		a.SetAppliedRevision(11)
+		a.SetAppliedStoreID("store" + nul + "a")
+		a.SetAppliedAt(created.Add(4 * time.Minute))
+		a.SetPurgeOrphans(true)
 		roundTrip(t, agentCodec, a)
 	})
 	t.Run("stored agent credential", func(t *testing.T) {
@@ -265,11 +268,28 @@ func TestEntityJSONRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.SetActualTaskID("task" + nul)
-		r.RestoreState(enum.SyncStatusFailed, enum.RolloutIntentUpdate, 4, 2, "apply failed"+nul,
-			created.Add(time.Minute), created.Add(2*time.Minute))
+		r.RestoreState(enum.SyncStatusFailed, 4, "apply failed"+nul, created.Add(2*time.Minute))
 		r.SetCreatedAt(created)
 		r.SetUpdatedAt(created.Add(3 * time.Minute))
+		retries := uint32(3)
+		r.SetManifest(&taskv1.TaskManifest{
+			ApiVersion: "solti.io/v1", Kind: "Task",
+			Metadata: &taskv1.TaskManifestMeta{
+				Name:        "podium-task" + nul,
+				Labels:      map[string]string{model.ManagedByLabel: model.ManagedByValue("store" + nul)},
+				Annotations: map[string]string{"podium.solti.io/spec-id": "spec" + nul + "a"},
+			},
+			Spec: &taskv1.TaskSpec{
+				Slot: "slot" + nul,
+				Workload: &taskv1.TaskWorkload{ApiVersion: "example.workloads/v1", Kind: "Job", Spec: &taskv1.TaskWorkload_Extension{
+					Extension: &taskv1.ExtensionTask{Spec: &taskv1.RawExtension{Raw: []byte(`{"args":["a\u0000b"]}`)}},
+				}},
+				TimeoutMs: 45000, Restart: taskv1.RestartPolicy_RESTART_POLICY_ON_FAILURE, MaxRetries: &retries,
+				Backoff: &taskv1.BackoffPolicy{Jitter: taskv1.JitterPolicy_JITTER_POLICY_FULL, FirstMs: 250, MaxMs: 9000, Factor: 1.5},
+			},
+		})
+		r.SetRevision(7)
+		r.SetCancelEpoch(2)
 		roundTrip(t, rolloutCodec, r)
 	})
 	t.Run("execution record", func(t *testing.T) {
@@ -295,7 +315,7 @@ func TestEntityJSONRoundTrip(t *testing.T) {
 // config the message cannot represent.
 func TestEntityJSONRefusesWhatItCannotCarry(t *testing.T) {
 	agent := func(t *testing.T, change func(*model.Agent)) *model.Agent {
-		a, err := model.NewAgent("agent-a", "edge", "https://edge.example.net")
+		a, err := model.NewAgent("agent-a", "edge")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -317,6 +337,13 @@ func TestEntityJSONRefusesWhatItCannotCarry(t *testing.T) {
 		}},
 		{"a last-seen time at the Unix epoch", func(t *testing.T) ([]byte, error) {
 			return snapshot.MarshalAgentJSON(agent(t, func(a *model.Agent) { a.SetLastSeenAt(time.Unix(0, 0)) }))
+		}},
+		{"an applied time after 2262", func(t *testing.T) ([]byte, error) {
+			return snapshot.MarshalAgentJSON(agent(t, func(a *model.Agent) { a.SetAppliedAt(time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)) }))
+		}},
+		{"a nil store meta", func(*testing.T) ([]byte, error) { return snapshot.MarshalStoreMetaJSON(nil) }},
+		{"a store created at the Unix epoch", func(*testing.T) ([]byte, error) {
+			return snapshot.MarshalStoreMetaJSON(model.NewStoreMeta(time.Unix(0, 0)))
 		}},
 		{"a workload body the message cannot represent", func(t *testing.T) ([]byte, error) {
 			s, err := model.NewSpec("spec-a", "job", "slot")
@@ -348,6 +375,34 @@ func TestEntityJSONRefusesWhatItCannotCarry(t *testing.T) {
 	}
 }
 
+// TestStoreMetaJSONRoundTrip writes the store meta, every field set, and reads
+// it back; a body whose ID is not 32 lowercase hex characters is corrupt.
+func TestStoreMetaJSONRoundTrip(t *testing.T) {
+	want, err := model.RestoreStoreMeta("0123456789abcdef0123456789abcdef", created, 42, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := snapshot.MarshalStoreMetaJSON(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := snapshot.UnmarshalStoreMetaJSON(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(wire.StoreMetaToProto(got), wire.StoreMetaToProto(want)) {
+		t.Errorf("round trip:\n got %v\nwant %v", wire.StoreMetaToProto(got), wire.StoreMetaToProto(want))
+	}
+	for name, body := range map[string]string{
+		"an ID that is not hex": `{"id":"store-a","createdAtNs":"1"}`,
+		"no creation time":      `{"id":"0123456789abcdef0123456789abcdef"}`,
+	} {
+		if _, err := snapshot.UnmarshalStoreMetaJSON([]byte(body)); !errors.Is(err, storage.ErrInternal) {
+			t.Errorf("unmarshal of a body with %s: %v, want storage.ErrInternal", name, err)
+		}
+	}
+}
+
 // TestEntityJSONRefusesACorruptBody checks that an Unmarshal function answers
 // storage.ErrInternal for a body that is not the JSON of its message, or that
 // decodes to an entity no store keeps, and that the error carries none of the
@@ -371,5 +426,68 @@ func TestEntityJSONRefusesACorruptBody(t *testing.T) {
 				t.Errorf("unmarshal: %q carries the body", err)
 			}
 		})
+	}
+}
+
+// TestAgentTaskJSONRoundTrip writes a task with a status and a NUL in its text,
+// and reads it back; a body that is not the message is corrupt.
+func TestAgentTaskJSONRoundTrip(t *testing.T) {
+	msg := "exit" + nul
+	want, err := model.NewAgentTask("agent-1", "job"+nul, "uid", 4, "store", &taskv1.TaskStatus{Phase: taskv1.TaskPhase_TASK_PHASE_FAILED, Error: &msg},
+		"refused"+nul, created, created)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := snapshot.MarshalAgentTaskJSON(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := snapshot.UnmarshalAgentTaskJSON(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(wire.AgentTaskToProto(got), wire.AgentTaskToProto(want)) {
+		t.Errorf("round trip:\n got %v\nwant %v", wire.AgentTaskToProto(got), wire.AgentTaskToProto(want))
+	}
+	if _, err := snapshot.MarshalAgentTaskJSON(nil); !errors.Is(err, storage.ErrInvalidArgument) {
+		t.Errorf("a nil task: err = %v, want ErrInvalidArgument", err)
+	}
+	for _, body := range []string{`{`, `{"name":"job"}`, `{"agentId":"a"}`} {
+		if _, err := snapshot.UnmarshalAgentTaskJSON([]byte(body)); !errors.Is(err, storage.ErrInternal) {
+			t.Errorf("body %q: err = %v, want ErrInternal", body, err)
+		}
+	}
+}
+
+// TestLogRecordJSONRoundTrip writes a record with a NUL in its text and bytes
+// that are not UTF-8 in its line, and reads it back; a body that is not the
+// message of a stored record is corrupt.
+func TestLogRecordJSONRoundTrip(t *testing.T) {
+	exit := int32(-1)
+	want, err := model.NewLogRecord(model.LogRecordParams{
+		ID: 9, AgentID: "agent-1", TaskName: "job" + nul, TaskUID: "uid", Generation: 2, Attempt: 1, Kind: model.LogRunFinished,
+		Stream: 1, Seq: 4, TsMs: -5, Line: []byte{0xff, 0}, ExitCode: &exit, ReceivedAt: created,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := snapshot.MarshalLogRecordJSON(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := snapshot.UnmarshalLogRecordJSON(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(wire.LogRecordToProto(got), wire.LogRecordToProto(want)) {
+		t.Errorf("round trip:\n got %v\nwant %v", wire.LogRecordToProto(got), wire.LogRecordToProto(want))
+	}
+	if _, err := snapshot.MarshalLogRecordJSON(nil); !errors.Is(err, storage.ErrInvalidArgument) {
+		t.Errorf("a nil record: err = %v, want ErrInvalidArgument", err)
+	}
+	for _, body := range []string{`{`, `{"id":"1","agentId":"a","taskUid":"u","kind":9,"receivedAtNs":"1"}`, `{"agentId":"a","taskUid":"u","kind":1,"receivedAtNs":"1"}`} {
+		if _, err := snapshot.UnmarshalLogRecordJSON([]byte(body)); !errors.Is(err, storage.ErrInternal) {
+			t.Errorf("body %q: err = %v, want ErrInternal", body, err)
+		}
 	}
 }

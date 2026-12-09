@@ -20,7 +20,7 @@ func TestLeaderAddr(t *testing.T) {
 		{"a bracketed IPv4 leader on another port", "[10.1.2.3]:8080", 50051, "10.1.2.3:50051"},
 		{"an IPv6 leader", "[fd00::1]:7000", 50051, "[fd00::1]:50051"},
 		{"a leader known by its host name", "podium-0.podium:7000", 8080, "podium-0.podium:8080"},
-		{"a host without a port", "leader-host", 8082, "leader-host:8082"},
+		{"a host without a port", "leader-host", 9090, "leader-host:9090"},
 		{"no leader", "", 50051, ""},
 		{"no port", "10.0.0.1:7000", 0, ""},
 	} {

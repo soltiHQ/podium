@@ -36,7 +36,7 @@ func failedCommands(t *testing.T, logs *logBuffer) []map[string]any {
 // that Store applies when it proposes.
 func TestFollowerLogsFailedApply(t *testing.T) {
 	const marker = "marker-4711" // in the value of every injected command
-	agent, err := model.NewAgent("rolled-back", "name "+marker, "http://agent")
+	agent, err := model.NewAgent("rolled-back", "name "+marker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestFollowerLogsFailedApply(t *testing.T) {
 	}
 
 	// A command that fails is no poison: the next write replicates.
-	next, err := model.NewAgent("next", "next", "http://next")
+	next, err := model.NewAgent("next", "next")
 	if err != nil {
 		t.Fatal(err)
 	}

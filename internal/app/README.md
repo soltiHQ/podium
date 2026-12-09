@@ -45,31 +45,38 @@ func DropSchema(ctx, cfg, logger, wait, opts...) error // podium drop-schema: dr
   "Database mode" below). On error `New` releases anything already acquired
   (Raft node or database pools and leadership, event hub) before returning.
 - `Run` delegates to \[`server.Server.Run`\] which orchestrates lifecycle of all
-  runners (HTTP, HTTP discovery, gRPC, the ops listener unless `ops.addr` is
-  empty, sync, lifecycle, history; while agent auth is required,
-  agent-credentials, which at each start of a memory node and each leadership
-  term of a raft node converts the stored agent credentials that the enrollment
-  secret derives and logs how many are stored or unusable, see "Enrollment
-  secret" in `internal/config/README.md`; and in raft mode and in the database
-  mode bootstrap and config-check, which compares the settings every replica
+  runners (HTTP, gRPC, the ops listener unless `ops.addr` is empty, lifecycle,
+  history, logs, which counts the task logs at the start of each leadership
+  term; while agent auth is required, agent-credentials, which at each start of
+  a memory node and each leadership term of a raft node converts the stored
+  agent credentials that the enrollment secret derives and logs how many are
+  stored or unusable, see "Enrollment secret" in `internal/config/README.md`;
+  and in raft mode and in the database mode bootstrap, which also creates the
+  store identity and runs the upgrade of an earlier version's state
+  (`upgrade.Run`), and config-check, which compares the settings every replica
   must share with the leader's, see "Configuration drift" in
   `internal/raft/README.md`: a raft node fetches the leader's digests over the
   raft port, a database replica reads them from the leader's row of the replica
   registry, through `raftpkg.NewConfigCheck`).
+- `New` builds the change feed (`internal/changefeed`) before the cluster, and
+  gives it to the store, which tells it the keys of its commits on every
+  replica, to the agent API, whose polls wait on it, and to the UI listener,
+  whose task log streams wait on it.
 - `New` builds the metrics registry (`internal/metrics`) before the cluster, so
   that the store's commits are timed from the first one, wires the middleware or
-  interceptors of the UI, discovery and gRPC listeners and the handlers'
-  observers into it, and registers `GET /metrics` on the ops listener; the
-  series are listed in "Metrics" of `internal/server/README.md`.
+  interceptors of the UI and gRPC listeners and the handlers' observers into it,
+  and registers `GET /metrics` on the ops listener; the series are listed in
+  "Metrics" of `internal/server/README.md`.
 - Cancelling the `ctx` of `Run` starts a graceful shutdown: `/readyz` reports
   "shutting down" and the gRPC health service `NOT_SERVING` at once, `Run` waits
   `server.shutdown_delay`, and only then do the listeners stop accepting (see
-  "Shutdown" in `internal/config/README.md`). The event hub and the log hub
-  close as the UI listener starts to stop, which ends their streams.
-- `Shutdown` closes resources in this order: log hub → proxy pool → event hub →
-  in raft mode and in the database mode the gRPC sync forwarder, then the
-  lookups of the members' host names that the client IP resolver trusts, then
-  the Raft node, or the database mode's ping, events transport, leadership and
+  "Shutdown" in `internal/config/README.md`). The event hub closes and the task
+  log streams end as the UI listener starts to stop, and the polls that wait
+  answer at once as the gRPC listener starts to stop (`handler.AgentAPI.Drain`).
+- `Shutdown` closes resources in this order: event hub → in raft mode and in the
+  database mode the forwarder of the agents' writes, then the lookups of the
+  members' host names that the client IP resolver trusts, then the Raft node, or
+  the database mode's ping, change listener, events transport, leadership and
   pools. Safe to call multiple times.
 
 ## Database mode
@@ -99,7 +106,10 @@ this order:
 1. The events transport (`database.NewEventTransport`, with the `LISTEN` of
    `podium-events`), which becomes the hub's writer before any event can be
    emitted.
-1. The leadership, the transport and the ping of the primary run until
+1. The leadership, the transport, the change listener
+   (`database.NewChangeListener`, with the `LISTEN` of `podium_changes` on a
+   connection of its own, `podium-changes`), which tells the change feed the
+   keys that the store's writes notify, and the ping of the primary run until
    `Shutdown`; the metrics get the pools, the lease's counters and the dropped
    events, and the readiness the ping's failure.
 
@@ -112,19 +122,19 @@ forwarding replicas' client IPs, the WARN of plaintext forwarding and the
 config-check work as in raft, as the leadership is a `cluster.Membership`.
 
 `Shutdown` stops, after the runners that `Run` stopped and waited for, the ping,
-then the events transport, whose prune runs under `WhenLeader`, then the
-leadership, whose end releases the lease and deletes the replica's registry row,
-and closes the pools: the old leader's runners never overlap the new leader's
-after a clean stop. A runner that outlived `Run`'s drain deadline
-(`server.shutdown_timeout`) is still `WhenLeader` work: the leadership does not
-release the lease then, which expires a lease after its last renewal (see "The
-lease" in `internal/cluster/database/README.md`). The leadership, the transport
-and the ping run on contexts of their own, which no shutdown signal ends before
-`Shutdown` does. The seed and the configuration check, whose runners read the
-database for themselves, log with the database mode's logger, which names the
-primary's host, port and database. The lifecycle, sync and history runners and
-the credential sweep read the database through the store, and log with the base
-logger, as the listeners do.
+then the change listener, then the events transport, whose prune runs under
+`WhenLeader`, then the leadership, whose end releases the lease and deletes the
+replica's registry row, and closes the pools: the old leader's runners never
+overlap the new leader's after a clean stop. A runner that outlived `Run`'s
+drain deadline (`server.shutdown_timeout`) is still `WhenLeader` work: the
+leadership does not release the lease then, which expires a lease after its last
+renewal (see "The lease" in `internal/cluster/database/README.md`). The
+leadership, the transport and the ping run on contexts of their own, which no
+shutdown signal ends before `Shutdown` does. The seed and the configuration
+check, whose runners read the database for themselves, log with the database
+mode's logger, which names the primary's host, port and database. The lifecycle,
+history and logs runners and the credential sweep read the database through the
+store, and log with the base logger, as the listeners do.
 
 `Migrate`, which `podium migrate` runs, opens one connection to the primary
 (`podium-migrate`), migrates within the startup retry, logs the host, the port,
@@ -152,7 +162,12 @@ its own from `pgtest`, and skip without one; the second invocation of
 `TestDatabaseURLNeverLeaks`, `TestDatabaseSchemaNotOursStopsTheStart`,
 `TestDatabaseReplicaSettingsChecked`, `TestDatabaseStartRetriesTheSeedCheck`,
 `TestDatabaseReadyWithoutLeader`, `TestDatabaseFailoverUnderLoad`,
-`TestDatabaseDropSchema` and `TestDatabaseDropSchemaWaitsForALock`.
+`TestDatabaseDropSchema`, `TestDatabaseDropSchemaWaitsForALock`,
+`TestDatabaseAgentCallsForwardOverTLSByServerName`, which forwards an agent's
+polls, report and upload over TLS, and refuses them with a CA that does not
+verify the leader, `TestPollOnFollowerForwardsHeartbeatAndWaitsLocally`,
+`TestFollowerForwardsReportAndUploadLogs` and
+`TestMalformedStoreIDsThroughFollowerAreInvalid`, the last three on raft too.
 `TestPoolConfig`, which needs no Postgres, pins each pool's `application_name`,
 the connect timeout of a URL without one, and the error of a URL that does not
 parse. Their startup retry and ping are shortened (`withDatabaseTimings`), and
@@ -162,20 +177,20 @@ their leases are 1.5 s, the failover's 4.5 s.
 TCP proxy of its own, which every pool of the app and its events listener
 connect through, with a lease of 4.5 s, whose renewal interval exceeds with a
 margin the second between two reads of the lease row by a follower. Simulated
-agents sync over HTTP discovery through all three, the followers forwarding to
-the leader, each its sequence as its uptime. At a random point of the leader's
-renewal interval, its proxy then cuts its connections and refuses new ones, as a
-partition cuts it (a clean stop would release the lease). The cut-off leader's
-`/leaderz` answers 503 within two thirds of the lease of the cut, and the work
-of its leader-only runners ends within that and a scheduling tolerance of 100
-ms, the time they take to return once the step-down cancelled them, before the
-new leader's starts; the first sync sent after the cut answered 200, through the
-new leader, comes within the lease and one renewal interval of it; and the
-database holds, for every agent, the sequence of its last acknowledged sync or a
-later one: no write answered 200 is lost. The test watches the leader-only
-runners' work through a hook that production never sets (`options.leaderWork`):
-New runs their `WhenLeader` work through it (`watchedLeadership`), as nothing
-else shows that work's end.
+agents have their labels written over the UI listener through all three, the
+followers forwarding to the leader, each agent one write at a time, its sequence
+as a label. At a random point of the leader's renewal interval, its proxy then
+cuts its connections and refuses new ones, as a partition cuts it (a clean stop
+would release the lease). The cut-off leader's `/leaderz` answers 503 within two
+thirds of the lease of the cut, and the work of its leader-only runners ends
+within that and a scheduling tolerance of 100 ms, the time they take to return
+once the step-down cancelled them, before the new leader's starts; the first
+write sent after the cut answered 204, through the new leader, comes within the
+lease and one renewal interval of it; and the database holds, for every agent,
+the sequence of its last acknowledged write or a later one: no write answered
+204 is lost. The test watches the leader-only runners' work through a hook that
+production never sets (`options.leaderWork`): New runs their `WhenLeader` work
+through it (`watchedLeadership`), as nothing else shows that work's end.
 
 ## Startup flow
 
@@ -183,22 +198,22 @@ else shows that work's end.
   app.New(ctx, cfg, logger)
         │
         ▼
-  Options.Check()                 ← raft and database only: what any seed needs, before anything starts
+  metrics.New(), changefeed.New() ← the metrics registry; the feed of the store's commits, which polls and log streams wait on
         │
         ▼
-  agentCAs()                      ← raft and database only: the agents' CA bundle, read once, for the digests and the discovery listeners' pool
+  Options.Check()                 ← raft and database only: what any seed needs, before anything starts
         │
         ▼
   sharedSettings().Digests()      ← raft and database only: the digests of the settings every replica must share
         │
         ▼
-  buildCluster()                  ← store + leadership + event-hub (+ Raft node, answering its peers with the digests, and its raftpkg.Admin if cfg.Cluster.Backend=raft; + the database mode's pools, leadership, store, events transport and ping, within the startup retry, if database)
+  buildCluster()                  ← store + leadership + event-hub (+ Raft node, answering its peers with the digests, and its raftpkg.Admin if cfg.Cluster.Backend=raft; + the database mode's pools, leadership, store, events transport, change listener and ping, the store within the startup retry, if database; memory: the store identity and the upgrade)
         │
         ▼
   kit.New(store, cfg.Auth)        ← auth composition root (JWT, sessions, RBAC, rate-limit)
         │
         ▼
-  initServices()                  ← history, user, role, credential, session, agent, spec, access; then cluster over the Admin, with the fingerprint, if raft
+  initServices()                  ← history, logs, desired, report, access, credential, session, agent, workload, spec, role, user; then cluster over the Admin, with the fingerprint, if raft
         │
    ┌────┴───────────────┬────────────────────────────────────────┐
    │ memory             │ raft, database                         │
@@ -208,16 +223,16 @@ else shows that work's end.
    └────┬───────────────┴────────────────────────────────────────┘
         │
         ▼
-  TLS, warnings                   ← agent-facing TLS (raft, database: from the bundle agentCAs read); who can register agents; raft and database only: what the forwards lack
-        │
-        ▼
-  proxy.NewPool()                 ← outbound client pool (HTTP + gRPC) to agents
+  TLS, warnings                   ← tls.server for the UI and gRPC listeners, tls.forward for the forwards; who can register agents; raft and database only: that the forwards run plaintext
         │
         ▼
   htmx.Configure() + hooks        ← global UI ↔ transport wiring (errorPage, loginPath)
         │
         ▼
-  build runners                   ← lifecycle, sync, history, http, http-discovery, grpc (+ ops unless ops.addr is empty; + agent-credentials if agent auth is required; + bootstrap and config-check if raft or database)
+  agent API, forwarder            ← the AgentService of the gRPC listener; raft and database only: the forwarder of the agents' writes and polls' heartbeats to the leader
+        │
+        ▼
+  build runners                   ← http, grpc, lifecycle, history, logs (+ ops unless ops.addr is empty; + agent-credentials if agent auth is required; + bootstrap and config-check if raft or database)
         │
         ▼
   server.New(runners…)            ← lifecycle orchestrator
@@ -251,7 +266,7 @@ else shows that work's end.
    └──────────────────────┘
         │
         ▼
-  a.Shutdown(30s timeout)  →  logHub.Close → proxy.Close → eventHub.Close → raftShutdown (forwarder, hosts, raft or the database mode's ping, transport, leadership, pools; memory: none)
+  a.Shutdown(30s timeout)  →  eventHub.Close → raftShutdown (forwarder, hosts, raft or the database mode's ping, change listener, transport, leadership, pools; memory: none)
         │
         ▼
   main returns

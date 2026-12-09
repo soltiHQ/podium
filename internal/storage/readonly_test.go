@@ -29,3 +29,26 @@ func TestMarkReadOnly(t *testing.T) {
 		}
 	}
 }
+
+// TestReadPrimary checks that ReadPrimary unmarks a read-only context, and the
+// contexts derived from it, and leaves an unmarked one unmarked.
+func TestReadPrimary(t *testing.T) {
+	marked := storage.MarkReadOnly(context.Background())
+	derived, cancel := context.WithCancel(storage.ReadPrimary(marked))
+	defer cancel()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"a marked context", storage.ReadPrimary(marked)},
+		{"a context derived from an unmarked one", derived},
+		{"an unmarked context", storage.ReadPrimary(context.Background())},
+	} {
+		if storage.IsReadOnly(tc.ctx) {
+			t.Errorf("IsReadOnly of %s after ReadPrimary = true, want false", tc.name)
+		}
+	}
+	if !storage.IsReadOnly(storage.MarkReadOnly(storage.ReadPrimary(marked))) {
+		t.Error("IsReadOnly of a context marked again after ReadPrimary = false, want true")
+	}
+}

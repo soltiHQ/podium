@@ -20,7 +20,7 @@ const credentialSecret = "0123456789abcdef0123456789abcdef"
 
 // With the enrollment secret set, an agent's credential is derived, and no file
 // under a raft node's data directory holds its token, as hex or as raw bytes:
-// not the log entries of its enrollment and syncs, not a snapshot, not an entry
+// not the log entries of its enrollment and polls, not a snapshot, not an entry
 // after it. A token enrolled without the secret is stored, and the same search
 // finds it, so the search sees what the node writes.
 func TestDerivedCredentialStoresNoToken(t *testing.T) {
@@ -33,10 +33,10 @@ func TestDerivedCredentialStoresNoToken(t *testing.T) {
 	enroll := func(id string) {
 		t.Helper()
 		token := agent.DeriveToken(credentialSecret, id, 0)
-		for range 2 { // the enrolling sync, then a later one
+		for range 2 { // the enrolling poll, then a later one
 			if err := svc.VerifyOrEnrollToken(ctx, id, token); err != nil {
 				_ = p.Shutdown()
-				t.Fatalf("sync of %s: %v", id, err)
+				t.Fatalf("poll of %s: %v", id, err)
 			}
 		}
 		tokens[id] = token

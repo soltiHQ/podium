@@ -16,14 +16,13 @@ real nodes over loopback with mutual TLS.
 
 ### Certificates
 
-1. Make a CA for raft alone, and one per cluster: never the agents' CA, the CA
-   of `tls.server` or `tls.client`, a bundle merged with one of them, or the
-   raft CA of another cluster. A node takes every certificate its CA signs for a
-   full member, whatever host it names, so two clusters that share a raft CA are
-   one cluster to each other's nodes (see "Transport security"). A CA of its own
-   also keeps a removal cheap: a removed node's key stops working only when the
-   raft CA is replaced, which then touches no other certificate (see "A
-   compromised node").
+1. Make a CA for raft alone, and one per cluster: never the CA of `tls.server`,
+   a bundle merged with it, or the raft CA of another cluster. A node takes
+   every certificate its CA signs for a full member, whatever host it names, so
+   two clusters that share a raft CA are one cluster to each other's nodes (see
+   "Transport security"). A CA of its own also keeps a removal cheap: a removed
+   node's key stops working only when the raft CA is replaced, which then
+   touches no other certificate (see "A compromised node").
 1. Give each node one certificate of that CA, for both server and client
    authentication, whose subject alternative names hold the host of the node's
    advertise address as written: an IP SAN for `10.0.0.1:7000`, a DNS SAN for
@@ -36,31 +35,26 @@ real nodes over loopback with mutual TLS.
    set, a follower forwards writes over TLS and checks the leader's certificate
    for the leader's raft host, so those certificates name each node's advertise
    host too, or one name that `tls.forward.server_name` sets, and
-   `tls.forward.ca_file`, or `tls.client.ca_file`, holds their CA (see "TLS" in
+   `tls.forward.ca_file` holds their CA (see "TLS" in
    `internal/config/README.md`).
 1. Set `tls.server` on every node. A follower forwards the writes it gets,
-   logins, cookies and bearer tokens included, and the agents' syncs, to the
-   leader: without `tls.server` it forwards them in plaintext, and each node
-   logs one WARN at start, `raft forwarding runs plaintext`. With agent mTLS
-   (`tls.server.client_ca_file`), the leader's discovery listeners want a client
-   certificate of the agents' CA from the follower too: give every node a
-   `tls.client.cert_file` and `key_file` that chain to that CA, or every sync
-   that reaches a follower fails, 502 over HTTP and `leader unreachable` over
-   gRPC; a node with agent mTLS and no `tls.client.cert_file` logs one WARN at
-   start that says so (`TestRaftNodeWarnsWhatItsForwardsLack`, in
-   `internal/app`).
+   logins, cookies and bearer tokens included, and the agents' reports, log
+   uploads and polls' heartbeats, to the leader: without `tls.server` it
+   forwards them in plaintext, and each node logs one WARN at start,
+   `raft forwarding runs plaintext`
+   (`TestElectedNodesWarnOfPlaintextForwarding`, in `internal/app`).
 
 ### Network
 
-- Serve `http.addr`, `http_discovery.addr` and `grpc.addr` on the same ports on
-  every node. A follower forwards a write to the host of the leader's raft
-  address at its own port of the listener the write came in on, and names that
-  address in the HTTP `X-Leader` and the gRPC `x-leader` hints; nothing checks
-  that the ports match (see "Forwarding and trusted hosts").
-  `TestFollowerHTTPAndGRPCWritesLand`, in `internal/app`, runs three whole nodes
-  on loopback IPs of their own with one port per listener: a login and a user
-  created through a follower's main listener, and agent syncs through its HTTP
-  and gRPC discovery listeners, land on every node.
+- Serve `http.addr` and `grpc.addr` on the same ports on every node. A follower
+  forwards a write to the host of the leader's raft address at its own port of
+  the listener the write came in on, and names that address in the HTTP
+  `X-Leader` and the gRPC `x-leader` hints; nothing checks that the ports match
+  (see "Forwarding and trusted hosts"). `TestFollowerHTTPWritesLand` and
+  `TestFollowerForwardsReportAndUploadLogs`, in `internal/app`, run three whole
+  nodes on loopback IPs of their own with one port per listener: a login and a
+  user created through a follower's main listener, and an agent's report and log
+  upload through its gRPC listener, land on every node.
 - Let only the cluster's nodes reach `cluster.raft.bind_addr`, by firewall or
   network policy. TLS keeps other hosts out of the cluster, not off the port: a
   connection the node refuses is an ERROR line (see "Logging"), and a host that
@@ -255,28 +249,15 @@ every rotation restarts the nodes it touches.
   while no majority runs on one CA.
 - The `tls.server` key. Its holder answers as the node's host, with a
   certificate that any client trusting the CA accepts: a follower that forwards
-  to that host, which checks it against `tls.client.ca_file`, an agent, a
-  browser. Re-issuing the removed node's certificate revokes nothing: the old
-  one passes until it expires. That matters when a replacement reuses the host
-  name or IP, which the old key can still answer for. Rotation: a new CA for the
-  `tls.server` certificates, a certificate of it for every node, and the new CA
-  in `tls.client.ca_file` on every node and in the agents' trust for podium's
-  server, in place of the old one: the old CA must leave both, as nothing else
-  stops the old key. `tls.client.ca_file` also verifies the agents' own
-  endpoints, as one client configuration serves the calls to agents and the
-  forwards to the leader, so it keeps the CA of those; a server CA that also
-  signed the agents' endpoints can leave only once those are re-issued too.
-  Cost: every node restarts, and every agent must trust the new CA.
-- The `tls.client` key, the certificate podium presents to the agents when they
-  ask for one, and to the leader when it asks. With agent mTLS
-  (`tls.server.client_ca_file`) it chains to the agents' CA, so it is a valid
-  agent client certificate on the discovery listeners of every node until it
-  expires. Rotation: replace the CA that verifies it, a new CA in
-  `tls.server.client_ca_file` on every node and in what the agents trust of
-  podium's client certificate, with a certificate of it for every node's
-  `tls.client` and for every agent. Cost: every agent gets a new certificate,
-  and every node restarts onto the same bundle, which the `agent TLS` group of
-  "Configuration drift" compares.
+  to that host, which checks it against `tls.forward.ca_file`, an agent, which
+  then hands it its token, a browser. Re-issuing the removed node's certificate
+  revokes nothing: the old one passes until it expires. That matters when a
+  replacement reuses the host name or IP, which the old key can still answer
+  for. Rotation: a new CA for the `tls.server` certificates, a certificate of it
+  for every node, and the new CA in `tls.forward.ca_file` on every node and in
+  the agents' trust for podium's server, in place of the old one: the old CA
+  must leave both, as nothing else stops the old key. Cost: every node restarts,
+  and every agent must trust the new CA.
 - `auth.jwt_secret`, in the configuration file or the environment, the same on
   every node. It signs the access tokens and the device cookies. With the ID of
   a live session and the ID of its user, which `data_dir` holds, its holder
@@ -293,41 +274,40 @@ every rotation restarts the nodes it touches.
   It is the root of every derived credential: its holder derives the token of
   any agent ID at any generation (HMAC-SHA256), so it enrolls any ID that is not
   enrolled yet, and knows the token of every agent enrolled under the secret: it
-  syncs as such an agent, which also sets the endpoint podium calls for it, and
-  calls the agent as podium does. Rotation: a new secret of 32 bytes or more on
-  every node, then each agent enrolled under the old one re-provisioned:
-  `podium agent-token --generation <g> <id>` with the new secret, `g` from the
-  WARN on the agent's refused sync, given to the agent, whose next sync moves
-  its credential to the new secret (see "Enrollment secret" in
-  `internal/config/README.md`). Cost: every agent enrolled under the old secret
-  is locked out, refused at sync and not called, until it is re-provisioned.
+  polls as such an agent, and reports and uploads logs in its name. Rotation: a
+  new secret of 32 bytes or more on every node, then each agent enrolled under
+  the old one re-provisioned: `podium agent-token --generation <g> <id>` with
+  the new secret, `g` from the WARN on the agent's refused poll, given to the
+  agent, whose next poll moves its credential to the new secret (see "Enrollment
+  secret" in `internal/config/README.md`). Cost: every agent enrolled under the
+  old secret is locked out, its calls refused, until it is re-provisioned.
   Agents with a stored token are not affected: their token keeps working, so one
   a former secret derived, which an older version stored, can still be derived
   by whoever holds that former secret.
 - The state in `data_dir`, in the raft log and the snapshots. Every node holds
   all of it, and podium does not encrypt it. The task specs are kept as written,
   with whatever an operator put in a task's command or config, a credential
-  included, readable on every node; podium rotates nothing in them. Users hold
-  no secret. Passwords are stored as bcrypt hashes, which can be guessed at
-  offline, and refresh tokens as SHA3-256 hashes of 32 random bytes; session IDs
-  and user IDs are stored as they are. A derived credential, of an agent
-  enrolled under the enrollment secret, holds no token: its generation and an ID
-  of the secret, the first 8 bytes of an HMAC under it of
-  `podium:agent-secret-id:v1`, the message of no token (no agent ID holds a
+  included, readable on every node, and so are the task logs, the output the
+  agents uploaded, with whatever a task printed, within `history.logs.*`; podium
+  rotates nothing in them. Users hold no secret. Passwords are stored as bcrypt
+  hashes, which can be guessed at offline, and refresh tokens as SHA3-256 hashes
+  of 32 random bytes; session IDs and user IDs are stored as they are. A derived
+  credential, of an agent enrolled under the enrollment secret, holds no token:
+  its generation and an ID of the secret, the first 8 bytes of an HMAC under it
+  of `podium:agent-secret-id:v1`, the message of no token (no agent ID holds a
   colon, and the message of every later generation holds a NUL byte), so the ID
   is part of no token and no token follows from it (like any token, it would
   confirm a guess of a weak secret offline). A stored credential, of an agent
   that enrolled without the secret or that an older version enrolled, as it
   stored every token, one a secret derived included, holds the agent's token
-  raw, as podium presents it to the agent: its holder syncs as the agent, which
-  also sets the endpoint podium calls for it, and calls the agent as podium
-  does. Raw tokens also stay in what was written before an upgrade to derived
-  credentials: in log entries until log compaction drops them, which keeps the
-  last `trailing_logs` entries, in the two snapshots a node keeps until newer
-  ones replace them, in the freed pages of `raft-log.bolt` until bbolt writes
-  over them, and in older backups. Rotation: reset the passwords
-  (`POST /api/v1/users/{id}/password`), which ends that user's sessions; reset
-  the credential of each agent whose token leaked
+  raw, as the agent presented it: its holder polls as the agent, and reports and
+  uploads logs in its name. Raw tokens also stay in what was written before an
+  upgrade to derived credentials: in log entries until log compaction drops
+  them, which keeps the last `trailing_logs` entries, in the two snapshots a
+  node keeps until newer ones replace them, in the freed pages of
+  `raft-log.bolt` until bbolt writes over them, and in older backups. Rotation:
+  reset the passwords (`POST /api/v1/users/{id}/password`), which ends that
+  user's sessions; reset the credential of each agent whose token leaked
   (`POST /api/v1/agents/{id}/credential`), which issues the agent a new token
   and ends the old one at once (see "Resetting a credential" in
   `internal/config/README.md`). Cost: every user signs in again with a new
@@ -352,10 +332,10 @@ every rotation restarts the nodes it touches.
 A browser holds an access token, valid for `auth.access_ttl` (15 minutes by
 default), a refresh token and a session ID, in cookies. Any node checks an
 access token by itself, its signature and the session in the node's own store,
-and serves a read with it (`TestFollowerHTTPAndGRPCWritesLand`). Once the access
-token has expired, `Auth` and `OptionalAuth` refresh the session from the other
-two cookies, on a GET as well, which the `Leader` middleware passes to the
-node's own handlers.
+and serves a read with it (`TestFollowerHTTPWritesLand`). Once the access token
+has expired, `Auth` and `OptionalAuth` refresh the session from the other two
+cookies, on a GET as well, which the `Leader` middleware passes to the node's
+own handlers.
 
 - With `auth.rotate_refresh: false`, the default, a refresh only reads
   (`TestServiceRefreshNoRotationRemainsReusable`), so any node refreshes a
@@ -374,7 +354,7 @@ reads alike, until a request reaches the leader, which rotates the token and
 sets new cookies; their access token works on every node again until it expires.
 A write is not refused so: the follower forwards it to the leader before its own
 `Auth` runs (see "Forwarding and trusted hosts"; the leader serves a write sent
-to a follower, `TestFollowerHTTPAndGRPCWritesLand`), so the leader refreshes the
+to a follower, `TestFollowerHTTPWritesLand`), so the leader refreshes the
 session and its new cookies come back through the follower. Static assets need
 no authentication at all. A browser does not retry at `X-Leader` by itself, so
 behind a balancer that spreads requests evenly over the three nodes, each such
@@ -440,6 +420,14 @@ snapshot, see "Log compaction"), and then upgrade.
 The version with workload types adds a log operation and a snapshot field that
 an earlier node fails and drops: see "Upgrade" in the top-level `README.md`.
 
+An upgrade to agent pull cannot go one node at a time either: that version
+writes commands and snapshots in version 5, which earlier versions cannot read,
+and reads versions 3, 4 and 5, dropping the push path's fields of 3 and 4 (an
+agent's endpoint, a rollout's intent and attempts). Stop all three nodes,
+upgrade them and start them again, in one full stop and start; the leader of the
+first term creates the store identity and upgrades the state the earlier version
+wrote. See "Upgrading to agent pull" in the top-level `README.md`.
+
 Earlier versions ran the transport on plain TCP, and a node on TLS and a node on
 plain TCP cannot reach each other (`TestRaftRefusesPeerWithoutClusterCert`): a
 first node upgraded with `raft.tls` would never follow the leader, and the
@@ -447,7 +435,7 @@ rolling upgrade would stop there. So a cluster moves to TLS in two steps:
 
 1. Upgrade every node with `allow_insecure_transport: true`, which keeps plain
    TCP: one at a time as above, or, to the version with derived agent
-   credentials, all at once, in one full stop and start.
+   credentials or a later one, all at once, in one full stop and start.
 1. Switch every node to `raft.tls` at once, in one full stop and start: stop all
    three, set `raft.tls` on each and remove `allow_insecure_transport`, which
    configuration loading refuses next to it, then start them again. The cluster
@@ -578,11 +566,12 @@ every committed write applied, so the work of a term reads what every earlier
 term wrote. A function that returns while the node still leads runs again, after
 another barrier, so it must return only once its context ends: one that returns
 early runs again and again, and each barrier is an entry in the raft log. The
-background runners use it: the lifecycle, sync and history runners tick until
-the term ends, and the `bootstrap` runner seeds at its start and then waits for
-the term to end, see `internal/bootstrap/README.md`; nothing waits for a leader
-at start. A barrier that fails while the node still leads, one that timed out on
-a slow quorum for instance, is no leadership loss: one WARN,
+background runners use it: the lifecycle and history runners tick until the term
+ends, and the `bootstrap` runner creates the store identity, runs the upgrade
+and seeds at its start and then waits for the term to end, see
+`internal/bootstrap/README.md`; nothing waits for a leader at start. A barrier
+that fails while the node still leads, one that timed out on a slow quorum for
+instance, is no leadership loss: one WARN,
 `raft: the applied state is not ready at the start of a leadership term: waiting again`,
 a pause of a second, and another barrier, as long as the term lasts
 (`TestWhenLeaderRetriesAFailedWaitReady`). Only the caller's context, a raft
@@ -601,8 +590,8 @@ and that returns once the FSM applied every entry before it, and the node
 records the term as ready (`Store.awaitReady`); the later transactions of the
 term start without one, and those that propose nothing confirm the leadership
 with a quorum before they answer, a round trip that writes nothing (point 3). A
-heartbeat, a token check that writes nothing while the token matches and an
-upsert, so commits one entry, and the token check none
+poll's heartbeat, a token check that writes nothing while the token matches and
+an upsert, so commits one entry, and the token check none
 (`TestOneBarrierPerTerm`); a token check writes only to convert a credential,
 once, as "Enrollment secret" in `internal/config/README.md` says. That is safe
 for these reasons:
@@ -903,7 +892,7 @@ and new raft certificates to every node: no node accepts a certificate of the
 old CA any more, which alone stops that key
 (`TestRaftRefusesPeerWithoutClusterCert`). Re-issuing the removed node's
 `tls.server` certificate does not: podium checks no revocation, so the old
-certificate keeps passing the followers' check against `tls.client.ca_file`
+certificate keeps passing the followers' check against `tls.forward.ca_file`
 until it expires (see "A compromised node", which also lists what else such a
 host holds). A check of a connecting peer's host against the configured members
 would narrow this, and is not built.
@@ -946,7 +935,7 @@ see "Configuration drift" below.
 Some settings must be the same on every replica, or the nodes act otherwise
 whichever of them a request reaches: a token one signed fails on another, an
 agent one accepts another refuses, a proxy one trusts is a client on another.
-They come in five groups, by the names the logs give them:
+They come in four groups, by the names the logs give them:
 
 | Group | Settings |
 | -- | -- |
@@ -954,7 +943,6 @@ They come in five groups, by the names the logs give them:
 | `agent auth` | `agent_auth.require`, `agent_auth.enroll_secret` |
 | `proxies` | `trusted_proxies` |
 | `CORS` | `cors.*` |
-| `agent TLS` | `tls.server.client_ca_file`: whether it is set, and its certificates |
 
 `Config.ConfigDigests` holds one digest per group (`cluster.Digests`), which
 `app` computes in raft mode only from the node's configuration
@@ -984,32 +972,17 @@ that apply alike encode alike (`TestFingerprintChangesWithEachSetting`):
   defaults CORS applies to an empty list, as the sets of names their header
   lists carry: the entries joined and split on commas, trimmed, empty names
   dropped, header names in lower case, methods as written;
-- `cors.max_age` with CORS's 12 hours for zero, in the whole seconds CORS sends;
-- agent mTLS, which `tls.server.client_ca_file` turns on for the discovery
-  listeners, as a boolean, and its CA bundle as the set of DER certificates the
-  listeners' pool holds, sorted, without duplicates: `tlsconf.ServerConfig`'s
-  `ClientCAs` reads the bundle as `Build` does, every `CERTIFICATE` block
-  without headers that parses (`TestServerConfigClientCAs`). The path counts for
-  nothing, as it may differ from node to node; another CA counts.
+- `cors.max_age` with CORS's 12 hours for zero, in the whole seconds CORS sends.
 
-A raft node reads that bundle once, before it starts, and fails as `Build` fails
-on it, with the same error: a bundle that cannot be read, or holds no
-certificate, fails `New` before the raft node opens anything
-(`TestUnreadableAgentCABundleFailsTheStart`), where the memory backend fails
-later, in `Build`, as before. It then builds its discovery listeners' pool from
-the certificates it read, not from a second read of the file, so the digest it
-answers with names the very certificates its listeners check agents against,
-however the file changes meanwhile (`TestRaftNodeReadsTheAgentCABundleOnce`,
-`tlsconf.ServerConfig.BuildWithClientCAs`). Every setting of `cors` counts even
-while `allow_origins` is empty, when the others have no effect.
-`cluster.Fingerprint` is the hex SHA-256 over the five digests in order. The
-status, `GET /api/v1/cluster`, shows it as `config_fingerprint`, behind
-`cluster:get` (see "Cluster" in `internal/handler/README.md`); the group digests
-travel only from node to node, and no log line holds a digest, the fingerprint
-or a value. Whoever reads the fingerprint and knows the other settings can still
-confirm a guess of a weak secret offline, by computing the fingerprint of the
-guess, as the encoding is public: so the secrets must be strong, random values,
-not words.
+Every setting of `cors` counts even while `allow_origins` is empty, when the
+others have no effect. `cluster.Fingerprint` is the hex SHA-256 over the four
+digests in order. The status, `GET /api/v1/cluster`, shows it as
+`config_fingerprint`, behind `cluster:get` (see "Cluster" in
+`internal/handler/README.md`); the group digests travel only from node to node,
+and no log line holds a digest, the fingerprint or a value. Whoever reads the
+fingerprint and knows the other settings can still confirm a guess of a weak
+secret offline, by computing the fingerprint of the guess, as the encoding is
+public: so the secrets must be strong, random values, not words.
 
 ### The configuration request
 
@@ -1026,13 +999,14 @@ a log line. Any other first byte, and every later byte, passes through
 untouched, so raft's RPCs of every type, and the probe of a membership change,
 which reads a quiet end of stream, work as before
 (`TestRaftPortAnswersConfigRequests`, `TestOnlyTheFirstByteIsAConfigRequest`).
-The answer has a fixed format, version 1: the byte 1, then the five digests in
-the order above, 32 bytes each, 161 bytes in all (`TestConfigAnswerFormat`). The
-fetch dials the peer as the probe does, sends the byte, and reads until the peer
-closes, within 5 s for the dial, the handshake, the request and the answer; the
-node's write of its answer has the same bound. A request is the byte alone: a
-peer that sends more, which the node leaves unread, may see the connection reset
-before it reads the answer.
+The answer has a fixed format, version 2: the byte 2, then the four digests in
+the order above, 32 bytes each, 129 bytes in all (`TestConfigAnswerFormat`);
+version 1 carried a fifth digest, of the agents' CA, and a node refuses its
+answer as one of another version. The fetch dials the peer as the probe does,
+sends the byte, and reads until the peer closes, within 5 s for the dial, the
+handshake, the request and the answer; the node's write of its answer has the
+same bound. A request is the byte alone: a peer that sends more, which the node
+leaves unread, may see the connection reset before it reads the answer.
 
 A peer with a certificate of another CA, with none, over TLS 1.2 or over plain
 TCP gets no answer. With `allow_insecure_transport` the answer is as open as the
@@ -1087,12 +1061,12 @@ three whole nodes as main runs them. The memory backend digests, serves and
 checks nothing.
 
 The check covers exactly the settings above. Nothing compares the others: the
-settings of the runners that only the leader runs, `lifecycle.*`, `sync.*` and
+settings of the runners that only the leader runs, `lifecycle.*` and
 `history.*`, which change behaviour when the leadership moves; the rest of
 `tls.*`, that is each node's own `tls.server.cert_file` and `key_file`, which
-differ from node to node, and `tls.client.*`, whose drift shows as failed dials
-to agents or to the leader; and every other setting, such as the token
-lifetimes. They may differ between nodes without a line. Run every node with one
+differ from node to node, and `tls.forward.*`, whose drift shows as failed
+forwards to the leader; and every other setting, such as the token lifetimes.
+They may differ between nodes without a line. Run every node with one
 configuration.
 
 During a rolling upgrade from a version without the check to one that has it and
@@ -1130,10 +1104,9 @@ A write that reaches a node that is not the leader changes nothing and fails
 with `raft.ErrNotLeader`: a single operation, which is a transaction of one
 operation, and a transaction, which fails before its function runs.
 `raft.ErrNotLeader` is `cluster.ErrNotLeader`, which lives in the `cluster`
-package so that the transports can tell it without importing raft (`errkind`
-cannot: raft depends on it through `domain/wire` and the proxy); the errors wrap
-it, so `errors.Is` finds it. `errkind.Classify` gives it `Unavailable`, so gRPC
-answers `codes.Unavailable` and HTTP answers 503.
+package so that the transports can tell it without importing raft; the errors
+wrap it, so `errors.Is` finds it. `errkind.Classify` gives it `Unavailable`, so
+gRPC answers `codes.Unavailable` and HTTP answers 503.
 
 The other errors of hashicorp/raft that mean the cluster cannot take a write now
 are given a meaning in the same way (`clusterError`), and still are the
@@ -1195,18 +1168,16 @@ the leader, or when a read writes. The write handlers of the API answer a failed
 store with `response.StoreFailed`, or with `response.FromError`, and log a
 leadership error as a WARN: 503 with `X-Leader`, where every other error is
 answered and logged as before
-(`TestWriteHandlersAnswerLeadershipErrorsWithTheLeader`). The discovery syncs do
-the same: a sync whose token check or upsert meets a leadership error, on a
-leader that lost its leadership while it served the sync or on a deposed leader
-whose check of the leadership failed, logs a WARN and answers with the leader's
-address when one is known, over HTTP a 503 with `X-Leader`, and over gRPC an
-`Unavailable` with the `x-leader` hint and the mark of a routing answer, so that
-`UnaryLogger` logs it at WARN once, not a second ERROR
-(`TestDiscoveryAnswersLeadershipErrorsWithTheLeader`). A failover no longer
-floods ERROR lines on the agents' path. The logout still answers
-`response.Unavailable` for every error, 503 without the header. A gRPC discovery
-sync on a follower is forwarded to the leader too, see "Forwarding and trusted
-hosts" below.
+(`TestWriteHandlersAnswerLeadershipErrorsWithTheLeader`). The agent API does the
+same: a call whose token check or write meets a leadership error, on a leader
+that lost its leadership while it served the call or on a deposed leader whose
+check of the leadership failed, answers `Unavailable` with a `RetryInfo` of 2 s,
+the `x-leader` hint when the leader is known, and the mark of a routing answer,
+so that `UnaryLogger` logs it at WARN once, not an ERROR. A failover does not
+flood ERROR lines on the agents' path. The logout still answers
+`response.Unavailable` for every error, 503 without the header. An agent's
+report and log upload on a follower are forwarded to the leader too, and so is
+the heartbeat of its poll, see "Forwarding and trusted hosts" below.
 
 A read that writes is the refresh of a browser session with
 `auth.rotate_refresh` on: the `Auth` and `OptionalAuth` middleware refresh a
@@ -1283,22 +1254,24 @@ A follower sends the writes it gets to the leader, at the host of the leader's
 raft address, as written, and the port of the listener the write came in on,
 which every node is assumed to serve that listener on (`cluster.LeaderAddr`, see
 "Cluster" in `internal/config/README.md`). The HTTP listeners forward with the
-`Leader` middleware; gRPC discovery forwards a unary `DiscoverService.Sync` with
-the `UnaryLeader` interceptor's `Forwarder`, through the generated client:
+`Leader` middleware; the gRPC listener forwards an agent's `Report` and
+`UploadLogs` with the `UnaryLeader` interceptor's `Forwarder`, through the
+generated client, and the agent API sends the heartbeat of a poll with the same
+`Forwarder` (`Forwarder.Call`), then waits on the follower:
 
-- over TLS with `tls.client` when `tls.server` is set, checked for the leader's
-  raft host and presenting `tls.client`'s certificate when the leader asks for
-  one, as the HTTP forward does;
+- over TLS when `tls.server` is set, checked against `tls.forward.ca_file`, or
+  the system roots, for `tls.forward.server_name`, or the leader's raft host, as
+  the HTTP forward does, with no client certificate;
 - with the caller's own deadline, and none when the caller set none;
-- with `authorization`, unchanged, the only metadata the discovery handler
-  reads, the request ID, so that both nodes log the call under one,
-  `x-forwarded-for`, the caller's own values with its peer appended, and
-  `x-podium-forwarded`, and nothing else of the call's metadata;
+- with `authorization`, unchanged, the only metadata the agent API reads, the
+  request ID, so that both nodes log the call under one, `x-forwarded-for`, the
+  caller's own values with its peer appended, and `x-podium-forwarded`, and
+  nothing else of the call's metadata;
 - over one client connection, kept while the leader keeps its address, replaced
   when the leader moves, which closes the former leader's, and closed by its
-  `Close` (`TestForwarderKeepsOneConnectionPerLeader`; after a failover, a
-  follower's sync lands on the new leader,
-  `TestFollowerWritesLandOnTheNewLeaderAfterFailover` in `internal/app`);
+  `Close` (`TestForwarderKeepsOneConnectionPerLeader`; an agent's report and log
+  upload through a follower land on the leader,
+  `TestFollowerForwardsReportAndUploadLogs` in `internal/app`);
 - straight to the leader, as the HTTP forward goes too: neither takes a proxy
   from `HTTP_PROXY` or `HTTPS_PROXY`, which would make the proxy the peer of
   every forward, a host the leader trusts for no forwarding header, and every
@@ -1306,25 +1279,29 @@ the `UnaryLeader` interceptor's `Forwarder`, through the generated client:
   (`TestForwarderIgnoresTheProxyOfTheEnvironment`,
   `TestLeaderForwardsWithoutTheProxyOfTheEnvironment`). Without `tls.server` the
   forwards run in plaintext, logins, cookies and tokens included, which each
-  node says at start with one WARN, `raft forwarding runs plaintext`; with agent
-  mTLS and no `tls.client.cert_file` a follower's sync forward lacks the client
-  certificate the leader's discovery listeners want, which each node says with
-  one WARN too (`TestRaftNodeWarnsWhatItsForwardsLack`).
+  node says at start with one WARN, `raft forwarding runs plaintext`
+  (`TestElectedNodesWarnOfPlaintextForwarding`).
 
 The leader's answer, an error included, is the follower's
-(`TestFollowerForwardsGRPCSync`, `TestUnaryLeaderForwardsAWriteWithItsMetadata`,
-`TestForwardedCallKeepsTheCallersDeadline`). A forward the leader never answers,
+(`TestFollowerForwardsReportAndUploadLogs`,
+`TestUnaryLeaderForwardsAWriteWithItsMetadata`,
+`TestForwardedCallKeepsTheCallersDeadline`). A write the leader never answers,
 as it cannot be reached, waits up to 3 s for the follower's view of the leader
 to move, and goes to the next leader, or is served by the follower once it
-leads, a `Sync` being safe to repeat; a view that does not move leaves
-`Unavailable` `leader unreachable` with the `x-leader` hint, the gRPC address of
-the leader it tried (`TestUnaryLeaderSendsASyncAgainAfterAHandover`). A follower
-never forwards a call that carries `x-podium-forwarded`: it answers it
-`Unavailable` with the hint, so a call crosses one node at most, even when a
-stale view of the leader or nodes that serve gRPC on different ports would send
-it round (`TestUnaryLeaderAnswersWithTheLeadersGRPCAddress`). The follower that
-forwarded the call passes that answer on with its hint, the refusing node's view
-of the leader. An HTTP forward carries `X-Podium-Forwarded`, which the `Leader`
+leads, a `Report` and an `UploadLogs` being safe to repeat; a view that does not
+move leaves `Unavailable` `leader unreachable` with the `x-leader` hint, the
+gRPC address of the leader it tried
+(`TestUnaryLeaderSendsAReportAgainAfterAHandover`). Both of the follower's own
+answers, `leader unreachable` and `not the leader`, carry a `RetryInfo` of 2 s,
+which the SDK waits out before it calls again. The heartbeat of a poll waits for
+no handover: without a reachable leader the poll answers `Unavailable` with a
+`RetryInfo` of 2 s, and the agent polls again. A follower never forwards a call
+that carries `x-podium-forwarded`: it answers it `Unavailable` with the hint, so
+a call crosses one node at most, even when a stale view of the leader or nodes
+that serve gRPC on different ports would send it round
+(`TestUnaryLeaderAnswersWithTheLeadersGRPCAddress`). The follower that forwarded
+the call passes that answer on with its hint, the refusing node's view of the
+leader. An HTTP forward carries `X-Podium-Forwarded`, which the `Leader`
 middleware of a follower answers the same way, 503 with `X-Leader`
 (`TestLeaderForwardsAWriteOnce`). The forward's transport sets the mark on what
 it sends, after the reverse proxy dropped the hop-by-hop headers, so a client
@@ -1333,10 +1310,11 @@ the mark, and make one hop two. Either mark that a client sets itself only keeps
 its own request from being forwarded, and the leader serves a marked request as
 any other. Either mark counts when it is present, whatever its value.
 `UnaryLogger` logs a `not the leader` answer with the hint at WARN, as the
-access log does a 503 with `X-Leader`, and `leader unreachable`, which keeps its
-hint, at ERROR, as the access log does the 502 of an unreachable leader
+access log does a 503 with `X-Leader`, and every `Unavailable` that carries a
+`RetryInfo` at WARN too, `leader unreachable` included, where the access log
+keeps the 502 of an unreachable leader an ERROR
 (`TestUnaryLoggerLogsRoutingAnswersAtWarn`). A call that `UnaryLeader` passed on
-and that met a leadership error in its handler, such as a discovery sync on a
+and that met a leadership error in its handler, such as an agent's report on a
 leader that lost its leadership, gets the hint and the mark from the handler
 (`interceptor.HintLeader`), and is a WARN too.
 
@@ -1348,11 +1326,13 @@ The leader then counts the agent where the agent is: the client IP resolver
 trusts the hosts of the node's current raft configuration as proxies, besides
 `trusted_proxies`. Their `X-Forwarded-For`, which the `Leader` middleware's
 reverse proxy appends the caller to, and their gRPC `x-forwarded-for` count, so
-the discovery limiter keys the agent's token failures on the agent's own
-address, not on the follower's (`TestForwardedSyncKeepsClientIPForLimiter`), and
-so does the login limiter on a browser's. A host that is in neither list is its
-own client, whatever it sends (`TestUntrustedForwardedHeaderIgnored`). Trust is
-decided per request from the TCP peer, as for `trusted_proxies`:
+the agent API's limiter keys the agent's token failures on the agent's own
+address, not on the follower's, and so does the login limiter on a browser's
+(`TestMainHandlerLimitsForwardedClientsSeparately`, in `internal/app`; no test
+pins the agent API's side since the push path's went). A host that is in neither
+list is its own client, whatever it sends
+(`TestUntrustedForwardedHeaderIgnored`). Trust is decided per request from the
+TCP peer, as for `trusted_proxies`:
 
 - The configuration is read anew on every check (`Leadership.Members`, a read of
   the copy hashicorp/raft keeps apart from its main loop,
@@ -1380,9 +1360,8 @@ decided per request from the TCP peer, as for `trusted_proxies`:
   through: such a client reaches the leader from the host's address, and its own
   forwarding headers pick its client IP.
 
-On the memory backend the resolver trusts `trusted_proxies` only, and gRPC
-discovery reads no forwarding metadata: its client is the peer, as before
-(`TestMemoryGRPCDiscoveryIgnoresForwardedFor`).
+On the memory backend the resolver trusts `trusted_proxies` only, and the agent
+API reads no forwarding metadata: its client is the peer.
 
 The main listener refuses a cross-origin browser mutation before the `Leader`
 middleware runs, so a follower answers it 403 itself and the request never
@@ -1443,6 +1422,33 @@ negative value and an interval under 5 ms, the minimum of hashicorp/raft's
 anything in the data directory is opened. `TestCompactionKnobsApplied` shows the
 values reach hashicorp/raft's configuration, and that a node with small ones
 snapshots on its own and truncates its log to the trailing logs.
+
+A node also takes a snapshot once the task log records it applied since its last
+snapshot exceed `history.logs.max_bytes` (64 MiB), by their size (a record's
+line and 64 bytes, `LogRecord.Size`): `Config.LogSnapshotBytes`, which `app`
+sets from that setting. Every node counts the records of each command it
+applies, the leader included, and starts the count again as it takes or restores
+a snapshot, so each compacts its own log (`TestRaftSnapshotsAfterLogBytes`,
+`TestFollowersSnapshotAfterLogBytes`). A snapshot it cannot take logs one WARN,
+and the next records start another. The bound keeps what a restart replays of
+the logs to about `max_bytes`, as the logs service keeps that much in the state.
+
+It does not bound the disk. Each snapshot still leaves the last `trailing_logs`
+entries (10240 by default) in `raft-log.bolt`, and a log upload of up to 1 MiB
+is one entry, larger than the upload: it encodes each record again with its ID,
+its agent ID and its receipt time, beside the store meta and the IDs of the
+records the upload trims. A full upload of short lines makes an entry of 1.2 to
+1.3 times its size for an agent ID of 20 bytes, 1.3 to 1.4 for one of 40, and up
+to 2.1 for one of 128 bytes, the longest, with empty lines; long lines bring it
+near 1 (measured with uploads that trim a full run, lines of 0, 16 and 80
+bytes). So while the uploads run near the leader's ingest cap,
+`history.logs.ingest_rate` (1 MiB/s), the raft log on disk can approach 13 to 15
+GiB of entries for agent IDs of 20 to 40 bytes, and 21 GiB at worst, and two
+snapshots of the state beside it. The bound is a count of entries, not of bytes:
+the polls' heartbeats and the reports between the uploads leave fewer of those
+entries to the uploads. Size the volume of `data_dir` for it, or lower
+`history.logs.ingest_rate`, or `trailing_logs`, at the cost of a snapshot for a
+follower that falls further behind.
 
 ## Metrics
 
@@ -1531,32 +1537,36 @@ stopped follower holds, which then installs the leader's snapshot, private on
 disk, matches the others, and restores that snapshot at its next start;
 `TestRejoinAfterRestart` restarts the leader from its data directory, which
 follows, catches up and votes again. `readiness_test.go` runs the six tests of
-"One barrier per term" on three such nodes. `TestFollowerHTTPAndGRPCWritesLand`,
-`TestFollowerWritesLandOnTheNewLeaderAfterFailover` and
-`TestMembershipChangesThroughAFollower`, in `internal/app`, run whole nodes,
+"One barrier per term" on three such nodes. `TestFollowerHTTPWritesLand`,
+`TestFollowerWritesLandOnTheNewLeaderAfterFailover`,
+`TestMembershipChangesThroughAFollower`,
+`TestPollOnFollowerForwardsHeartbeatAndWaitsLocally` and
+`TestFollowerForwardsReportAndUploadLogs`, in `internal/app`, run whole nodes,
 three or four, each on a loopback IP of its own: they skip on a host that is not
 Linux, and on Linux, where 127.0.0.0/8 is loopback, fail if 127.0.0.2, 127.0.0.3
 or 127.0.0.4 cannot be bound. The second stops the leader, and writes through
-the remaining follower's HTTP API, HTTP discovery and gRPC listeners; the third
-adds and removes a member, and removes the leader in two calls, all through
-followers' HTTP API.
+the remaining follower's HTTP API; the third adds and removes a member, and
+removes the leader in two calls, all through followers' HTTP API; the last two
+send an agent's polls, reports and log uploads through a follower's gRPC
+listener.
 
 ## Performance
 
 `bench_test.go` holds three benchmarks. `BenchmarkThreeNodeHeartbeat` is the
-heartbeat that discovery runs for an enrolled agent (verify the token, read the
-agent, upsert it), on the leader's store of the cluster of "Multi-node tests":
-three nodes with mutual TLS on loopback, built by `newLoopbackCluster`, whose
-helpers take a `testing.TB` for that. The store is seeded through raft with the
-P2a fixture of `internal/storage/storagetest` at 100, 1000 and 5000 agents: one
-command, which all three nodes apply, in 0.1 s, 0.15 s and 0.25 s.
-`BenchmarkThreeNodeBarrier` is the barrier that the first transaction of a
-leader's term starts with (`awaitApplied`), on the same cluster, which every
-transaction started with before "One barrier per term". Both report the entries
-the leader's log gained per iteration, as `commits/op`, with the `barriers/op`
-and `commands/op` among them. `BenchmarkLatestConfiguration` builds a log store
-and a snapshot store without a node and reads the latest configuration from
-them, as `Admin.Configuration` does. The numbers are indicative, not a gate.
+heartbeat of an enrolled agent's poll as the leader writes it (verify the token,
+read the agent, write its heartbeat), on the leader's store of the cluster of
+"Multi-node tests": three nodes with mutual TLS on loopback, built by
+`newLoopbackCluster`, whose helpers take a `testing.TB` for that. The store is
+seeded through raft with the P2a fixture of `internal/storage/storagetest` at
+100, 1000 and 5000 agents: one command, which all three nodes apply, in 0.1 s,
+0.15 s and 0.25 s. `BenchmarkThreeNodeBarrier` is the barrier that the first
+transaction of a leader's term starts with (`awaitApplied`), on the same
+cluster, which every transaction started with before "One barrier per term".
+Both report the entries the leader's log gained per iteration, as `commits/op`,
+with the `barriers/op` and `commands/op` among them.
+`BenchmarkLatestConfiguration` builds a log store and a snapshot store without a
+node and reads the latest configuration from them, as `Admin.Configuration`
+does. The numbers are indicative, not a gate.
 
 ### Conditions
 
@@ -1611,6 +1621,10 @@ and of 2.5 ms). They are the median of the other 6, 8 and 8 runs at 100, 1000
 and 5000 agents.
 
 ### Heartbeat
+
+These numbers predate agent pull: the heartbeat was then the push path's sync,
+whose `Upsert` the poll's `Heartbeat` replaced with the same transaction, one
+read and one upsert of the agent; they were not measured again.
 
 Before, a heartbeat committed 3.000 entries at every fleet size: two barriers
 and one command, as `VerifyOrEnrollToken` and `Upsert` each start a transaction,

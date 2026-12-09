@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/storage"
@@ -186,21 +187,59 @@ func fullRollout(t *testing.T, specID, agentID string, v int, created time.Time)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.SetActualTaskID(fmt.Sprintf("task-%s-%d", specID, v))
 	r.RestoreState(
 		[]enum.SyncStatus{enum.SyncStatusFailed, enum.SyncStatusDrift}[v%2],
-		[]enum.RolloutIntent{enum.RolloutIntentUpdate, enum.RolloutIntentUninstall}[v%2],
-		4+v, 2+v, fmt.Sprintf("apply failed %d", v),
-		created.Add(time.Duration(v+1)*time.Minute), created.Add(time.Duration(v+2)*time.Minute),
+		4+v, fmt.Sprintf("apply failed %d", v),
+		created.Add(time.Duration(v+2)*time.Minute),
 	)
 	r.SetCreatedAt(created)
 	r.SetUpdatedAt(created.Add(time.Duration(v+3) * time.Minute))
+	r.SetManifest(fullManifest(specID, v))
+	r.SetRevision(uint64(20 + v))
+	r.SetCancelEpoch(uint64(1 + v))
 	return r
+}
+
+// fullManifest is the manifest a deploy of specID stores, with every field set
+// from v.
+func fullManifest(specID string, v int) *taskv1.TaskManifest {
+	interval, retries := uint64(1000*(v+1)), uint32(v+1)
+	return &taskv1.TaskManifest{
+		ApiVersion: "solti.io/v1",
+		Kind:       "Task",
+		Metadata: &taskv1.TaskManifestMeta{
+			Name:        "podium-" + specID,
+			Labels:      map[string]string{model.ManagedByLabel: model.ManagedByValue(fmt.Sprintf("%032x", v)), "tier": fmt.Sprintf("edge-%d", v)},
+			Annotations: map[string]string{"podium.solti.io/spec-id": specID},
+		},
+		Spec: &taskv1.TaskSpec{
+			Slot: "slot-" + specID,
+			Workload: &taskv1.TaskWorkload{
+				ApiVersion: "example.workloads/v1",
+				Kind:       "Job",
+				Spec: &taskv1.TaskWorkload_Extension{Extension: &taskv1.ExtensionTask{
+					Spec: &taskv1.RawExtension{Raw: []byte(fmt.Sprintf(`{"image":"registry.example.net/job","args":["--shard","%s"],"v":%d}`, specID, v))},
+				}},
+			},
+			TimeoutMs:         uint64(30000 + v),
+			Restart:           taskv1.RestartPolicy_RESTART_POLICY_ALWAYS,
+			RestartIntervalMs: &interval,
+			Backoff:           &taskv1.BackoffPolicy{Jitter: taskv1.JitterPolicy_JITTER_POLICY_FULL, FirstMs: uint64(250 + v), MaxMs: 9000, Factor: 1.5},
+			Admission:         taskv1.AdmissionPolicy_ADMISSION_POLICY_REPLACE,
+			MaxRetries:        &retries,
+			RunnerSelector: &taskv1.LabelSelector{
+				MatchLabels: map[string]string{"pool": fmt.Sprintf("gpu-%d", v)},
+				MatchExpressions: []*taskv1.SelectorRequirement{
+					{Key: "zone", Operator: taskv1.SelectorOperator_SELECTOR_OPERATOR_IN, Values: []string{"eu", "us"}},
+				},
+			},
+		},
+	}
 }
 
 // minimalRollout is the rollout of specID on agentID as its constructor builds
 // it, at desired generation 0, created at created: every other field zero or
-// the constructor's default, its push, sync and modification times zero.
+// the constructor's default, its sync and modification times zero.
 //
 // The zero UpdatedAt is a pin the spec is silent on: see the note on the
 // minimal rows in contract.go.
@@ -219,7 +258,7 @@ func minimalRollout(t *testing.T, specID, agentID string, created time.Time) *mo
 func rolloutIn(t *testing.T, specID, agentID string, status enum.SyncStatus) *model.Rollout {
 	t.Helper()
 	r := fullRollout(t, specID, agentID, 0, minute(0))
-	r.RestoreState(status, r.Intent(), r.ObservedGeneration(), r.Attempts(), r.Error(), r.LastPushedAt(), r.LastSyncedAt())
+	r.RestoreState(status, r.ObservedGeneration(), r.Error(), r.LastSyncedAt())
 	return r
 }
 
@@ -238,12 +277,11 @@ func equalRollout(t *testing.T, what string, got, want *model.Rollout) {
 	f.same("DesiredGeneration", got.DesiredGeneration(), want.DesiredGeneration())
 	f.same("ObservedGeneration", got.ObservedGeneration(), want.ObservedGeneration())
 	f.same("Status", got.Status(), want.Status())
-	f.same("Intent", got.Intent(), want.Intent())
-	f.same("ActualTaskID", got.ActualTaskID(), want.ActualTaskID())
 	f.same("Error", got.Error(), want.Error())
-	f.same("Attempts", got.Attempts(), want.Attempts())
-	f.instant("LastPushedAt", got.LastPushedAt(), want.LastPushedAt())
 	f.instant("LastSyncedAt", got.LastSyncedAt(), want.LastSyncedAt())
 	f.instant("CreatedAt", got.CreatedAt(), want.CreatedAt())
 	f.instant("UpdatedAt", got.UpdatedAt(), want.UpdatedAt())
+	f.message("Manifest", got.Manifest(), want.Manifest())
+	f.same("Revision", got.Revision(), want.Revision())
+	f.same("CancelEpoch", got.CancelEpoch(), want.CancelEpoch())
 }

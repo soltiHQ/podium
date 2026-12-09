@@ -26,8 +26,6 @@ import (
 
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/config"
-	"github.com/soltiHQ/control-plane/internal/event"
-	"github.com/soltiHQ/control-plane/internal/service/agent"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 	"github.com/soltiHQ/control-plane/internal/transport/tlsconf"
 )
@@ -207,13 +205,13 @@ func TestLeaderForwardingToALeaderNamedByHost(t *testing.T) {
 			cfg := config.Default()
 			cfg.HTTP.Addr = ":" + port
 			cfg.TLS.Server = tlsconf.ServerConfig{CertFile: followerCert, KeyFile: followerKey}
-			cfg.TLS.Client = tlsconf.ClientConfig{CAFile: ca.file}
-			clientTLS, err := cfg.TLS.Client.Build()
+			cfg.TLS.Forward = tlsconf.ForwardConfig{CAFile: ca.file}
+			forwardTLS, err := cfg.TLS.Forward.Build()
 			if err != nil {
 				t.Fatal(err)
 			}
 			w := httptest.NewRecorder()
-			mainHandlerOf(t, cfg, inmemory.New(), zerolog.Nop(), followerOf{leadership}, clientTLS).
+			mainHandlerOf(t, cfg, inmemory.New(), zerolog.Nop(), followerOf{leadership}, forwardTLS).
 				ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/users", strings.NewReader("{}")))
 			switch want := map[bool]int{true: http.StatusAccepted, false: http.StatusBadGateway}[tc.forwarded]; {
 			case w.Code != want:
@@ -225,14 +223,12 @@ func TestLeaderForwardingToALeaderNamedByHost(t *testing.T) {
 	}
 }
 
-// With tls.server set, a follower forwards a write to the leader over TLS with
-// the tls.client configuration: it verifies the leader's certificate against
-// tls.client.ca_file, for the leader's host, and presents tls.client's
-// certificate when the leader asks for one. So a write reaches a leader whose
-// certificate the cluster CA signed, while a leader with a certificate of
-// another CA, or one that wants a client certificate the follower lacks, gets
-// nothing and the follower answers 502. The main and the discovery listener
-// forward alike.
+// With tls.server set, a follower forwards a write to the leader over TLS: it
+// verifies the leader's certificate against tls.forward.ca_file, for the
+// leader's host, and presents no client certificate. So a write reaches a
+// leader whose certificate the cluster CA signed, while a leader with a
+// certificate of another CA, or one that wants a client certificate, gets
+// nothing and the follower answers 502.
 func TestLeaderForwardingTrustsClusterCA(t *testing.T) {
 	clusterCA, otherCA := newTestCA(t), newTestCA(t)
 	pool := x509.NewCertPool()
@@ -246,28 +242,16 @@ func TestLeaderForwardingTrustsClusterCA(t *testing.T) {
 		{"main", "/api/v1/users", func(c *config.Config) *string { return &c.HTTP.Addr }, func(t *testing.T, cfg config.Config, forwardTLS *tls.Config) http.Handler {
 			return mainHandlerOf(t, cfg, inmemory.New(), zerolog.Nop(), follower{leader: "127.0.0.1:7000"}, forwardTLS)
 		}},
-		{"discovery", "/api/v1/discovery/sync", func(c *config.Config) *string { return &c.HTTPDiscovery.Addr }, func(t *testing.T, cfg config.Config, forwardTLS *tls.Config) http.Handler {
-			hub := event.NewHub(zerolog.Nop())
-			t.Cleanup(hub.Close)
-			h, srv, err := buildDiscoveryListeners(zerolog.Nop(), agent.New(inmemory.New(), zerolog.Nop()), testCatalog(), hub, follower{leader: "127.0.0.1:7000"}, cfg, nil, nil, forwardTLS, nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(srv.Stop)
-			return h
-		}},
 	} {
 		for _, tc := range []struct {
 			name        string
 			leaderCA    *testCA // signs the leader's certificate
 			wantsClient bool    // the leader wants a client certificate of the cluster CA
-			clientCert  bool    // tls.client has one
 			forwarded   bool
 		}{
-			{"leader certificate of the cluster CA", clusterCA, false, true, true},
-			{"leader certificate of another CA", otherCA, false, true, false},
-			{"leader that wants a client certificate", clusterCA, true, true, true},
-			{"leader that wants a client certificate the follower lacks", clusterCA, true, false, false},
+			{"leader certificate of the cluster CA", clusterCA, false, true},
+			{"leader certificate of another CA", otherCA, false, false},
+			{"leader that wants a client certificate", clusterCA, true, false},
 		} {
 			t.Run(listener.name+"/"+tc.name, func(t *testing.T) {
 				leaderCert, leaderKey := tc.leaderCA.issue(t, "127.0.0.1")
@@ -297,16 +281,13 @@ func TestLeaderForwardingTrustsClusterCA(t *testing.T) {
 				cfg := config.Default()
 				*listener.addr(&cfg) = ":" + port
 				cfg.TLS.Server = tlsconf.ServerConfig{CertFile: followerCert, KeyFile: followerKey}
-				cfg.TLS.Client = tlsconf.ClientConfig{CAFile: clusterCA.file}
-				if tc.clientCert {
-					cfg.TLS.Client.CertFile, cfg.TLS.Client.KeyFile = followerCert, followerKey
-				}
-				clientTLS, err := cfg.TLS.Client.Build()
+				cfg.TLS.Forward = tlsconf.ForwardConfig{CAFile: clusterCA.file}
+				forwardTLS, err := cfg.TLS.Forward.Build()
 				if err != nil {
 					t.Fatal(err)
 				}
 				w := httptest.NewRecorder()
-				listener.build(t, cfg, clientTLS).ServeHTTP(w, httptest.NewRequest(http.MethodPost, listener.path, strings.NewReader("{}")))
+				listener.build(t, cfg, forwardTLS).ServeHTTP(w, httptest.NewRequest(http.MethodPost, listener.path, strings.NewReader("{}")))
 
 				if !tc.forwarded {
 					if w.Code != http.StatusBadGateway {
@@ -331,16 +312,15 @@ func TestLeaderForwardingTrustsClusterCA(t *testing.T) {
 }
 
 // With tls.forward a follower checks the leader's certificate against
-// tls.forward.ca_file, in place of tls.client.ca_file, which verifies the
-// agents, and for tls.forward.server_name, in place of the leader's host. So one
-// certificate that names the Service, which every replica serves with, reaches
-// a leader at a pod IP, while the follower answers 502 to a write for a leader
-// whose certificate names another host, for a leader checked for its IP, which
-// such a certificate does not name, and for a leader whose CA only tls.forward
-// holds when tls.forward has no CA. The main and the discovery listener forward
-// alike.
+// tls.forward.ca_file, in place of the system roots, and for
+// tls.forward.server_name, in place of the leader's host. So one certificate
+// that names the Service, which every replica serves with, reaches a leader at
+// a pod IP, while the follower answers 502 to a write for a leader whose
+// certificate names another host, for a leader checked for its IP, which such a
+// certificate does not name, and for a leader whose CA only tls.forward holds
+// when tls.forward has no CA.
 func TestLeaderForwardingChecksTLSForward(t *testing.T) {
-	clusterCA, agentsCA := newTestCA(t), newTestCA(t)
+	clusterCA := newTestCA(t)
 	followerCert, followerKey := clusterCA.issue(t, "podium.test")
 	for _, listener := range []struct {
 		name, path string
@@ -349,16 +329,6 @@ func TestLeaderForwardingChecksTLSForward(t *testing.T) {
 	}{
 		{"main", "/api/v1/users", func(c *config.Config) *string { return &c.HTTP.Addr }, func(t *testing.T, cfg config.Config, forwardTLS *tls.Config) http.Handler {
 			return mainHandlerOf(t, cfg, inmemory.New(), zerolog.Nop(), follower{leader: "127.0.0.1:7000"}, forwardTLS)
-		}},
-		{"discovery", "/api/v1/discovery/sync", func(c *config.Config) *string { return &c.HTTPDiscovery.Addr }, func(t *testing.T, cfg config.Config, forwardTLS *tls.Config) http.Handler {
-			hub := event.NewHub(zerolog.Nop())
-			t.Cleanup(hub.Close)
-			h, srv, err := buildDiscoveryListeners(zerolog.Nop(), agent.New(inmemory.New(), zerolog.Nop()), testCatalog(), hub, follower{leader: "127.0.0.1:7000"}, cfg, nil, nil, forwardTLS, nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(srv.Stop)
-			return h
 		}},
 	} {
 		for _, tc := range []struct {
@@ -396,9 +366,8 @@ func TestLeaderForwardingChecksTLSForward(t *testing.T) {
 				cfg := config.Default()
 				*listener.addr(&cfg) = ":" + port
 				cfg.TLS.Server = tlsconf.ServerConfig{CertFile: followerCert, KeyFile: followerKey}
-				cfg.TLS.Client = tlsconf.ClientConfig{CAFile: agentsCA.file}
 				cfg.TLS.Forward = tc.forward
-				_, forwardTLS, err := outboundTLS(cfg)
+				forwardTLS, err := cfg.TLS.Forward.Build()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -442,7 +411,7 @@ func TestMainListenerLogsAWriteItCannotForward(t *testing.T) {
 	cfg.HTTP.Addr = ":" + port
 	cfg.TLS.Server = tlsconf.ServerConfig{CertFile: followerCert, KeyFile: followerKey}
 	cfg.TLS.Forward = tlsconf.ForwardConfig{CAFile: clusterCA.file}
-	_, forwardTLS, err := outboundTLS(cfg)
+	forwardTLS, err := cfg.TLS.Forward.Build()
 	if err != nil {
 		t.Fatal(err)
 	}

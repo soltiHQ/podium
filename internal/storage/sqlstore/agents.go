@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/soltiHQ/control-plane/domain/model"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/snapshot"
 )
@@ -17,7 +18,8 @@ var (
 	upsertAgent = upsertSQL("podium_agents", "created_at", "status", "stale_at", "body")
 )
 
-// UpsertAgent creates or replaces an agent.
+// UpsertAgent creates or replaces an agent, and notifies its revision key,
+// changefeed.RevKey.
 func (w *writer) UpsertAgent(ctx context.Context, a *model.Agent) error {
 	if err := storage.ValidateEntity(a); err != nil {
 		return err
@@ -38,8 +40,10 @@ func (w *writer) UpsertAgent(ctx context.Context, a *model.Agent) error {
 	if err != nil {
 		return err
 	}
-	_, err = w.exec(ctx, upsertAgent, id, created, int16(a.Status()), stale, body)
-	return err
+	if _, err := w.exec(ctx, upsertAgent, id, created, int16(a.Status()), stale, body); err != nil {
+		return err
+	}
+	return w.notifyChange(ctx, changefeed.RevKey(a.ID()))
 }
 
 // GetAgent returns the agent with the ID.

@@ -27,7 +27,7 @@ func CapabilitiesToProto(runners []model.RunnerCapability) *agentv1.AgentCapabil
 	return out
 }
 
-// CapabilitiesFromProto decodes discovery and persisted runner snapshots.
+// CapabilitiesFromProto decodes the runner snapshots of polls and of the store.
 func CapabilitiesFromProto(in *agentv1.AgentCapabilities) []model.RunnerCapability {
 	out := make([]model.RunnerCapability, 0, len(in.GetRunners()))
 	for _, runner := range in.GetRunners() {

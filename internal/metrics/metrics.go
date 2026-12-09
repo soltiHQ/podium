@@ -11,40 +11,42 @@ import (
 	"github.com/soltiHQ/control-plane/internal/buildinfo"
 )
 
-// The values of the transport label of podium_discovery_syncs_total.
+// The values of the rpc label of podium_agent_requests_total: the call of the
+// agent service an agent made.
 const (
-	TransportHTTP = "http"
-	TransportGRPC = "grpc"
+	RPCPoll       = "poll"
+	RPCReport     = "report"
+	RPCUploadLogs = "upload_logs"
 )
 
-// The values of the outcome label of podium_discovery_syncs_total: how a sync
-// ended. A request that is not a sync, such as a GET of the sync path, has none.
+// The values of the outcome label of podium_agent_requests_total: how an agent's
+// call ended, on the node that decided it.
 const (
-	// SyncOK is a sync of an agent that podium knew.
-	SyncOK = "ok"
-	// SyncEnrolled is a sync that added a new agent.
-	SyncEnrolled = "enrolled"
-	// SyncUnauthenticated is a missing or wrong token.
-	SyncUnauthenticated = "unauthenticated"
-	// SyncRefused is a first contact whose token the enrollment secret does not derive.
-	SyncRefused = "refused"
-	// SyncInvalid is a payload that fails validation, the capability caps and the
-	// token length included, or a body that cannot be read or parsed.
-	SyncInvalid = "invalid"
-	// SyncRateLimited is a sync that the sync bucket of its agent, or the limit on
-	// token failures, refused.
-	SyncRateLimited = "rate_limited"
-	// SyncUnavailable is a sync that this node could not serve: it does not lead,
-	// no leader is known, the leader is unreachable, or the store failed.
-	SyncUnavailable = "unavailable"
+	// AgentOK is a call of an agent that podium knew, served.
+	AgentOK = "ok"
+	// AgentEnrolled is a poll that added a new agent.
+	AgentEnrolled = "enrolled"
+	// AgentUnauthenticated is a missing or wrong token.
+	AgentUnauthenticated = "unauthenticated"
+	// AgentRefused is a first contact whose token the enrollment secret does not derive.
+	AgentRefused = "refused"
+	// AgentInvalid is a request that fails validation, the size caps and the token
+	// length included.
+	AgentInvalid = "invalid"
+	// AgentRateLimited is a call that the budget of its agent, the limit on token
+	// failures, or the leader's log ingest rate refused.
+	AgentRateLimited = "rate_limited"
+	// AgentUnavailable is a call that this node could not serve: it does not lead,
+	// no leader is known or reachable, the store failed or was not ready, or the
+	// agent of a report or a log upload has no row.
+	AgentUnavailable = "unavailable"
 )
 
 // The values of the server label of podium_forwarded_writes_total: the listener
 // a forwarded write came in on.
 const (
-	ServerUI        = "ui"
-	ServerDiscovery = "discovery"
-	ServerGRPC      = "grpc"
+	ServerUI   = "ui"
+	ServerGRPC = "grpc"
 )
 
 // The values of the outcome label of podium_logins_total.
@@ -54,39 +56,23 @@ const (
 	LoginLimited = "limited"
 )
 
-// The values of the outcome label of podium_sync_turns_total: how an agent's turn
-// of the sync runner ended.
-const (
-	// TurnAnswered is a turn in which the agent answered a call.
-	TurnAnswered = "answered"
-	// TurnUnanswered is a turn in which a call got no answer.
-	TurnUnanswered = "unanswered"
-	// TurnLocal is a turn that needed no call to the agent.
-	TurnLocal = "local"
-)
-
 // commitBuckets are the buckets of podium_store_commit_duration_seconds, from
 // 0.5 ms to 1 s: a commit syncs a disk, or a quorum.
 var commitBuckets = []float64{.0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1}
-
-// turnBuckets are the buckets of podium_sync_turn_duration_seconds: a turn makes
-// calls to an agent, each within the push timeout.
-var turnBuckets = []float64{.01, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60}
 
 // Metrics is the registry of podium and the instruments that record into it.
 type Metrics struct {
 	reg *prometheus.Registry
 
-	httpRequests *prometheus.CounterVec
-	httpDuration *prometheus.HistogramVec
-	grpcRequests *prometheus.CounterVec
-	grpcDuration *prometheus.HistogramVec
-	syncs        *prometheus.CounterVec
-	logins       *prometheus.CounterVec
-	turns        *prometheus.CounterVec
-	turnDuration prometheus.Histogram
-	storeCommit  *prometheus.HistogramVec
-	forwarded    *prometheus.CounterVec
+	httpRequests  *prometheus.CounterVec
+	httpDuration  *prometheus.HistogramVec
+	grpcRequests  *prometheus.CounterVec
+	grpcDuration  *prometheus.HistogramVec
+	agentRequests *prometheus.CounterVec
+	agentLogBytes prometheus.Counter
+	logins        *prometheus.CounterVec
+	storeCommit   *prometheus.HistogramVec
+	forwarded     *prometheus.CounterVec
 	// renewals and losses are the database mode's, registered by Database.
 	renewals, losses prometheus.Counter
 }
@@ -98,7 +84,7 @@ func New(info buildinfo.Info) *Metrics {
 		reg: prometheus.NewRegistry(),
 		httpRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "podium_http_requests_total",
-			Help: "HTTP requests by listener (ui or discovery), matched mux route (other when none), method and status code.",
+			Help: "HTTP requests by listener (ui), matched mux route (other when none), method and status code.",
 		}, []string{"server", "route", "method", "code"}),
 		httpDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "podium_http_request_duration_seconds",
@@ -114,23 +100,18 @@ func New(info buildinfo.Info) *Metrics {
 			Help:    "Unary gRPC call duration by full method; streams are not timed.",
 			Buckets: prometheus.DefBuckets,
 		}, []string{"method"}),
-		syncs: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "podium_discovery_syncs_total",
-			Help: "Agent discovery syncs this node handled, by transport and outcome.",
-		}, []string{"transport", "outcome"}),
+		agentRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "podium_agent_requests_total",
+			Help: "Calls of the agent service whose outcome this node decided, by call (poll, report or upload_logs) and outcome.",
+		}, []string{"rpc", "outcome"}),
+		agentLogBytes: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "podium_agent_log_bytes_total",
+			Help: "Bytes of task log records this node took in from agents and stored, a record's line and 64 each, records sent again included.",
+		}),
 		logins: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "podium_logins_total",
 			Help: "UI login attempts by outcome.",
 		}, []string{"outcome"}),
-		turns: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "podium_sync_turns_total",
-			Help: "Agent turns of the rollout sync runner, on the leader, by outcome.",
-		}, []string{"outcome"}),
-		turnDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
-			Name:    "podium_sync_turn_duration_seconds",
-			Help:    "Duration of an agent turn of the rollout sync runner, on the leader.",
-			Buckets: turnBuckets,
-		}),
 		storeCommit: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "podium_store_commit_duration_seconds",
 			Help:    "Duration of a store commit by backend: the raft apply on the leader.",
@@ -138,7 +119,7 @@ func New(info buildinfo.Info) *Metrics {
 		}, []string{"backend"}),
 		forwarded: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "podium_forwarded_writes_total",
-			Help: "Writes this node sent to the leader, by the listener they came in on (ui, discovery or grpc), whatever the leader answered, a leader it could not reach included.",
+			Help: "Writes this node sent to the leader, by the listener they came in on (ui or grpc), whatever the leader answered, a leader it could not reach included.",
 		}, []string{"server"}),
 		renewals: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "podium_database_lease_renewals_total",
@@ -164,22 +145,23 @@ func New(info buildinfo.Info) *Metrics {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		build,
 		m.httpRequests, m.httpDuration, m.grpcRequests, m.grpcDuration,
-		m.syncs, m.logins, m.turns, m.turnDuration, m.storeCommit, m.forwarded,
+		m.agentRequests, m.agentLogBytes, m.logins, m.storeCommit, m.forwarded,
 	)
 	// The series that are known in advance exist from the start, at zero, so that
-	// a rate over them has a first sample and an alert can name them.
-	for _, transport := range []string{TransportHTTP, TransportGRPC} {
-		for _, outcome := range []string{SyncOK, SyncEnrolled, SyncUnauthenticated, SyncRefused, SyncInvalid, SyncRateLimited, SyncUnavailable} {
-			m.syncs.WithLabelValues(transport, outcome)
+	// a rate over them has a first sample and an alert can name them. Only a poll
+	// enrolls.
+	for _, rpc := range []string{RPCPoll, RPCReport, RPCUploadLogs} {
+		for _, outcome := range []string{AgentOK, AgentEnrolled, AgentUnauthenticated, AgentRefused, AgentInvalid, AgentRateLimited, AgentUnavailable} {
+			if outcome == AgentEnrolled && rpc != RPCPoll {
+				continue
+			}
+			m.agentRequests.WithLabelValues(rpc, outcome)
 		}
 	}
 	for _, outcome := range []string{LoginOK, LoginFailed, LoginLimited} {
 		m.logins.WithLabelValues(outcome)
 	}
-	for _, outcome := range []string{TurnAnswered, TurnUnanswered, TurnLocal} {
-		m.turns.WithLabelValues(outcome)
-	}
-	for _, server := range []string{ServerUI, ServerDiscovery, ServerGRPC} {
+	for _, server := range []string{ServerUI, ServerGRPC} {
 		m.forwarded.WithLabelValues(server)
 	}
 	return m
@@ -201,12 +183,20 @@ func (m *Metrics) Register(c prometheus.Collector) {
 	m.reg.MustRegister(c)
 }
 
-// Sync counts a discovery sync of transport that ended with outcome.
-func (m *Metrics) Sync(transport, outcome string) {
+// AgentRequest counts a call rpc of an agent that ended with outcome.
+func (m *Metrics) AgentRequest(rpc, outcome string) {
 	if m == nil {
 		return
 	}
-	m.syncs.WithLabelValues(transport, outcome).Inc()
+	m.agentRequests.WithLabelValues(rpc, outcome).Inc()
+}
+
+// AgentLogBytes counts n bytes of task log records taken in from agents.
+func (m *Metrics) AgentLogBytes(n int64) {
+	if m == nil || n <= 0 {
+		return
+	}
+	m.agentLogBytes.Add(float64(n))
 }
 
 // Login counts a login attempt that ended with outcome.
@@ -215,16 +205,6 @@ func (m *Metrics) Login(outcome string) {
 		return
 	}
 	m.logins.WithLabelValues(outcome).Inc()
-}
-
-// SyncTurn counts an agent turn of the sync runner that ended with outcome, and
-// records its duration d.
-func (m *Metrics) SyncTurn(outcome string, d time.Duration) {
-	if m == nil {
-		return
-	}
-	m.turns.WithLabelValues(outcome).Inc()
-	m.turnDuration.Observe(d.Seconds())
 }
 
 // StoreCommit returns what records the duration of a commit of backend, "raft".
@@ -254,7 +234,7 @@ func (m *Metrics) StoreFailed(failed func() bool) {
 }
 
 // Forwarded counts a write that this node sent to the leader, which came in on
-// the listener server, ServerUI, ServerDiscovery or ServerGRPC.
+// the listener server, ServerUI or ServerGRPC.
 func (m *Metrics) Forwarded(server string) {
 	if m == nil {
 		return

@@ -22,7 +22,6 @@ import (
 	"github.com/soltiHQ/control-plane/internal/bootstrap"
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/config"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	"github.com/soltiHQ/control-plane/internal/server/runner/lifecycle"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"golang.org/x/crypto/bcrypt"
@@ -88,7 +87,7 @@ func clusterNodesOf(t *testing.T, raft []cluster.Config) []*clusterNode {
 			t.Fatal(err)
 		}
 		listen := net.JoinHostPort(host, "0")
-		cfg.HTTP.Addr, cfg.HTTPDiscovery.Addr, cfg.GRPC.Addr, cfg.Ops.Addr = listen, listen, listen, listen
+		cfg.HTTP.Addr, cfg.GRPC.Addr, cfg.Ops.Addr = listen, listen, listen
 		nodes = append(nodes, &clusterNode{id: r.Raft.NodeID, cfg: cfg, logs: &syncBuffer{}})
 	}
 	return nodes
@@ -396,8 +395,9 @@ func TestLateQuorumStillSeedsOnce(t *testing.T) {
 
 // Once the administrator is seeded, another node runs bootstrap and changes
 // nothing: one administrator, the same stored password, no password generated,
-// and no password file on another node but one whose seed failed after writing
-// it. The file to trust stays in its data directory.
+// no password file on another node but one whose seed failed after writing it,
+// and the store meta the first leader created. The file to trust stays in its
+// data directory.
 func TestSeedingIsIdempotentAcrossLeaders(t *testing.T) {
 	nodes := clusterNodes(t, "n1", "n2", "n3")
 	for _, n := range nodes {
@@ -408,6 +408,18 @@ func TestSeedingIsIdempotentAcrossLeaders(t *testing.T) {
 	if !ok {
 		t.Fatalf("the password file of %s went away", seed.node.id)
 	}
+	var storeID string
+	waitFor(t, 10*time.Second, "one store meta on every node", func() bool {
+		storeID = ""
+		for _, n := range nodes {
+			m, err := n.app.store.GetStoreMeta(context.Background())
+			if err != nil || (storeID != "" && m.ID() != storeID) {
+				return false
+			}
+			storeID = m.ID()
+		}
+		return true
+	})
 	var others []*clusterNode
 	for _, n := range nodes {
 		if n != seed.node {
@@ -447,6 +459,9 @@ func TestSeedingIsIdempotentAcrossLeaders(t *testing.T) {
 		if lines := n.logged(t, map[string]any{"message": passwordGenerated}); len(lines) != 0 {
 			t.Fatalf("%s generated a password", n.id)
 		}
+		if m, err := n.app.store.GetStoreMeta(context.Background()); err != nil || m.ID() != storeID {
+			t.Fatalf("%s holds store meta %v, %v after bootstrap ran on %s, want the first leader's, %s", n.id, m, err, next.id, storeID)
+		}
 	}
 	if got, ok := seed.node.passwordFile(t); !ok || got != password {
 		t.Fatalf("the password file of %s changed or went away", seed.node.id)
@@ -456,7 +471,7 @@ func TestSeedingIsIdempotentAcrossLeaders(t *testing.T) {
 // A replica that takes leadership counts an agent's silence from the start of
 // its own term, not from its process start. Every node runs the lifecycle
 // runner, built by lifecycle.New as New builds it, from the same start. The
-// agent last synced an hour ago, and delete_after is short. The first leader
+// agent last polled an hour ago, and delete_after is short. The first leader
 // counts the silence from its own term, and stops halfway to deleting the
 // agent. The next term starts after that stop, so a leader that counts from
 // its term keeps the agent for a full delete_after after it, where one that
@@ -474,12 +489,11 @@ func TestNewLeaderGivesAgentsAGrace(t *testing.T) {
 	leader, followers := readyLeader(t, nodes)
 
 	ctx := context.Background()
-	agent, err := model.NewAgentFrom(model.AgentParams{ID: "agent-silent", Endpoint: "http://127.0.0.1:1", EndpointType: 2, APIVersion: 1})
+	agent, err := model.NewAgentFrom(model.AgentParams{ID: "agent-silent"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	lastSeen := time.Now().Add(-time.Hour)
-	agent.SetHeartbeatInterval(heartbeat)
 	agent.SetLastSeenAt(lastSeen)
 	agent.SetStaleAt(lastSeen.Add(heartbeat))
 	agent.SetStatus(enum.AgentStatusActive)
@@ -494,12 +508,10 @@ func TestNewLeaderGivesAgentsAGrace(t *testing.T) {
 		waitFor(t, 5*time.Second, n.id+" holds the agent", func() bool { return stored(n) })
 	}
 
-	cfg := lifecycle.Config{TickInterval: 20 * time.Millisecond, DeleteAfter: deleteAfter}
+	cfg := lifecycle.Config{TickInterval: 20 * time.Millisecond, DefaultHeartbeat: heartbeat, DeleteAfter: deleteAfter}
 	runners := map[*raftNode]*lifecycle.Runner{}
 	for _, n := range nodes {
-		pool := proxy.NewPool(nil, false)
-		t.Cleanup(func() { _ = pool.Close() })
-		r, err := lifecycle.New(cfg, zerolog.Nop(), n.store, pool, n.hub, n.leadership)
+		r, err := lifecycle.New(cfg, zerolog.Nop(), n.store, n.hub, n.leadership)
 		if err != nil {
 			t.Fatal(err)
 		}

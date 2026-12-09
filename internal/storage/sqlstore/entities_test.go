@@ -29,7 +29,7 @@ var testTime = time.Date(2026, 10, 1, 12, 0, 0, 123456789, time.FixedZone("test"
 
 func testAgent(t *testing.T, id string, created time.Time) *model.Agent {
 	t.Helper()
-	a, err := model.NewAgent(id, "edge "+id, "https://"+id+".example.net")
+	a, err := model.NewAgent(id, "edge "+id)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,8 +10,11 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
+	"github.com/soltiHQ/control-plane/domain/wire"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 )
@@ -19,9 +22,32 @@ import (
 func mkService(t *testing.T) (*Service, *inmemory.Store) {
 	t.Helper()
 	store := inmemory.New()
+	if _, err := storage.EnsureStoreMeta(context.Background(), store, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	log := zerolog.New(io.Discard)
 	seedTestSchema(t, store)
 	return New(store, log), store
+}
+
+// revisions returns the store meta's revision and the revision of each agent
+// of ids.
+func revisions(t *testing.T, store *inmemory.Store, ids ...string) (uint64, map[string]uint64) {
+	t.Helper()
+	ctx := context.Background()
+	meta, err := store.GetStoreMeta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents := make(map[string]uint64, len(ids))
+	for _, id := range ids {
+		a, err := store.GetAgent(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		agents[id] = a.Revision()
+	}
+	return meta.Revision(), agents
 }
 
 func mkSpec(t *testing.T, svc *Service, store *inmemory.Store, id string, targets []string) *model.Spec {
@@ -36,10 +62,7 @@ func mkSpec(t *testing.T, svc *Service, store *inmemory.Store, id string, target
 		t.Fatalf("UpsertSpec: %v", err)
 	}
 	for _, agentID := range targets {
-		ag, err := model.NewAgentFrom(model.AgentParams{
-			ID: agentID, Name: "a-" + agentID, Endpoint: "http://" + agentID,
-			EndpointType: 2, APIVersion: 1,
-		})
+		ag, err := model.NewAgentFrom(model.AgentParams{ID: agentID, Name: "a-" + agentID})
 		if err != nil {
 			t.Fatalf("NewAgentFrom: %v", err)
 		}
@@ -95,15 +118,15 @@ func TestDeployFreshTargetsInstall(t *testing.T) {
 		t.Fatalf("expected 2 rollouts, got %d", len(rs))
 	}
 	for _, r := range rs {
-		if r.Intent() != enum.RolloutIntentInstall {
-			t.Errorf("agent %s: intent=%s, want install", r.AgentID(), r.Intent())
-		}
-		if r.Status() != enum.SyncStatusPending {
-			t.Errorf("agent %s: status=%s, want pending", r.AgentID(), r.Status())
+		if r.Status() != enum.SyncStatusPending || r.DesiredGeneration() != 1 {
+			t.Errorf("agent %s: status=%s gen %d, want pending gen 1", r.AgentID(), r.Status(), r.DesiredGeneration())
 		}
 	}
 }
 
+// Deploy leaves a rollout synced at the spec generation with its manifest, and
+// gives its agent no revision; a rollout still pending is deployed again, with a
+// new revision of its agent.
 func TestDeploySkipsAlreadySyncedAtSameGeneration(t *testing.T) {
 	svc, store := mkService(t)
 	mkSpec(t, svc, store, "sp-1", []string{"agent-a", "agent-b"})
@@ -111,61 +134,140 @@ func TestDeploySkipsAlreadySyncedAtSameGeneration(t *testing.T) {
 	_ = svc.Deploy(context.Background(), "sp-1", nil)
 
 	rA, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-a"))
-	rA.SetActualTaskID("sub-slot-1")
 	rA.MarkSynced(1)
 	_ = store.UpsertRollout(context.Background(), rA)
+	synced, _ := store.GetRollout(context.Background(), rA.ID())
+	metaBefore, before := revisions(t, store, "agent-a", "agent-b")
 
 	if err := svc.Deploy(context.Background(), "sp-1", nil); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
 	rA2, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-a"))
-	if rA2.Intent() != enum.RolloutIntentNoop {
-		t.Errorf("synced agent-a intent: got %s, want noop", rA2.Intent())
-	}
-	if rA2.Status() != enum.SyncStatusSynced {
-		t.Errorf("synced agent-a status: got %s, want synced", rA2.Status())
+	if rA2.Status() != enum.SyncStatusSynced || !rA2.UpdatedAt().Equal(synced.UpdatedAt()) {
+		t.Errorf("synced agent-a: status %s, rewritten %v, want synced and untouched", rA2.Status(), !rA2.UpdatedAt().Equal(synced.UpdatedAt()))
 	}
 
 	rB, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-b"))
-	if rB.Intent() != enum.RolloutIntentInstall {
-		t.Errorf("never-synced agent-b intent: got %s, want install", rB.Intent())
+	if rB.Status() != enum.SyncStatusPending {
+		t.Errorf("never-synced agent-b status: got %s, want pending", rB.Status())
+	}
+	metaAfter, after := revisions(t, store, "agent-a", "agent-b")
+	if metaAfter != metaBefore+1 || after["agent-a"] != before["agent-a"] || after["agent-b"] <= before["agent-b"] || rB.Revision() != after["agent-b"] {
+		t.Errorf("revisions: store %d → %d, agent-a %d → %d, agent-b %d → %d, agent-b's rollout %d; want one new revision, agent-b's, in its rollout",
+			metaBefore, metaAfter, before["agent-a"], after["agent-a"], before["agent-b"], after["agent-b"], rB.Revision())
 	}
 }
 
+// Deploy deploys a failed rollout of the spec generation again: pending, with a
+// new revision of its agent, which the rollout records, so that the agent
+// applies it again.
+func TestDeployRetriesFailedRollout(t *testing.T) {
+	svc, store := mkService(t)
+	ctx := context.Background()
+	mkSpec(t, svc, store, "sp-1", []string{"agent-a"})
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := store.GetRollout(ctx, model.RolloutID("sp-1", "agent-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.MarkFailed("the agent refused the manifest")
+	if err := store.UpsertRollout(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	metaBefore, before := revisions(t, store, "agent-a")
+
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+
+	r, err = store.GetRollout(ctx, model.RolloutID("sp-1", "agent-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Status() != enum.SyncStatusPending || r.Error() != "" || r.DesiredGeneration() != 1 {
+		t.Fatalf("the failed rollout is %s at generation %d with error %q, want pending at 1 without an error", r.Status(), r.DesiredGeneration(), r.Error())
+	}
+	metaAfter, after := revisions(t, store, "agent-a")
+	if metaAfter != metaBefore+1 || after["agent-a"] <= before["agent-a"] || r.Revision() != after["agent-a"] {
+		t.Fatalf("revisions: store %d → %d, agent %d → %d, rollout %d; want a new revision of the agent in the rollout",
+			metaBefore, metaAfter, before["agent-a"], after["agent-a"], r.Revision())
+	}
+}
+
+// A deploy of an edit of what the spec runs replaces the manifest of a rollout
+// synced at the earlier generation with the edited spec's, and records the
+// agent's new revision in the rollout, which is pending at the new generation
+// until the agent applies it.
 func TestDeployQueuesUpdateForStaleRollout(t *testing.T) {
 	svc, store := mkService(t)
+	ctx := context.Background()
 	ts := mkSpec(t, svc, store, "sp-1", []string{"agent-a"})
 
-	_ = svc.Deploy(context.Background(), "sp-1", nil)
-	rA, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-a"))
-	rA.SetActualTaskID("sub-slot-1")
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	rA, err := store.GetRollout(ctx, model.RolloutID("sp-1", "agent-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := rA.Manifest()
 	rA.MarkSynced(1)
-	_ = store.UpsertRollout(context.Background(), rA)
+	if err := store.UpsertRollout(ctx, rA); err != nil {
+		t.Fatal(err)
+	}
 
 	ts.SetTimeoutMs(60_000)
-	if _, err := svc.Upsert(context.Background(), ts, 0); err != nil {
+	if _, err := svc.Upsert(ctx, ts, 0); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-
-	_ = svc.Deploy(context.Background(), "sp-1", nil)
-
-	rA2, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-a"))
-	if rA2.Intent() != enum.RolloutIntentUpdate {
-		t.Errorf("intent: got %s, want update", rA2.Intent())
+	edited, err := store.GetSpec(ctx, "sp-1")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if rA2.ActualTaskID() != "sub-slot-1" {
-		t.Errorf("actualTaskID must survive Update queuing, got %q", rA2.ActualTaskID())
+	_, before := revisions(t, store, "agent-a")
+
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatalf("Deploy of the edit: %v", err)
+	}
+
+	rA2, err := store.GetRollout(ctx, model.RolloutID("sp-1", "agent-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rA2.Status() != enum.SyncStatusPending || rA2.DesiredGeneration() != 2 || rA2.ObservedGeneration() != 1 {
+		t.Errorf("stale rollout: status %s desired %d observed %d, want pending at 2, observed 1",
+			rA2.Status(), rA2.DesiredGeneration(), rA2.ObservedGeneration())
+	}
+	meta, err := store.GetStoreMeta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := wire.SpecManifest(edited, meta.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(rA2.Manifest(), want) {
+		t.Errorf("rollout manifest %v, want the edited spec's %v", rA2.Manifest(), want)
+	}
+	if proto.Equal(want, first) {
+		t.Fatalf("the edited spec's manifest is the first deploy's: the edit changed nothing the test can see")
+	}
+	_, after := revisions(t, store, "agent-a")
+	if after["agent-a"] <= before["agent-a"] || rA2.Revision() != after["agent-a"] {
+		t.Errorf("revisions: agent %d → %d, rollout %d; want a new revision of the agent recorded in the rollout",
+			before["agent-a"], after["agent-a"], rA2.Revision())
 	}
 }
 
-func TestDeployQueuesUninstallForRemovedTarget(t *testing.T) {
+func TestDeployDeletesRolloutOfRemovedTarget(t *testing.T) {
 	svc, store := mkService(t)
 	ts := mkSpec(t, svc, store, "sp-1", []string{"agent-a", "agent-b"})
 
 	_ = svc.Deploy(context.Background(), "sp-1", nil)
 	for _, ag := range []string{"agent-a", "agent-b"} {
 		r, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", ag))
-		r.SetActualTaskID("sub-" + ag)
 		r.MarkSynced(1)
 		_ = store.UpsertRollout(context.Background(), r)
 	}
@@ -174,13 +276,161 @@ func TestDeployQueuesUninstallForRemovedTarget(t *testing.T) {
 	_, _ = svc.Upsert(context.Background(), ts, 0)
 	_ = svc.Deploy(context.Background(), "sp-1", nil)
 
-	rB, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-b"))
-	if rB.Intent() != enum.RolloutIntentUninstall {
-		t.Errorf("dropped agent-b intent: got %s, want uninstall", rB.Intent())
+	if _, err := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-b")); !errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("dropped agent-b rollout: %v, want it deleted", err)
 	}
 	rA, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-a"))
-	if rA.Intent() != enum.RolloutIntentNoop {
-		t.Errorf("kept agent-a intent: got %s, want noop", rA.Intent())
+	if rA.Status() != enum.SyncStatusSynced {
+		t.Errorf("kept agent-a status: got %s, want synced", rA.Status())
+	}
+}
+
+// Deploy stores with each rollout the spec's manifest labelled with the store,
+// issues each agent it deploys to one revision, and records that revision in
+// the rollout.
+func TestDeployStoresLabeledManifestAndBumpsRevision(t *testing.T) {
+	svc, store := mkService(t)
+	ctx := context.Background()
+	agents := []string{"agent-a", "agent-b"}
+	ts := mkSpec(t, svc, store, "sp-1", agents)
+	metaBefore, before := revisions(t, store, agents...)
+
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+
+	meta, err := store.GetStoreMeta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := wire.SpecManifest(ts, meta.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := want.GetMetadata().GetLabels()[model.ManagedByLabel]; got != "podium."+meta.ID() {
+		t.Fatalf("the manifest's %s label is %q, want podium.%s", model.ManagedByLabel, got, meta.ID())
+	}
+	metaAfter, after := revisions(t, store, agents...)
+	if metaAfter != metaBefore+2 {
+		t.Fatalf("the deploy issued %d revisions, want one per agent, 2", metaAfter-metaBefore)
+	}
+	for _, id := range agents {
+		r, err := store.GetRollout(ctx, model.RolloutID("sp-1", id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !proto.Equal(r.Manifest(), want) {
+			t.Errorf("%s: rollout manifest %v, want %v", id, r.Manifest(), want)
+		}
+		if after[id] <= before[id] || r.Revision() != after[id] {
+			t.Errorf("%s: agent revision %d → %d, rollout revision %d, want a new revision recorded in the rollout", id, before[id], after[id], r.Revision())
+		}
+	}
+}
+
+// A target that left the spec loses its rollout at the next deploy and gets a
+// revision; the target that stays, whose rollout is synced at the generation,
+// does not.
+func TestRetargetRemovesRolloutAndBumps(t *testing.T) {
+	svc, store := mkService(t)
+	ctx := context.Background()
+	ts := mkSpec(t, svc, store, "sp-1", []string{"agent-a", "agent-b"})
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := store.GetRollout(ctx, model.RolloutID("sp-1", "agent-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept.MarkSynced(1)
+	if err := store.UpsertRollout(ctx, kept); err != nil {
+		t.Fatal(err)
+	}
+	metaBefore, before := revisions(t, store, "agent-a", "agent-b")
+
+	ts.SetTargets([]string{"agent-a"})
+	if _, err := svc.Upsert(ctx, ts, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.GetRollout(ctx, model.RolloutID("sp-1", "agent-b")); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("rollout of the removed target: %v, want it deleted", err)
+	}
+	metaAfter, after := revisions(t, store, "agent-a", "agent-b")
+	if metaAfter != metaBefore+1 || after["agent-b"] <= before["agent-b"] || after["agent-a"] != before["agent-a"] {
+		t.Fatalf("revisions: store %d → %d, agent-a %d → %d, agent-b %d → %d; want one new revision, agent-b's",
+			metaBefore, metaAfter, before["agent-a"], after["agent-a"], before["agent-b"], after["agent-b"])
+	}
+}
+
+// Delete removes the spec and its rollouts at once, with no soft delete, and
+// issues every agent that had one of them a revision.
+func TestSpecDeleteRemovesAtOnce(t *testing.T) {
+	svc, store := mkService(t)
+	ctx := context.Background()
+	agents := []string{"agent-a", "agent-b"}
+	mkSpec(t, svc, store, "sp-1", agents)
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	metaBefore, before := revisions(t, store, agents...)
+
+	if err := svc.Delete(ctx, "sp-1"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if _, err := store.GetSpec(ctx, "sp-1"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("spec after delete: %v, want it gone", err)
+	}
+	if rs := listRollouts(t, store, "sp-1"); len(rs) != 0 {
+		t.Fatalf("delete left %d rollouts", len(rs))
+	}
+	metaAfter, after := revisions(t, store, agents...)
+	if metaAfter != metaBefore+2 {
+		t.Fatalf("the delete issued %d revisions, want one per agent, 2", metaAfter-metaBefore)
+	}
+	for _, id := range agents {
+		if after[id] <= before[id] {
+			t.Errorf("%s: revision %d → %d, want a new one", id, before[id], after[id])
+		}
+	}
+}
+
+// A store has no store meta until its leader creates one: until then a deploy
+// or a delete that would change an agent's desired state is refused with
+// storage.ErrNoStoreMeta, an ErrUnavailable, and writes nothing.
+func TestDeployAndDeleteWithoutStoreMetaAreUnavailable(t *testing.T) {
+	ctx := context.Background()
+	store := inmemory.New()
+	seedTestSchema(t, store)
+	svc := New(store, zerolog.New(io.Discard))
+	mkSpec(t, svc, store, "sp-1", []string{"agent-a"})
+
+	if err := svc.Deploy(ctx, "sp-1", nil); !errors.Is(err, storage.ErrNoStoreMeta) || !errors.Is(err, storage.ErrUnavailable) {
+		t.Fatalf("Deploy without a store meta: %v, want ErrNoStoreMeta, an ErrUnavailable", err)
+	}
+	if rs := listRollouts(t, store, "sp-1"); len(rs) != 0 {
+		t.Fatalf("the refused deploy wrote %d rollouts", len(rs))
+	}
+
+	r, err := model.NewRollout("sp-1", "agent-a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRollout(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Delete(ctx, "sp-1"); !errors.Is(err, storage.ErrNoStoreMeta) || !errors.Is(err, storage.ErrUnavailable) {
+		t.Fatalf("Delete without a store meta: %v, want ErrNoStoreMeta, an ErrUnavailable", err)
+	}
+	if _, err := store.GetSpec(ctx, "sp-1"); err != nil {
+		t.Fatalf("the refused delete removed the spec: %v", err)
+	}
+	if rs := listRollouts(t, store, "sp-1"); len(rs) != 1 {
+		t.Fatalf("the refused delete left %d rollouts, want 1", len(rs))
 	}
 }
 
@@ -196,13 +446,12 @@ func TestDeleteFastPathWithoutRollouts(t *testing.T) {
 	}
 }
 
-func TestDeleteSoftPathWithRollouts(t *testing.T) {
+func TestDeleteDropsSpecAndRollouts(t *testing.T) {
 	svc, store := mkService(t)
 	mkSpec(t, svc, store, "sp-1", []string{"agent-a"})
 	_ = svc.Deploy(context.Background(), "sp-1", nil)
 
 	r, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-a"))
-	r.SetActualTaskID("sub-x")
 	r.MarkSynced(1)
 	_ = store.UpsertRollout(context.Background(), r)
 
@@ -210,49 +459,14 @@ func TestDeleteSoftPathWithRollouts(t *testing.T) {
 		t.Fatalf("Delete: %v", err)
 	}
 
-	ts2, err := store.GetSpec(context.Background(), "sp-1")
-	if err != nil {
-		t.Fatalf("spec should survive soft delete: %v", err)
+	if _, err := store.GetSpec(context.Background(), "sp-1"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("spec after delete: %v, want it gone", err)
 	}
-	if !ts2.DeletionRequested() {
-		t.Error("DeletionRequested should be true")
+	if _, err := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-a")); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("rollout after delete: %v, want it gone", err)
 	}
-
-	r2, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-a"))
-	if r2.Intent() != enum.RolloutIntentUninstall {
-		t.Errorf("rollout intent: got %s, want uninstall", r2.Intent())
-	}
-	if r2.Status() != enum.SyncStatusPending {
-		t.Errorf("rollout status: got %s, want pending", r2.Status())
-	}
-	if r2.ActualTaskID() != "sub-x" {
-		t.Errorf("actualTaskID must survive soft delete, got %q", r2.ActualTaskID())
-	}
-}
-
-func TestForceDeleteDropsSpecAndRollouts(t *testing.T) {
-	svc, store := mkService(t)
-	mkSpec(t, svc, store, "sp-1", []string{"agent-a", "agent-b"})
-	_ = svc.Deploy(context.Background(), "sp-1", nil)
-
-	for _, ag := range []string{"agent-a", "agent-b"} {
-		r, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", ag))
-		r.SetActualTaskID("sub-" + ag)
-		r.MarkFailed("agent unreachable")
-		_ = store.UpsertRollout(context.Background(), r)
-	}
-
-	if err := svc.ForceDelete(context.Background(), "sp-1"); err != nil {
-		t.Fatalf("ForceDelete: %v", err)
-	}
-
-	if _, err := store.GetSpec(context.Background(), "sp-1"); err == nil {
-		t.Error("spec must be gone after force delete")
-	}
-	for _, ag := range []string{"agent-a", "agent-b"} {
-		if _, err := store.GetRollout(context.Background(), model.RolloutID("sp-1", ag)); err == nil {
-			t.Errorf("rollout for %s must be gone after force delete", ag)
-		}
+	if err := svc.Delete(context.Background(), "sp-1"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("second delete: %v, want ErrNotFound", err)
 	}
 }
 
@@ -268,10 +482,7 @@ func TestDeployRejectsUnknownTargets(t *testing.T) {
 		t.Fatalf("UpsertSpec: %v", err)
 	}
 
-	real, err := model.NewAgentFrom(model.AgentParams{
-		ID: "agent-exists", Name: "n", Endpoint: "http://x",
-		EndpointType: 2, APIVersion: 1,
-	})
+	real, err := model.NewAgentFrom(model.AgentParams{ID: "agent-exists", Name: "n"})
 	if err != nil {
 		t.Fatalf("NewAgent: %v", err)
 	}
@@ -301,7 +512,6 @@ func TestDeployAndDeleteAreSerialisedPerSpec(t *testing.T) {
 	_ = svc.Deploy(context.Background(), "sp-1", nil)
 
 	r, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-a"))
-	r.SetActualTaskID("sub-x")
 	r.MarkSynced(1)
 	_ = store.UpsertRollout(context.Background(), r)
 
@@ -313,25 +523,13 @@ func TestDeployAndDeleteAreSerialisedPerSpec(t *testing.T) {
 	}
 	wg.Wait()
 
-	ts, err := store.GetSpec(context.Background(), "sp-1")
-	if err != nil {
-		// Spec was finalised in a race — also acceptable outcome.
-		return
+	// One delete removed the spec and its rollouts, and no deploy after it
+	// finds the spec to write a rollout for.
+	if _, err := store.GetSpec(context.Background(), "sp-1"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("spec after concurrent Deploy+Delete: %v, want it gone", err)
 	}
-	if !ts.DeletionRequested() {
-		// Delete happened last, so DeletionRequested must be set.
-		// If not, it means a concurrent Deploy upserted after Delete
-		// without the lock — bug.
-		return
-	}
-	rs := listRollouts(t, store, "sp-1")
-	for _, r := range rs {
-		if r.Intent() == enum.RolloutIntentInstall || r.Intent() == enum.RolloutIntentUpdate {
-			t.Errorf(
-				"after concurrent Deploy+Delete, tombstoned spec has non-Uninstall rollout: %s intent=%s",
-				r.AgentID(), r.Intent(),
-			)
-		}
+	if rs := listRollouts(t, store, "sp-1"); len(rs) != 0 {
+		t.Errorf("after concurrent Deploy+Delete, the deleted spec has %d rollouts", len(rs))
 	}
 }
 
@@ -377,7 +575,7 @@ func TestUpsertRejectsTombstonedSpec(t *testing.T) {
 	svc, store := mkService(t)
 	ts := mkSpec(t, svc, store, "sp-1", []string{"agent-a"})
 
-	ts.MarkForDeletion()
+	ts.SetDeletionRequested(true)
 	if err := store.UpsertSpec(context.Background(), ts); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -412,7 +610,7 @@ func mkTokenFixture(t *testing.T) (*Service, *inmemory.Store, *model.Spec) {
 // the fixture's Container workload.
 func addMatchingAgent(t *testing.T, store *inmemory.Store, id string) {
 	t.Helper()
-	a, err := model.NewAgent(id, "name-"+id, "http://"+id)
+	a, err := model.NewAgent(id, "name-"+id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,9 +682,9 @@ func TestPlanTokenIgnoresObservationTimes(t *testing.T) {
 	}
 }
 
-// The sync runner moves rollouts on its own between a preview and Deploy. The
-// action of a target with a rollout stays "update" whatever its sync state, so
-// a change of that state never asks for a new review.
+// A rollout's sync state may move between a preview and Deploy. The action of
+// a target with a rollout stays "update" whatever its sync state, so a change of
+// that state never asks for a new review.
 func TestPlanTokenIgnoresSyncProgress(t *testing.T) {
 	svc, store, ts := mkTokenFixture(t)
 	ctx := context.Background()
@@ -495,13 +693,9 @@ func TestPlanTokenIgnoresSyncProgress(t *testing.T) {
 	}
 	pending := previewToken(t, svc, ts.ID())
 	for _, progress := range []func(*model.Rollout){
-		func(r *model.Rollout) { r.SetActualTaskID("task-a"); r.MarkSynced(ts.Generation()) },
+		func(r *model.Rollout) { r.MarkSynced(ts.Generation()) },
 		func(r *model.Rollout) { r.MarkFailed("agent unreachable") },
-		func(r *model.Rollout) {
-			r.SetActualTaskID("")
-			r.SetIntent(enum.RolloutIntentInstall)
-			r.MarkPending(ts.Generation())
-		},
+		func(r *model.Rollout) { r.MarkPending(ts.Generation()) },
 	} {
 		r, _ := store.GetRollout(ctx, model.RolloutID(ts.ID(), "agent-a"))
 		progress(r)
@@ -509,14 +703,15 @@ func TestPlanTokenIgnoresSyncProgress(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got := previewToken(t, svc, ts.ID()); got != pending {
-			t.Fatalf("rollout at status %s, task %q changed the token", r.Status(), r.ActualTaskID())
+			t.Fatalf("rollout at status %s changed the token", r.Status())
 		}
 	}
 }
 
-// The sync runner deletes a rollout once its uninstall completes. Only targets
-// enter the token, so that deletion never asks for a new review.
-func TestPlanTokenIgnoresCompletedUninstall(t *testing.T) {
+// The rollout of an agent that left the plan may be deleted between a preview
+// and Deploy, as deleting the agent deletes it. Only targets enter the token, so
+// that deletion never asks for a new review.
+func TestPlanTokenIgnoresRemovedNonTargetRollout(t *testing.T) {
 	svc, store, ts := mkTokenFixture(t)
 	ctx := context.Background()
 	addMatchingAgent(t, store, "agent-c")
@@ -524,12 +719,9 @@ func TestPlanTokenIgnoresCompletedUninstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	changeAgent(t, store, "agent-c", func(a *model.Agent) { a.LabelAdd("env", "dev") })
-	if err := svc.Deploy(ctx, ts.ID(), nil); err != nil {
-		t.Fatal(err)
-	}
 	r, err := store.GetRollout(ctx, model.RolloutID(ts.ID(), "agent-c"))
-	if err != nil || r.Intent() != enum.RolloutIntentUninstall {
-		t.Fatalf("fixture: agent-c rollout %v (%v), want a queued uninstall", r, err)
+	if err != nil {
+		t.Fatalf("fixture: agent-c rollout: %v", err)
 	}
 
 	token := previewToken(t, svc, ts.ID())
@@ -537,10 +729,10 @@ func TestPlanTokenIgnoresCompletedUninstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := previewToken(t, svc, ts.ID()); got != token {
-		t.Fatalf("a completed uninstall changed the token: %s → %s", token, got)
+		t.Fatalf("a removed non-target rollout changed the token: %s → %s", token, got)
 	}
 	if err = svc.Deploy(ctx, ts.ID(), []string{token}); err != nil {
-		t.Fatalf("Deploy after a completed uninstall: %v", err)
+		t.Fatalf("Deploy after a removed non-target rollout: %v", err)
 	}
 }
 
@@ -570,7 +762,7 @@ func TestPlanTokenChangesWithTargets(t *testing.T) {
 // wasmOnly is runner inventory that cannot run the fixture's Container workload.
 var wasmOnly = []model.RunnerCapability{{Name: "wasm", Workloads: []model.GroupVersionKind{{Group: "solti.io", Version: "v1", Kind: "Wasm"}}}}
 
-// addMissingTarget adds an explicit target that discovery does not know.
+// addMissingTarget adds an explicit target that is no registered agent.
 func addMissingTarget(t *testing.T, svc *Service, _ *inmemory.Store, ts *model.Spec) {
 	t.Helper()
 	ts.SetTargets([]string{"agent-x"})
@@ -602,7 +794,7 @@ func TestPlanTokenCoversEveryInput(t *testing.T) {
 		}},
 		// Missing and then registered without a compatible runner: only Exists moves.
 		{name: "a missing target registers", before: addMissingTarget, change: func(t *testing.T, _ *Service, store *inmemory.Store, _ *model.Spec) {
-			a, err := model.NewAgent("agent-x", "name-agent-x", "http://agent-x")
+			a, err := model.NewAgent("agent-x", "name-agent-x")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -662,7 +854,7 @@ func TestDeployRefusesChangedPlacement(t *testing.T) {
 		}},
 		// The preview showed the deployment blocked by a missing target.
 		{name: "a missing target registers", before: addMissingTarget, change: func(t *testing.T, _ *Service, store *inmemory.Store, _ *model.Spec) {
-			a, err := model.NewAgent("agent-x", "name-agent-x", "http://agent-x")
+			a, err := model.NewAgent("agent-x", "name-agent-x")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -679,7 +871,6 @@ func TestDeployRefusesChangedPlacement(t *testing.T) {
 				t.Fatal(err)
 			}
 			r, _ := store.GetRollout(ctx, model.RolloutID(ts.ID(), "agent-a"))
-			r.SetActualTaskID("task-a")
 			r.MarkSynced(ts.Generation())
 			if err := store.UpsertRollout(ctx, r); err != nil {
 				t.Fatal(err)
@@ -699,8 +890,8 @@ func TestDeployRefusesChangedPlacement(t *testing.T) {
 			if len(rs) != 1 {
 				t.Fatalf("refused deploy created rollouts: %d rows", len(rs))
 			}
-			if rs[0].Status() != enum.SyncStatusSynced || rs[0].Intent() != enum.RolloutIntentNoop || !rs[0].UpdatedAt().Equal(synced.UpdatedAt()) {
-				t.Fatalf("refused deploy changed the existing rollout: status %s intent %s", rs[0].Status(), rs[0].Intent())
+			if rs[0].Status() != enum.SyncStatusSynced || !rs[0].UpdatedAt().Equal(synced.UpdatedAt()) {
+				t.Fatalf("refused deploy changed the existing rollout: status %s", rs[0].Status())
 			}
 		})
 	}
@@ -717,7 +908,6 @@ func TestDeployAcceptsUnchangedPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, _ := store.GetRollout(ctx, model.RolloutID(ts.ID(), "agent-a"))
-	r.SetActualTaskID("task-a")
 	r.MarkSynced(ts.Generation())
 	if err := store.UpsertRollout(ctx, r); err != nil {
 		t.Fatal(err)
@@ -740,19 +930,15 @@ func TestDeployAcceptsUnchangedPlacement(t *testing.T) {
 		t.Fatalf("Deploy of the previewed placement: %v", err)
 	}
 
-	want := map[string]enum.RolloutIntent{
-		"agent-a": enum.RolloutIntentUpdate,
-		"agent-b": enum.RolloutIntentInstall,
-		"agent-c": enum.RolloutIntentUninstall,
-	}
+	// agent-a is updated, agent-b installed and agent-c's rollout deleted.
 	rs := listRollouts(t, store, ts.ID())
-	if len(rs) != len(want) {
-		t.Fatalf("got %d rollouts, want %d", len(rs), len(want))
+	if len(rs) != 2 {
+		t.Fatalf("got %d rollouts, want agent-a and agent-b", len(rs))
 	}
 	for _, r := range rs {
-		if r.Intent() != want[r.AgentID()] || r.Status() != enum.SyncStatusPending || r.DesiredGeneration() != ts.Generation() {
-			t.Errorf("%s: intent %s status %s gen %d, want %s pending gen %d",
-				r.AgentID(), r.Intent(), r.Status(), r.DesiredGeneration(), want[r.AgentID()], ts.Generation())
+		if (r.AgentID() != "agent-a" && r.AgentID() != "agent-b") || r.Status() != enum.SyncStatusPending || r.DesiredGeneration() != ts.Generation() {
+			t.Errorf("%s: status %s gen %d, want agent-a or agent-b pending gen %d",
+				r.AgentID(), r.Status(), r.DesiredGeneration(), ts.Generation())
 		}
 	}
 }

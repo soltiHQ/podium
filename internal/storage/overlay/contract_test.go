@@ -1087,6 +1087,188 @@ func readYourWrites() []rywCase {
 				return listingOrder(rows, append(tied, workloadSchema(t, "a", 1).ID())...)
 			},
 		},
+
+		// Agent tasks.
+		{
+			"ListAgentTasks/created, replaced and deleted", "ListAgentTasks",
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				return errors.Join(
+					tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-c", 1)),
+					tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-a", 1)),
+					tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-b", 7)),
+					tx.DeleteAgentTask(ctx, "agent-b", "task-d"),
+				)
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				rows, err := tx.ListAgentTasks(t.Context(), "agent-b")
+				if err != nil {
+					return err
+				}
+				names := make([]string, len(rows))
+				for i, r := range rows {
+					names[i] = r.Name()
+				}
+				if want := []string{"task-a", "task-b", "task-c"}; !slices.Equal(names, want) {
+					return fmt.Errorf("got %v, want %v", names, want)
+				}
+				return field("generation of task-b", strconv.FormatUint(rows[1].Generation(), 10), "7")
+			},
+		},
+		{
+			"ListAgentTasks/bulk deleted", "ListAgentTasks",
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				return errors.Join(
+					tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-a", 1)),
+					tx.DeleteAgentTasksByAgent(ctx, "agent-b"),
+					tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-c", 1)),
+					tx.DeleteAgentTask(ctx, "agent-b", "task-never"),
+					tx.DeleteAgentTasksByAgent(ctx, "agent-f"),
+				)
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				rows, err := tx.ListAgentTasks(ctx, "agent-b")
+				if err != nil {
+					return err
+				}
+				if len(rows) != 1 || rows[0].Name() != "task-c" {
+					return fmt.Errorf("agent-b: got %d rows, want task-c alone", len(rows))
+				}
+				kept, err := tx.ListAgentTasks(ctx, "agent-d")
+				if err != nil {
+					return err
+				}
+				if len(kept) != 1 || kept[0].Name() != "task-x" {
+					return fmt.Errorf("agent-d: got %d rows, want task-x alone", len(kept))
+				}
+				none, err := tx.ListAgentTasks(ctx, "agent-f")
+				if err != nil || none == nil || len(none) != 0 {
+					return fmt.Errorf("agent-f: %v, %v, want an empty list", none, err)
+				}
+				return nil
+			},
+		},
+
+		// Log records.
+		{
+			"ListLogRecords/appended and deleted", "ListLogRecords",
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				return errors.Join(
+					tx.AppendLogRecords(ctx, []*model.LogRecord{logRecord(t, 9, "agent-b", "uid-b", 1, 1), logRecord(t, 3, "agent-b", "uid-b", 1, 2)}),
+					tx.DeleteLogRecords(ctx, []uint64{4, 7}),
+				)
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				for _, c := range []struct {
+					q    storage.LogQuery
+					want []uint64
+				}{
+					{storage.LogQuery{AgentID: "agent-b", TaskUID: "uid-b"}, []uint64{2, 3, 6, 9}},
+					{storage.LogQuery{AgentID: "agent-b", TaskUID: "uid-b", AfterID: 2, Limit: 2}, []uint64{3, 6}},
+					{storage.LogQuery{AgentID: "agent-b", TaskUID: "uid-b", Limit: 1}, []uint64{2}},
+					{storage.LogQuery{AgentID: "agent-d", TaskUID: "uid-x"}, []uint64{8}},
+				} {
+					rows, err := tx.ListLogRecords(ctx, c.q)
+					if err != nil {
+						return err
+					}
+					if got := logIDs(rows); !slices.Equal(got, c.want) {
+						return fmt.Errorf("%+v: got %v, want %v", c.q, got, c.want)
+					}
+				}
+				return nil
+			},
+		},
+		{
+			"ListLogRecords/past deleted committed records", "ListLogRecords",
+			func(t *testing.T, tx storage.Storage) error {
+				return tx.DeleteLogRecords(t.Context(), []uint64{2, 4})
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				rows, err := tx.ListLogRecords(t.Context(), storage.LogQuery{AgentID: "agent-b", TaskUID: "uid-b", Limit: 1})
+				if err != nil {
+					return err
+				}
+				if got := logIDs(rows); !slices.Equal(got, []uint64{6}) {
+					return fmt.Errorf("got %v, want [6]", got)
+				}
+				return nil
+			},
+		},
+		{
+			"ListRunLogRecords/appended and deleted", "ListRunLogRecords",
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				return errors.Join(
+					tx.AppendLogRecords(ctx, []*model.LogRecord{logRecord(t, 10, "agent-b", "uid-b", 1, 1), logRecord(t, 11, "agent-b", "uid-b", 2, 1)}),
+					tx.DeleteLogRecords(ctx, []uint64{2}),
+				)
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				for _, c := range []struct {
+					generation uint64
+					attempt    uint32
+					want       []uint64
+				}{
+					{1, 1, []uint64{6, 10}},
+					{1, 2, []uint64{4}},
+					{2, 1, []uint64{11}},
+				} {
+					rows, err := tx.ListRunLogRecords(ctx, model.LogRunKey("agent-b", "uid-b", c.generation, c.attempt))
+					if err != nil {
+						return err
+					}
+					if got := logIDs(rows); !slices.Equal(got, c.want) {
+						return fmt.Errorf("run %d/%d: got %v, want %v", c.generation, c.attempt, got, c.want)
+					}
+				}
+				return nil
+			},
+		},
+
+		// Store meta.
+		{
+			"GetStoreMeta/created", "GetStoreMeta",
+			func(t *testing.T, tx storage.Storage) error {
+				return tx.UpsertStoreMeta(t.Context(), storeMeta(t, 1))
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				m, err := tx.GetStoreMeta(t.Context())
+				if err != nil {
+					return err
+				}
+				return field("ID", m.ID(), storeMeta(t, 1).ID())
+			},
+		},
+		{
+			"GetStoreMeta/bumped", "GetStoreMeta",
+			func(t *testing.T, tx storage.Storage) error {
+				ctx := t.Context()
+				if err := tx.UpsertStoreMeta(ctx, storeMeta(t, 1)); err != nil {
+					return err
+				}
+				return errors.Join(storage.BumpAgentRevision(ctx, tx, "agent-b"), storage.BumpAgentRevision(ctx, tx, "agent-b"))
+			},
+			func(t *testing.T, tx storage.Storage) error {
+				m, err := tx.GetStoreMeta(t.Context())
+				if err != nil {
+					return err
+				}
+				a, err := tx.GetAgent(t.Context(), "agent-b")
+				if err != nil {
+					return err
+				}
+				return errors.Join(
+					field("revision of the store", strconv.FormatUint(m.Revision(), 10), "2"),
+					field("revision of agent-b", strconv.FormatUint(a.Revision(), 10), "2"),
+				)
+			},
+		},
 	}
 }
 
@@ -1300,6 +1482,15 @@ func seed(t *testing.T, tx storage.Storage) error {
 		tx.UpsertExecution(ctx, execution(t, "b", 3)),
 		tx.UpsertExecution(ctx, execution(t, "d", 1)),
 		tx.UpsertExecution(ctx, execution(t, "f", 2)),
+		tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-b", 1)),
+		tx.UpsertAgentTask(ctx, agentTask(t, "agent-b", "task-d", 1)),
+		tx.UpsertAgentTask(ctx, agentTask(t, "agent-d", "task-x", 1)),
+		tx.AppendLogRecords(ctx, []*model.LogRecord{
+			logRecord(t, 2, "agent-b", "uid-b", 1, 1),
+			logRecord(t, 4, "agent-b", "uid-b", 1, 2),
+			logRecord(t, 6, "agent-b", "uid-b", 1, 1),
+			logRecord(t, 8, "agent-d", "uid-x", 1, 1),
+		}),
 	)
 }
 
@@ -1403,7 +1594,7 @@ func minute(m int) time.Time { return epoch.Add(time.Duration(m) * time.Minute) 
 
 func agent(t *testing.T, id string, created int, env string) *model.Agent {
 	t.Helper()
-	a, err := model.NewAgent(id, "agent "+id, "http://"+id+":8085")
+	a, err := model.NewAgent(id, "agent "+id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1551,4 +1742,49 @@ func workloadSchema(t *testing.T, name string, created int) *model.WorkloadSchem
 		t.Fatal(err)
 	}
 	return w
+}
+
+// storeMeta returns a store meta created created minutes after the suite's
+// epoch, its counters at zero.
+func storeMeta(t *testing.T, created int) *model.StoreMeta {
+	t.Helper()
+	m, err := model.RestoreStoreMeta(strings.Repeat("5e", 16), minute(created), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// agentTask returns the task name of agent agentID at generation gen, created at
+// the epoch.
+func agentTask(t *testing.T, agentID, name string, gen uint64) *model.AgentTask {
+	t.Helper()
+	task, err := model.NewAgentTask(agentID, name, "uid-"+name, gen, strings.Repeat("5e", 16), nil, "", minute(1), minute(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
+// logRecord returns the line id of the attempt of the generation of the task uid
+// of agent agentID, received a minute after the epoch.
+func logRecord(t *testing.T, id uint64, agentID, uid string, generation uint64, attempt uint32) *model.LogRecord {
+	t.Helper()
+	r, err := model.NewLogRecord(model.LogRecordParams{
+		ID: id, AgentID: agentID, TaskUID: uid, Generation: generation, Attempt: attempt,
+		Kind: model.LogChunk, Stream: 1, Seq: id, Line: []byte("line"), ReceivedAt: minute(1),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// logIDs returns the IDs of rs, in order.
+func logIDs(rs []*model.LogRecord) []uint64 {
+	ids := make([]uint64, len(rs))
+	for i, r := range rs {
+		ids[i] = r.ID()
+	}
+	return ids
 }

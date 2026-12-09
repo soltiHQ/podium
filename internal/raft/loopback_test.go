@@ -53,6 +53,9 @@ type loopbackNode struct {
 	logger  zerolog.Logger // what New logs, nothing by default
 	profile *Profile       // nil while the node is stopped
 	hub     *event.Hub
+	// sink, when set before the node starts, is the sink of its inner store
+	// (inmemory.WithSink).
+	sink func(keys ...string)
 }
 
 // newLoopbackCluster starts one node per ID, each bootstrapping from
@@ -179,8 +182,12 @@ func (n *loopbackNode) open(disco cluster.Discovery, opts ...func(*Config)) erro
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	var storeOpts []inmemory.Option
+	if n.sink != nil {
+		storeOpts = append(storeOpts, inmemory.WithSink(n.sink))
+	}
 	hub := event.NewHub(zerolog.Nop())
-	p, err := New(cfg, inmemory.New(), hub, disco, n.logger)
+	p, err := New(cfg, inmemory.New(storeOpts...), hub, disco, n.logger)
 	if err != nil {
 		hub.Close()
 		return err

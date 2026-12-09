@@ -32,12 +32,6 @@ func timeFromUnixNano(ns int64) time.Time {
 	return time.Unix(0, ns)
 }
 
-// timeDurationFromNs is shorthand for time.Duration(int64) used by callers
-// that receive a duration as nanoseconds over the wire.
-func timeDurationFromNs(ns int64) time.Duration {
-	return time.Duration(ns)
-}
-
 // File implements the canonical wire mapping used by Raft replication:
 // model.X  ↔  raftv1.XMsg.
 //
@@ -62,24 +56,26 @@ func AgentToProto(a *model.Agent) *raftv1.AgentMsg {
 		lbl[k] = v
 	}
 	return &raftv1.AgentMsg{
-		Id:                  a.ID(),
-		Name:                a.Name(),
-		Endpoint:            a.Endpoint(),
-		EndpointType:        string(a.EndpointType()),
-		ApiVersion:          uint32(a.APIVersion()),
-		Os:                  a.OS(),
-		Arch:                a.Arch(),
-		Platform:            a.Platform(),
-		UptimeSeconds:       a.UptimeSeconds(),
-		HeartbeatIntervalNs: int64(a.HeartbeatInterval()),
-		Status:              uint32(a.Status()),
-		CreatedAtNs:         timeToUnixNano(a.CreatedAt()),
-		UpdatedAtNs:         timeToUnixNano(a.UpdatedAt()),
-		LastSeenAtNs:        timeToUnixNano(a.LastSeenAt()),
-		StaleAtNs:           timeToUnixNano(a.StaleAt()),
-		Metadata:            md,
-		Labels:              lbl,
-		Capabilities:        CapabilitiesToProto(a.Capabilities()),
+		Id:            a.ID(),
+		Name:          a.Name(),
+		Os:            a.OS(),
+		Arch:          a.Arch(),
+		Platform:      a.Platform(),
+		UptimeSeconds: a.UptimeSeconds(),
+		Status:        uint32(a.Status()),
+		CreatedAtNs:   timeToUnixNano(a.CreatedAt()),
+		UpdatedAtNs:   timeToUnixNano(a.UpdatedAt()),
+		LastSeenAtNs:  timeToUnixNano(a.LastSeenAt()),
+		StaleAtNs:     timeToUnixNano(a.StaleAt()),
+		Metadata:      md,
+		Labels:        lbl,
+		Capabilities:  CapabilitiesToProto(a.Capabilities()),
+
+		Revision:        a.Revision(),
+		AppliedRevision: a.AppliedRevision(),
+		AppliedStoreId:  a.AppliedStoreID(),
+		PurgeOrphans:    a.PurgeOrphans(),
+		AppliedAtNs:     timeToUnixNano(a.AppliedAt()),
 	}
 }
 
@@ -88,17 +84,14 @@ func AgentFromProto(p *raftv1.AgentMsg) (*model.Agent, error) {
 	if p == nil {
 		return nil, nil
 	}
-	a, err := model.NewAgent(p.GetId(), p.GetName(), p.GetEndpoint())
+	a, err := model.NewAgent(p.GetId(), p.GetName())
 	if err != nil {
 		return nil, err
 	}
-	a.SetEndpointType(enum.EndpointType(p.GetEndpointType()))
-	a.SetAPIVersion(enum.APIVersion(p.GetApiVersion()))
 	a.SetOS(p.GetOs())
 	a.SetArch(p.GetArch())
 	a.SetPlatform(p.GetPlatform())
 	a.SetUptimeSeconds(p.GetUptimeSeconds())
-	a.SetHeartbeatInterval(timeDurationFromNs(p.GetHeartbeatIntervalNs()))
 	a.SetStatus(enum.AgentStatus(p.GetStatus()))
 	a.SetCreatedAt(timeFromUnixNano(p.GetCreatedAtNs()))
 	a.SetUpdatedAt(timeFromUnixNano(p.GetUpdatedAtNs()))
@@ -107,6 +100,11 @@ func AgentFromProto(p *raftv1.AgentMsg) (*model.Agent, error) {
 	a.SetMetadata(p.GetMetadata())
 	a.SetLabels(p.GetLabels())
 	a.SetCapabilities(CapabilitiesFromProto(p.GetCapabilities()))
+	a.SetRevision(p.GetRevision())
+	a.SetAppliedRevision(p.GetAppliedRevision())
+	a.SetAppliedStoreID(p.GetAppliedStoreId())
+	a.SetPurgeOrphans(p.GetPurgeOrphans())
+	a.SetAppliedAt(timeFromUnixNano(p.GetAppliedAtNs()))
 	return a, nil
 }
 
@@ -516,17 +514,16 @@ func RolloutToProto(r *model.Rollout) *raftv1.RolloutMsg {
 		Id:                 r.ID(),
 		SpecId:             r.SpecID(),
 		AgentId:            r.AgentID(),
-		ActualTaskId:       r.ActualTaskID(),
 		ErrMsg:             r.Error(),
 		DesiredGeneration:  int32(r.DesiredGeneration()),
 		ObservedGeneration: int32(r.ObservedGeneration()),
-		Attempts:           int32(r.Attempts()),
 		Status:             uint32(r.Status()),
-		Intent:             uint32(r.Intent()),
 		CreatedAtNs:        timeToUnixNano(r.CreatedAt()),
 		UpdatedAtNs:        timeToUnixNano(r.UpdatedAt()),
-		LastPushedAtNs:     timeToUnixNano(r.LastPushedAt()),
 		LastSyncedAtNs:     timeToUnixNano(r.LastSyncedAt()),
+		Manifest:           r.Manifest(),
+		Revision:           r.Revision(),
+		CancelEpoch:        r.CancelEpoch(),
 	}
 }
 
@@ -539,12 +536,13 @@ func RolloutFromProto(p *raftv1.RolloutMsg) (*model.Rollout, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.SetActualTaskID(p.GetActualTaskId())
-	r.RestoreState(enum.SyncStatus(p.GetStatus()), enum.RolloutIntent(p.GetIntent()),
-		int(p.GetObservedGeneration()), int(p.GetAttempts()), p.GetErrMsg(),
-		timeFromUnixNano(p.GetLastPushedAtNs()), timeFromUnixNano(p.GetLastSyncedAtNs()))
+	r.RestoreState(enum.SyncStatus(p.GetStatus()), int(p.GetObservedGeneration()), p.GetErrMsg(),
+		timeFromUnixNano(p.GetLastSyncedAtNs()))
 	r.SetCreatedAt(timeFromUnixNano(p.GetCreatedAtNs()))
 	r.SetUpdatedAt(timeFromUnixNano(p.GetUpdatedAtNs()))
+	r.SetManifest(p.GetManifest())
+	r.SetRevision(p.GetRevision())
+	r.SetCancelEpoch(p.GetCancelEpoch())
 	return r, nil
 }
 
@@ -573,4 +571,109 @@ func WorkloadSchemaFromProto(m *raftv1.WorkloadSchemaMsg) (*model.WorkloadSchema
 		return nil, fmt.Errorf("workload schema: missing message")
 	}
 	return model.NewWorkloadSchema(m.GetFingerprint(), m.GetApiVersion(), m.GetKind(), m.GetSchema(), m.GetFirstAgentId(), timeFromUnixNano(m.GetFirstSeenAtNs()))
+}
+
+// StoreMetaToProto encodes the store meta as raft's message.
+func StoreMetaToProto(m *model.StoreMeta) *raftv1.StoreMetaMsg {
+	if m == nil {
+		return nil
+	}
+	return &raftv1.StoreMetaMsg{
+		Id:          m.ID(),
+		CreatedAtNs: timeToUnixNano(m.CreatedAt()),
+		Revision:    m.Revision(),
+		NextLogId:   m.NextLogID(),
+	}
+}
+
+// StoreMetaFromProto decodes raft's message; the model checks the ID.
+func StoreMetaFromProto(m *raftv1.StoreMetaMsg) (*model.StoreMeta, error) {
+	if m == nil {
+		return nil, fmt.Errorf("store meta: missing message")
+	}
+	return model.RestoreStoreMeta(m.GetId(), timeFromUnixNano(m.GetCreatedAtNs()), m.GetRevision(), m.GetNextLogId())
+}
+
+// AgentTaskToProto encodes the reported agent task as raft's message.
+func AgentTaskToProto(t *model.AgentTask) *raftv1.AgentTaskMsg {
+	if t == nil {
+		return nil
+	}
+	return &raftv1.AgentTaskMsg{
+		AgentId:      t.AgentID(),
+		Name:         t.Name(),
+		Uid:          t.UID(),
+		Generation:   t.Generation(),
+		StoreId:      t.StoreID(),
+		Status:       t.Status(),
+		ApplyError:   t.ApplyError(),
+		ReportedAtNs: timeToUnixNano(t.ReportedAt()),
+		CreatedAtNs:  timeToUnixNano(t.CreatedAt()),
+	}
+}
+
+// AgentTaskFromProto decodes raft's message; the model checks the agent ID and
+// the name.
+func AgentTaskFromProto(m *raftv1.AgentTaskMsg) (*model.AgentTask, error) {
+	if m == nil {
+		return nil, fmt.Errorf("agent task: missing message")
+	}
+	return model.NewAgentTask(m.GetAgentId(), m.GetName(), m.GetUid(), m.GetGeneration(), m.GetStoreId(), m.GetStatus(),
+		m.GetApplyError(), timeFromUnixNano(m.GetReportedAtNs()), timeFromUnixNano(m.GetCreatedAtNs()))
+}
+
+// LogRecordToProto encodes the log record as raft's message.
+func LogRecordToProto(r *model.LogRecord) *raftv1.LogRecordMsg {
+	if r == nil {
+		return nil
+	}
+	return &raftv1.LogRecordMsg{
+		Id:           r.ID(),
+		AgentId:      r.AgentID(),
+		TaskName:     r.TaskName(),
+		TaskUid:      r.TaskUID(),
+		Generation:   r.Generation(),
+		Attempt:      r.Attempt(),
+		Kind:         uint32(r.Kind()),
+		Stream:       r.Stream(),
+		Seq:          r.Seq(),
+		TsMs:         r.TsMs(),
+		Line:         r.Line(),
+		Truncated:    r.Truncated(),
+		ExitCode:     r.ExitCode(),
+		Skipped:      r.Skipped(),
+		SkippedBytes: r.SkippedBytes(),
+		ReceivedAtNs: timeToUnixNano(r.ReceivedAt()),
+	}
+}
+
+// LogRecordFromProto decodes raft's message; the model checks the agent ID, the
+// task UID and the kind.
+func LogRecordFromProto(m *raftv1.LogRecordMsg) (*model.LogRecord, error) {
+	if m == nil {
+		return nil, fmt.Errorf("log record: missing message")
+	}
+	var exitCode *int32
+	if m.ExitCode != nil {
+		v := m.GetExitCode()
+		exitCode = &v
+	}
+	return model.NewLogRecord(model.LogRecordParams{
+		ID:           m.GetId(),
+		AgentID:      m.GetAgentId(),
+		TaskName:     m.GetTaskName(),
+		TaskUID:      m.GetTaskUid(),
+		Generation:   m.GetGeneration(),
+		Attempt:      m.GetAttempt(),
+		Kind:         model.LogKind(m.GetKind()),
+		Stream:       m.GetStream(),
+		Seq:          m.GetSeq(),
+		TsMs:         m.GetTsMs(),
+		Line:         m.GetLine(),
+		Truncated:    m.GetTruncated(),
+		ExitCode:     exitCode,
+		Skipped:      m.GetSkipped(),
+		SkippedBytes: m.GetSkippedBytes(),
+		ReceivedAt:   timeFromUnixNano(m.GetReceivedAtNs()),
+	})
 }

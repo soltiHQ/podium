@@ -52,7 +52,20 @@ func Errorf(ctx context.Context, code codes.Code, format string, args ...any) er
 // how UnaryLogger tells a throttle, which it logs at DEBUG, from any other
 // ResourceExhausted. A forwarding follower passes the details on with the error.
 func Throttled(ctx context.Context, retryAfter time.Duration, format string, args ...any) error {
-	st := grpcstatus.Newf(codes.ResourceExhausted, format, args...)
+	return retryable(ctx, codes.ResourceExhausted, retryAfter, format, args...)
+}
+
+// Unavailable creates the Unavailable status error of a call that this node cannot
+// serve yet, as Throttled creates a throttle's: with RetryInfo, retryAfter, the delay
+// after which the client may try again, and the request ID.
+func Unavailable(ctx context.Context, retryAfter time.Duration, format string, args ...any) error {
+	return retryable(ctx, codes.Unavailable, retryAfter, format, args...)
+}
+
+// retryable creates the status error of code with RetryInfo, retryAfter, and the
+// request ID.
+func retryable(ctx context.Context, code codes.Code, retryAfter time.Duration, format string, args ...any) error {
+	st := grpcstatus.Newf(code, format, args...)
 	transportctx.SetError(ctx, st.Message())
 
 	details := []protoadapt.MessageV1{&errdetails.RetryInfo{RetryDelay: durationpb.New(retryAfter)}}

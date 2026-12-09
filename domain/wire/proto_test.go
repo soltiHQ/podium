@@ -22,12 +22,10 @@ func nowTruncated() time.Time {
 }
 
 func TestAgent_ProtoRoundtrip(t *testing.T) {
-	a, err := model.NewAgent("a1", "agent", "http://a:1")
+	a, err := model.NewAgent("a1", "agent")
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.SetEndpointType(enum.EndpointHTTP)
-	a.SetAPIVersion(enum.APIVersion(1))
 	a.SetOS("linux")
 	a.SetArch("amd64")
 	a.SetStatus(enum.AgentStatusActive)
@@ -35,6 +33,11 @@ func TestAgent_ProtoRoundtrip(t *testing.T) {
 	a.SetCreatedAt(nowTruncated())
 	a.SetUpdatedAt(a.CreatedAt())
 	a.SetLastSeenAt(a.CreatedAt())
+	a.SetRevision(9)
+	a.SetAppliedRevision(8)
+	a.SetAppliedStoreID("0123456789abcdef0123456789abcdef")
+	a.SetAppliedAt(a.CreatedAt().Add(time.Second))
+	a.SetPurgeOrphans(true)
 
 	data, err := proto.Marshal(wire.AgentToProto(a))
 	if err != nil {
@@ -49,8 +52,8 @@ func TestAgent_ProtoRoundtrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if back.ID() != a.ID() || back.Name() != a.Name() || back.Endpoint() != a.Endpoint() {
-		t.Fatalf("id/name/endpoint mismatch: %+v", back)
+	if back.ID() != a.ID() || back.Name() != a.Name() {
+		t.Fatalf("id/name mismatch: %+v", back)
 	}
 	if back.OS() != "linux" || back.Arch() != "amd64" {
 		t.Fatalf("os/arch: %s / %s", back.OS(), back.Arch())
@@ -60,6 +63,10 @@ func TestAgent_ProtoRoundtrip(t *testing.T) {
 	}
 	if v, _ := back.Label("env"); v != "prod" {
 		t.Fatalf("label: got %q", v)
+	}
+	if back.Revision() != 9 || back.AppliedRevision() != 8 || back.AppliedStoreID() != a.AppliedStoreID() ||
+		!back.AppliedAt().Equal(a.AppliedAt()) || !back.PurgeOrphans() {
+		t.Fatalf("revisions: %d, applied %d of %q at %v, purge %v", back.Revision(), back.AppliedRevision(), back.AppliedStoreID(), back.AppliedAt(), back.PurgeOrphans())
 	}
 }
 
@@ -93,7 +100,7 @@ func TestSpec_ProtoRoundtrip(t *testing.T) {
 	ts.SetTargets([]string{"a1", "a2"})
 	ts.SetVersion(3)
 	ts.SetGeneration(2)
-	ts.MarkForDeletion()
+	ts.SetDeletionRequested(true)
 	ts.SetCreatedAt(nowTruncated())
 
 	message, err := wire.SpecToProto(ts)
@@ -117,16 +124,11 @@ func TestSpec_ProtoRoundtrip(t *testing.T) {
 
 func TestRollout_ProtoRoundtrip(t *testing.T) {
 	r, _ := model.NewRollout("s1", "a1", 5)
-	r.SetIntent(enum.RolloutIntentUpdate)
-	r.SetActualTaskID("task-xyz")
 	r.MarkSynced(5)
 
 	back, err := wire.RolloutFromProto(wire.RolloutToProto(r))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if back.ActualTaskID() != "task-xyz" {
-		t.Fatalf("task id: %s", back.ActualTaskID())
 	}
 	if back.Status() != enum.SyncStatusSynced {
 		t.Fatalf("status: %v", back.Status())
@@ -137,7 +139,7 @@ func TestRollout_ProtoRoundtrip(t *testing.T) {
 }
 
 // A stored credential decodes whatever the length of its token: the 1024-byte
-// cap applies when discovery enrolls a token, never when a replica replays or
+// cap applies when a poll enrolls a token, never when a replica replays or
 // restores one an older version stored.
 func TestAgentCredentialFromProtoKeepsLongTokens(t *testing.T) {
 	token := strings.Repeat("t", 4096)
@@ -214,7 +216,7 @@ func TestAgentCredentialFromProtoRefusesMixedKinds(t *testing.T) {
 // TestCommand_ProtoRoundtrip — a multi-op Command marshals + unmarshals
 // without losing op semantics. Belt-and-braces check on the oneof wiring.
 func TestCommand_ProtoRoundtrip(t *testing.T) {
-	a, _ := model.NewAgent("a1", "agent", "http://a")
+	a, _ := model.NewAgent("a1", "agent")
 	cmd := &raftv1.Command{
 		Ops: []*raftv1.Op{
 			{Op: &raftv1.Op_AgentUpsert{AgentUpsert: wire.AgentToProto(a)}},

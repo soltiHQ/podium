@@ -12,26 +12,27 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
 
-	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/auth"
 	"github.com/soltiHQ/control-plane/internal/auth/identity"
 	"github.com/soltiHQ/control-plane/internal/auth/kit"
 	"github.com/soltiHQ/control-plane/internal/auth/rbac"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/event"
-	"github.com/soltiHQ/control-plane/internal/loghub"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	"github.com/soltiHQ/control-plane/internal/service/access"
 	"github.com/soltiHQ/control-plane/internal/service/agent"
 	clustersvc "github.com/soltiHQ/control-plane/internal/service/cluster"
 	"github.com/soltiHQ/control-plane/internal/service/credential"
+	"github.com/soltiHQ/control-plane/internal/service/desired"
 	"github.com/soltiHQ/control-plane/internal/service/history"
+	"github.com/soltiHQ/control-plane/internal/service/logs"
 	"github.com/soltiHQ/control-plane/internal/service/session"
 	"github.com/soltiHQ/control-plane/internal/service/spec"
 	"github.com/soltiHQ/control-plane/internal/service/user"
@@ -50,13 +51,18 @@ import (
 
 // apiFixture is the production API wiring over an in-memory store that holds
 // the built-in roles, as a raft node has it: with the cluster routes, over the
-// cluster administration that cluster plays. Requests carry the identity the
-// auth middleware would attach after AuthorizeAccess.
+// cluster administration that cluster plays. The store tells a change feed of
+// its commits, which the task log streams wait on. Requests carry the identity
+// the auth middleware would attach after AuthorizeAccess.
 type apiFixture struct {
 	store   *inmemory.Store
 	hub     *event.Hub
 	mux     *http.ServeMux
 	cluster *clusterAdmin
+	api     *API
+	logs    *logs.Service
+	// logsDenied fails the access re-check of the task log streams.
+	logsDenied atomic.Bool
 }
 
 func newAPIFixture(t *testing.T) *apiFixture {
@@ -76,7 +82,8 @@ func newAPIFixtureOver(t *testing.T, wrap func(storage.Storage) storage.Storage)
 func newAPIFixtureLogging(t *testing.T, wrap func(storage.Storage) storage.Storage, logger zerolog.Logger, agentOpts ...agent.Option) *apiFixture {
 	t.Helper()
 	ctx := context.Background()
-	store := inmemory.New()
+	feed := changefeed.New()
+	store := inmemory.New(inmemory.WithSink(feed.Notify))
 	for _, br := range enum.BuiltinRoles {
 		role, err := model.NewRole(br.ID, br.Name)
 		if err != nil {
@@ -101,31 +108,35 @@ func newAPIFixtureLogging(t *testing.T, wrap func(storage.Storage) storage.Stora
 	}
 	hub := event.NewHub(logger)
 	t.Cleanup(hub.Close)
-	pool := proxy.NewPool(nil, true)
-	t.Cleanup(func() { _ = pool.Close() })
-	logs := loghub.NewIdentity(func(context.Context, string, string, string) (<-chan *taskv1.StreamTaskLogsResponse, error) {
-		return nil, storage.ErrNotFound
-	}, loghub.Options{})
-	t.Cleanup(logs.Close)
 	streams := middleware.NewStreamLimiter(0, nil)
 	raft := newClusterAdmin()
-	api := NewAPI(logger,
+	f := &apiFixture{store: store, hub: hub, cluster: raft, logs: logs.New(st, logs.Config{}, nil)}
+	logAccess := func(*http.Request) error {
+		if f.logsDenied.Load() {
+			return auth.ErrUnauthorized
+		}
+		return nil
+	}
+	f.api = NewAPI(logger,
 		user.New(st, logger),
 		access.New(kit.New(st, auth.Config{JWTSecret: strings.Repeat("k", auth.MinJWTSecretLen)}, bcrypt.MinCost), st, logger),
 		session.New(st, logger),
 		credential.New(st, logger, bcrypt.MinCost),
 		agent.New(st, logger, agentOpts...),
 		spec.New(st, logger),
-		archive, pool, hub, logs, streams, allowAccess,
+		archive, desired.New(st, logger), f.logs, feed, hub, streams, logAccess,
 		WithCatalog(workload.New(st, logger)),
 		WithCluster(clustersvc.New(raft, logger, clustersvc.WithFingerprint(fixtureFingerprint))),
 	)
-	mux := http.NewServeMux()
-	api.Routes(mux, requireIdentity, nil)
+	f.mux = http.NewServeMux()
+	f.api.Routes(f.mux, requireIdentity, nil)
 	// app.buildMainHandler registers the event stream next to the API routes.
-	route.HandleFunc(mux, routepath.ApiEventStream, hub.SSEHandler(allowAccess), requireIdentity, middleware.StreamLimit(streams))
-	return &apiFixture{store: store, hub: hub, mux: mux, cluster: raft}
+	route.HandleFunc(f.mux, routepath.ApiEventStream, hub.SSEHandler(allowAccess), requireIdentity, middleware.StreamLimit(streams))
+	return f
 }
+
+// allowAccess is a stream access re-check that always passes.
+func allowAccess(*http.Request) error { return nil }
 
 // requireIdentity stands in for middleware.Auth: a request without an
 // identity is unauthenticated.
@@ -270,13 +281,13 @@ var routePermissionMatrix = []routePermission{
 	{method: http.MethodGet, pattern: "/api/v1/agents/{id}/tasks/{taskID}", id: "agent-1", perms: []enum.Permission{enum.AgentsGet}},
 	{method: http.MethodPost, pattern: "/api/v1/agents/{id}/tasks/{taskID}/cancel", id: "agent-1", perms: []enum.Permission{enum.AgentsEdit}},
 	{method: http.MethodGet, pattern: "/api/v1/agents/{id}/tasks/{taskID}/logs/stream", id: "agent-1", perms: []enum.Permission{enum.AgentsGet}},
+	{method: http.MethodPost, pattern: "/api/v1/agents/{id}/orphans/purge", id: "agent-1", perms: []enum.Permission{enum.AgentsEdit}},
 	{method: http.MethodGet, pattern: "/api/v1/history", perms: []enum.Permission{enum.AgentsGet}},
 	{method: http.MethodGet, pattern: "/api/v1/specs", perms: []enum.Permission{enum.SpecsGet}},
 	{method: http.MethodPost, pattern: "/api/v1/specs", body: `{"name":"New spec","slot":"new-slot"}`, perms: []enum.Permission{enum.SpecsAdd}},
 	{method: http.MethodGet, pattern: "/api/v1/specs/{id}", id: "spec-1", perms: []enum.Permission{enum.SpecsGet}},
 	{method: http.MethodPut, pattern: "/api/v1/specs/{id}", id: "spec-1", body: `{"version":1,"name":"Renamed"}`, perms: []enum.Permission{enum.SpecsEdit}},
 	{method: http.MethodDelete, pattern: "/api/v1/specs/{id}", id: "spec-1", perms: []enum.Permission{enum.SpecsDelete}},
-	{method: http.MethodDelete, pattern: "/api/v1/specs/{id}/force", id: "spec-1", perms: []enum.Permission{enum.SpecsDelete}},
 	{method: http.MethodPost, pattern: "/api/v1/specs/{id}/deploy", id: "spec-1", perms: []enum.Permission{enum.SpecsDeploy}},
 	{method: http.MethodGet, pattern: "/api/v1/specs/{id}/sync", id: "spec-1", perms: []enum.Permission{enum.SpecsGet}},
 	{method: http.MethodGet, pattern: "/api/v1/specs/{id}/placement", id: "spec-1", perms: []enum.Permission{enum.SpecsGet, enum.AgentsGet}},
@@ -297,9 +308,7 @@ var routePermissionMatrix = []routePermission{
 }
 
 // unlistedRoutes are /api/v1 routes outside the user permission model.
-var unlistedRoutes = map[string]string{
-	"/api/v1/discovery/sync": "discovery listener: agents authenticate with bearer tokens (see discovery tests)",
-}
+var unlistedRoutes = map[string]string{}
 
 func TestRoutePermissionMatrix(t *testing.T) {
 	t.Run("rows match the registered routes", func(t *testing.T) {
@@ -384,25 +393,22 @@ func TestRoutePermissionMatrix(t *testing.T) {
 }
 
 func TestSpecDeleteRequiresSpecsDelete(t *testing.T) {
-	for _, target := range []string{"/api/v1/specs/spec-1", "/api/v1/specs/spec-1/force"} {
-		t.Run(target, func(t *testing.T) {
-			f := newAPIFixture(t)
-			f.spec(t, "spec-1")
-			editor := f.user(t, "spec-editor", enum.RoleSpecEditorID)
-			if w := f.do(http.MethodDelete, target, "", editor); w.Code != http.StatusForbidden {
-				t.Fatalf("specEditor: %d %s, want 403", w.Code, w.Body.String())
-			}
-			if _, err := f.store.GetSpec(context.Background(), "spec-1"); err != nil {
-				t.Fatalf("refused delete removed the spec: %v", err)
-			}
-			admin := f.user(t, "spec-admin", enum.RoleSpecAdminID)
-			if w := f.do(http.MethodDelete, target, "", admin); w.Code != http.StatusNoContent {
-				t.Fatalf("specAdmin: %d %s, want 204", w.Code, w.Body.String())
-			}
-			if _, err := f.store.GetSpec(context.Background(), "spec-1"); !errors.Is(err, storage.ErrNotFound) {
-				t.Fatalf("specAdmin delete kept the spec: %v", err)
-			}
-		})
+	const target = "/api/v1/specs/spec-1"
+	f := newAPIFixture(t)
+	f.spec(t, "spec-1")
+	editor := f.user(t, "spec-editor", enum.RoleSpecEditorID)
+	if w := f.do(http.MethodDelete, target, "", editor); w.Code != http.StatusForbidden {
+		t.Fatalf("specEditor: %d %s, want 403", w.Code, w.Body.String())
+	}
+	if _, err := f.store.GetSpec(context.Background(), "spec-1"); err != nil {
+		t.Fatalf("refused delete removed the spec: %v", err)
+	}
+	admin := f.user(t, "spec-admin", enum.RoleSpecAdminID)
+	if w := f.do(http.MethodDelete, target, "", admin); w.Code != http.StatusNoContent {
+		t.Fatalf("specAdmin: %d %s, want 204", w.Code, w.Body.String())
+	}
+	if _, err := f.store.GetSpec(context.Background(), "spec-1"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("specAdmin delete kept the spec: %v", err)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -213,7 +214,7 @@ func TestEnrollSecretTooShortFailsValidation(t *testing.T) {
 
 // The secret closes enrollment only while agent auth is required. Set with
 // require false it would do nothing, so loading fails instead of letting an
-// operator believe discovery is closed.
+// operator believe enrollment is closed.
 func TestEnrollSecretNeedsAgentAuthRequired(t *testing.T) {
 	requireOff := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(requireOff, []byte("agent_auth:\n  require: false\n"), 0o600); err != nil {
@@ -620,6 +621,69 @@ func TestLoadTLSForward(t *testing.T) {
 			}
 			if cfg.TLS.Forward.CAFile != tc.forward["CA_FILE"] || cfg.TLS.Forward.ServerName != tc.forward["SERVER_NAME"] {
 				t.Fatalf("tls.forward = %+v, want %v", cfg.TLS.Forward, tc.forward)
+			}
+		})
+	}
+}
+
+// streams.max_per_ip defaults to 10; the file and SOLTI_STREAMS_MAX_PER_IP set
+// it, the environment last, and 0 or less, which turns the cap off, loads.
+func TestLoadStreamsMaxPerIP(t *testing.T) {
+	t.Setenv("SOLTI_AUTH_JWT_SECRET", strings.Repeat("x", 32))
+	t.Setenv("CONFIG_PATH", "")
+	cfg, err := load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Streams.MaxPerIP != 10 {
+		t.Fatalf("default streams.max_per_ip = %d, want 10", cfg.Streams.MaxPerIP)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("streams:\n  max_per_ip: 3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err = load(path); err != nil || cfg.Streams.MaxPerIP != 3 {
+		t.Fatalf("from the file: %d, %v; want 3", cfg.Streams.MaxPerIP, err)
+	}
+	for _, value := range []string{"25", "0", "-1"} {
+		t.Setenv("SOLTI_STREAMS_MAX_PER_IP", value)
+		want, _ := strconv.Atoi(value)
+		if cfg, err = load(path); err != nil || cfg.Streams.MaxPerIP != want {
+			t.Fatalf("from the environment, %s: %d, %v; want %d over the file", value, cfg.Streams.MaxPerIP, err, want)
+		}
+	}
+}
+
+// An agent heartbeats with each poll, which waits up to handler.PollWait, so
+// lifecycle.default_heartbeat times lifecycle.inactive_multiplier, each with its
+// default when zero, must leave a poll's wait and 5 s more before an agent turns
+// inactive: a shorter one fails loading under config.lifecycle, naming both
+// settings.
+func TestLoadRefusesAHeartbeatShorterThanAPoll(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		ok         bool
+	}{
+		{"the defaults", "lifecycle:\n  tick_interval: 10s\n", true},
+		{"15s, twice: a poll and 5 s", "lifecycle:\n  default_heartbeat: 15s\n", true},
+		{"14s, twice", "lifecycle:\n  default_heartbeat: 14s\n", false},
+		{"10s, twice", "lifecycle:\n  default_heartbeat: 10s\n", false},
+		{"10s, three times", "lifecycle:\n  default_heartbeat: 10s\n  inactive_multiplier: 3\n", true},
+		{"the default heartbeat, once", "lifecycle:\n  inactive_multiplier: 1\n", true},
+		{"20s, once", "lifecycle:\n  default_heartbeat: 20s\n  inactive_multiplier: 1\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeConfig(t, tc.body)
+			_, err := load("")
+			if tc.ok {
+				if err != nil {
+					t.Fatalf("load() = %v, want no error", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "config.lifecycle:") ||
+				!strings.Contains(err.Error(), "default_heartbeat") || !strings.Contains(err.Error(), "inactive_multiplier") {
+				t.Fatalf("load() = %v, want a config.lifecycle error that names default_heartbeat and inactive_multiplier", err)
 			}
 		})
 	}

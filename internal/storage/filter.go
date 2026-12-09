@@ -72,7 +72,7 @@ type SpecQueryCriteria struct {
 // Note:
 // This struct is consumed by FilterFactory.BuildAgentFilter, which translates it into the backend-specific AgentFilter.
 type AgentQueryCriteria struct {
-	// Query is a case-insensitive substring of the agent ID, name or endpoint.
+	// Query is a case-insensitive substring of the agent ID or name.
 	Query string
 	// StaleAtBefore bounds the staleness deadline: an agent matches when its
 	// deadline is before it, or was never set. Zero: no bound.

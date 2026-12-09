@@ -12,11 +12,11 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/soltiHQ/control-plane/internal/auth/kit"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/cluster/memory"
 	"github.com/soltiHQ/control-plane/internal/config"
 	"github.com/soltiHQ/control-plane/internal/event"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 	"golang.org/x/crypto/bcrypt"
@@ -44,14 +44,12 @@ func mainHandlerOf(t *testing.T, cfg config.Config, store storage.Storage, logge
 	t.Helper()
 	cfg.Auth.JWTSecret = mainHandlerSecret
 	authModel := kit.New(store, cfg.Auth, bcrypt.MinCost)
-	svc, err := initServices(store, authModel, cfg.History.Archive, cfg.AgentAuth, logger, bcrypt.MinCost)
+	events := event.NewHub(logger)
+	t.Cleanup(events.Close)
+	svc, err := initServices(store, authModel, events, cfg, logger, bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool := proxy.NewPool(nil, cfg.AgentAuth.Require)
-	t.Cleanup(func() { _ = pool.Close() })
-	events := event.NewHub(logger)
-	t.Cleanup(events.Close)
 	resolver, closeHosts, err := clientResolver(cfg, leadership)
 	if err != nil {
 		t.Fatal(err)
@@ -59,9 +57,8 @@ func mainHandlerOf(t *testing.T, cfg config.Config, store storage.Storage, logge
 	if closeHosts != nil {
 		t.Cleanup(closeHosts)
 	}
-	handler, logs := buildMainHandler(cfg, logger, svc, authModel, pool, events, leadership, resolver, forwardTLS, nil)
-	t.Cleanup(logs.Close)
-	return handler
+	h, _ := buildMainHandler(cfg, logger, svc, authModel, events, changefeed.New(), leadership, resolver, forwardTLS, nil)
+	return h
 }
 
 // The main listener has no limit on failed authentication: its credentials

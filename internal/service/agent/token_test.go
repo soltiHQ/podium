@@ -30,8 +30,8 @@ func TestVerifyOrEnrollTokenCapsOnlyNewTokens(t *testing.T) {
 	if err := svc.VerifyOrEnrollToken(ctx, "agent-a", strings.Repeat("t", 1025)); !errors.Is(err, ErrTokenTooLong) {
 		t.Fatalf("enroll a 1025-byte token: %v, want ErrTokenTooLong", err)
 	}
-	if token, err := svc.AgentToken(ctx, "agent-a"); err != nil || token != "" {
-		t.Fatalf("refused enrollment stored a token: %d bytes, %v", len(token), err)
+	if _, err := store.GetAgentCredential(ctx, "agent-a"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("refused enrollment stored a credential: %v", err)
 	}
 	if err := svc.VerifyOrEnrollToken(ctx, "agent-a", strings.Repeat("t", 1024)); err != nil {
 		t.Fatalf("enroll a 1024-byte token: %v", err)
@@ -182,8 +182,8 @@ func TestVerifyOrEnrollTokenWithSecret(t *testing.T) {
 				t.Fatalf("enrolled credential: derived %v, generation %d, secret ID %x, %d-byte token; want derived at 0 under %s, no token",
 					cred.Derived(), cred.Generation(), cred.SecretID(), len(cred.Token()), secretIDA)
 			}
-			if token, err := svc.AgentToken(ctx, "agent-1"); err != nil || token != tc.token {
-				t.Fatalf("AgentToken: %q %v, want the derived token", token, err)
+			if err := svc.VerifyOrEnrollToken(ctx, "agent-1", tc.token); err != nil {
+				t.Fatalf("the enrolled token: %v", err)
 			}
 		})
 	}
@@ -246,9 +246,9 @@ func TestStoredCredentialIsComparedAsStored(t *testing.T) {
 
 // A derived credential needs the secret it derives from. Under another secret,
 // or with none, its agent is refused, as an ErrUnauthenticated, with a
-// DerivedCredentialError that names the agent and says what it needs, and
-// AgentToken fails with the same error, so podium makes no call to it. A wrong
-// token under its own secret is a plain ErrUnauthenticated.
+// DerivedCredentialError that names the agent and says what it needs, which
+// classifies as FailedPrecondition. A wrong token under its own secret is a
+// plain ErrUnauthenticated.
 func TestDerivedCredentialNeedsItsSecret(t *testing.T) {
 	ctx := context.Background()
 	store := inmemory.New()
@@ -288,37 +288,22 @@ func TestDerivedCredentialNeedsItsSecret(t *testing.T) {
 				t.Fatalf("refused with %q, want a plain ErrUnauthenticated", err)
 			case tc.want != "" && (!errors.As(err, &credErr) || err.Error() != tc.want):
 				t.Fatalf("refused with %q, want the DerivedCredentialError %q", err, tc.want)
+			case tc.want != "" && errkind.Classify(err) != errkind.FailedPrecondition:
+				t.Fatalf("refused with %q, which classifies as %v, want FailedPrecondition", err, errkind.Classify(err))
 			}
 		})
 	}
 
-	if token, err := withA.AgentToken(ctx, "agent-1"); err != nil || token != tokenA1 {
-		t.Fatalf("AgentToken under secret A: %q %v, want the derived token", token, err)
-	}
-	for _, tc := range []struct {
-		name string
-		svc  *Service
-		want string
-	}{{"another secret", withB, otherSecret}, {"no secret", without, noSecret}} {
-		token, err := tc.svc.AgentToken(ctx, "agent-1")
-		var credErr *DerivedCredentialError
-		if token != "" || !errors.As(err, &credErr) || err.Error() != tc.want || !errors.Is(err, ErrUnauthenticated) {
-			t.Fatalf("AgentToken under %s: %q %v, want no token and the error %q", tc.name, token, err, tc.want)
-		}
-		if kind := errkind.Classify(err); kind != errkind.FailedPrecondition {
-			t.Fatalf("AgentToken under %s: the error classifies as %v, want FailedPrecondition, not a 401 of the API caller", tc.name, kind)
-		}
-	}
 	if cred, err := store.GetAgentCredential(ctx, "agent-1"); err != nil || hex.EncodeToString(cred.SecretID()) != secretIDA {
 		t.Fatalf("credential of agent-1 after the refusals: %v, want it still under secret A", err)
 	}
 }
 
 // An agent re-provisioned under the current secret, with the token that podium
-// agent-token prints for its generation, syncs again: its credential moves to
+// agent-token prints for its generation, polls again: its credential moves to
 // the current secret, at the same generation, in the transaction that checks
-// it, and podium presents that token from then on. The token of the old secret
-// no longer works. A generation that resets raised above 0 is kept as well.
+// it, and that token works from then on. The token of the old secret no longer
+// works. A generation that resets raised above 0 is kept as well.
 func TestReprovisionedAgentMovesToTheCurrentSecret(t *testing.T) {
 	ctx := context.Background()
 	created := time.Unix(1700000000, 0)
@@ -349,8 +334,8 @@ func TestReprovisionedAgentMovesToTheCurrentSecret(t *testing.T) {
 			if !cred.CreatedAt().Equal(created) {
 				t.Fatalf("the credential's enrollment time moved: %v, want %v", cred.CreatedAt(), created)
 			}
-			if token, err := withB.AgentToken(ctx, "agent-1"); err != nil || token != tc.token {
-				t.Fatalf("AgentToken under secret B: %q %v, want the token of secret B", token, err)
+			if err := withB.VerifyOrEnrollToken(ctx, "agent-1", tc.token); err != nil {
+				t.Fatalf("the token of secret B after the move: %v", err)
 			}
 			if err := withB.VerifyOrEnrollToken(ctx, "agent-1", tc.old); !errors.Is(err, ErrUnauthenticated) {
 				t.Fatalf("the token of secret A after the move: %v, want ErrUnauthenticated", err)
@@ -361,10 +346,10 @@ func TestReprovisionedAgentMovesToTheCurrentSecret(t *testing.T) {
 
 // With the secret set, a stored token that is the generation-0 token of its
 // agent ID, which an older version stored, becomes a derived credential when
-// the agent syncs with it, in the transaction that checks it: the token is no
+// the agent calls with it, in the transaction that checks it: the token is no
 // longer stored, and the agent keeps working. Another stored token stays
 // stored, and so does a derivable one while no secret is set.
-func TestStoredTokenThatDerivesBecomesDerivedAtSync(t *testing.T) {
+func TestStoredTokenThatDerivesBecomesDerivedAtTheNextCall(t *testing.T) {
 	ctx := context.Background()
 	store := inmemory.New()
 	logger := zerolog.New(io.Discard)
@@ -400,55 +385,16 @@ func TestStoredTokenThatDerivesBecomesDerivedAtSync(t *testing.T) {
 	}
 	upgraded, err := store.GetAgentCredential(ctx, "agent-1")
 	if err != nil || !upgraded.Derived() || upgraded.Generation() != 0 || hex.EncodeToString(upgraded.SecretID()) != secretIDA || upgraded.Token() != "" {
-		t.Fatalf("agent-1 after its sync: %v, want derived at 0 under %s with no token", err, secretIDA)
+		t.Fatalf("agent-1 after its call: %v, want derived at 0 under %s with no token", err, secretIDA)
 	}
 	if !upgraded.CreatedAt().Equal(created) {
 		t.Fatalf("agent-1's enrollment time moved: %v, want %v", upgraded.CreatedAt(), created)
 	}
 	if cred, err := store.GetAgentCredential(ctx, "agent-2"); err != nil || cred.Derived() || cred.Token() != "legacy-token" {
-		t.Fatalf("agent-2 after its sync: %v, want it stored with its token", err)
+		t.Fatalf("agent-2 after its call: %v, want it stored with its token", err)
 	}
 	if err := withA.VerifyOrEnrollToken(ctx, "agent-1", tokenA1); err != nil {
-		t.Fatalf("agent-1 syncing again: %v", err)
-	}
-}
-
-// AgentToken gives the token podium presents to an agent: the stored token of a
-// stored credential, the token derived for the generation of a derived one, and
-// none for an agent without a credential. It writes nothing: a stored token
-// that derives stays stored. With agent auth disabled podium presents no token,
-// so it looks none up, and a derived credential with no secret is no error.
-func TestAgentTokenOfEachKind(t *testing.T) {
-	ctx := context.Background()
-	store := inmemory.New()
-	logger := zerolog.New(io.Discard)
-	stored, err := model.NewStoredAgentCredential("agent-2", tokenA2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	derived, err := model.NewDerivedAgentCredential("agent-1", 1, SecretID(enrollSecretA))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []*model.AgentCredential{stored, derived} {
-		if err := store.UpsertAgentCredential(ctx, c); err != nil {
-			t.Fatal(err)
-		}
-	}
-	withA := New(store, logger, WithEnrollSecret(enrollSecretA))
-	for id, want := range map[string]string{"agent-1": tokenA1g1, "agent-2": tokenA2, "agent-3": ""} {
-		if token, err := withA.AgentToken(ctx, id); err != nil || token != want {
-			t.Errorf("AgentToken(%s): %q %v, want %q", id, token, err, want)
-		}
-	}
-	if cred, err := store.GetAgentCredential(ctx, "agent-2"); err != nil || cred.Derived() {
-		t.Fatalf("AgentToken rewrote the stored credential of agent-2: %v", err)
-	}
-	disabled := New(store, logger, WithAuthDisabled())
-	for _, id := range []string{"agent-1", "agent-2", "agent-3"} {
-		if token, err := disabled.AgentToken(ctx, id); err != nil || token != "" {
-			t.Errorf("AgentToken(%s) with agent auth disabled: %q %v, want no token and no error", id, token, err)
-		}
+		t.Fatalf("agent-1 calling again: %v", err)
 	}
 }
 

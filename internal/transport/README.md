@@ -25,8 +25,8 @@ transport/
 │
 ├── httpctx/           HTTP-only request context (Responder, RenderMode, Leader)
 ├── clientip/          client IP + HTTPS detection behind trusted proxies
-├── tlsconf/           PEM config → *tls.Config (server + client, mTLS)
-└── errkind/           domain/agent error → Kind (shared by both transports)
+├── tlsconf/           PEM config → *tls.Config (the listeners' server side, a follower's forwards)
+└── errkind/           domain error → Kind (shared by both transports)
 ```
 
 ## Request lifecycle
@@ -48,7 +48,7 @@ Main listener (`app.buildMainHandler`), outermost first:
                     access-log line; CrossOrigin logs it at WARN instead. It also runs
                     before Leader, so a follower refuses such a request itself: it never
                     reaches the leader.
-      Leader     ── raft and the database backend only: forwards writes to the leader, over TLS with tls.client
+      Leader     ── raft and the database backend only: forwards writes to the leader, over TLS checked with tls.forward
                     when tls.server is set, straight to it, never through HTTP(S)_PROXY, marked X-Podium-Forwarded
                     by its transport,
                     after the reverse proxy dropped the hop-by-hop headers, and never forwards a marked write
@@ -99,14 +99,16 @@ refresh token it renews the session (`TestLoggedPathsHideTheSessionID`).
   metrics → UnaryRecovery → UnaryRequestID → UnaryLogger → UnaryLeader
         │   (the metrics interceptor counts and times every unary call, podium_grpc_*;
         │   UnaryAuth / UnaryRequirePermission exist but are not chained yet)
-        │   UnaryLeader, raft and the database backend only: a follower forwards a Sync to the leader (Forwarder, never through
-        │   HTTPS_PROXY) and answers with the leader's answer; any other write is Unavailable, + x-leader when the leader is known;
-        │   a call it passes on carries the means to hint the leader, for a handler's leadership error (HintLeader)
-        │   UnaryLogger logs a failed call at ERROR, but a "not the leader" answer with x-leader at WARN
-        │   and a throttle (ResourceExhausted with RetryInfo, status.Throttled) at DEBUG;
+        │   UnaryLeader, raft and the database backend only: a follower forwards a Report or an UploadLogs to the leader (Forwarder,
+        │   never through HTTPS_PROXY) and answers with the leader's answer; any other write is Unavailable with RetryInfo 2 s,
+        │   + x-leader when the leader is known; a Poll, no write, passes on to the handler, which sends its heartbeat to the
+        │   leader (Forwarder.Call); a call it passes on carries the means to hint the leader, for a handler's leadership error
+        │   (HintLeader)
+        │   UnaryLogger logs a failed call at ERROR, but a "not the leader" answer with x-leader, and an Unavailable with
+        │   RetryInfo, at WARN, and a throttle (ResourceExhausted with RetryInfo, status.Throttled) at DEBUG;
         │   a grpc.health.v1 call at DEBUG whatever its answer
         ▼
-  handler/discovery.go (GRPCDiscovery)
+  handler/agentapi.go (AgentAPI)
         │
         ├─ success → proto response
         └─ error   → status.FromError(ctx, err)            ← classifies via errkind
@@ -146,36 +148,38 @@ leader believes the forwarding headers of another node and of the proxies
 `trusted_proxies` lists, and of nobody else. See "Forwarding and trusted hosts"
 in `internal/raft/README.md` for the rule, names included.
 
-RFC 7239 `Forwarded` is not supported. The login limiter,
-`middleware.StreamLimit` and HTTP discovery take the client IP from the
-resolver. gRPC discovery does too in raft mode and on the database backend, from
-the peer and its `x-forwarded-for` metadata, which a follower sets when it
-forwards a sync; memory-backend gRPC discovery uses the peer address, whatever
-metadata the call carries.
+RFC 7239 `Forwarded` is not supported. The login limiter and
+`middleware.StreamLimit` take the client IP from the resolver. The agent API
+does too in raft mode and on the database backend, from the peer and its
+`x-forwarded-for` metadata, which a follower sets when it forwards an agent's
+call; in memory it uses the peer address, whatever metadata the call carries.
 
 ## Rate limits
 
 - The main listener has no limit on failed authentication: its tokens and
   session IDs cannot be guessed, and passwords go through the login limiter
   (`internal/auth`).
-- Discovery has no per-IP limit. Both Sync handlers reserve an attempt per
-  (client IP, agent ID) before the token check, in one shared limiter, so checks
-  in flight and failures count together and across HTTP and gRPC, and one agent
-  with a stale token never blocks the other agents behind its egress IP. HTTP
-  answers 429, gRPC `ResourceExhausted`.
-- Discovery also limits how fast each agent ID syncs: a bucket of 10 syncs, one
-  back per second, shared by HTTP and gRPC, looked at before the token check (a
-  sync that finds it empty is refused without touching the store) and charged
-  after it. HTTP answers 429 with `Retry-After: 1` (`response.TooManyRequests`),
-  gRPC `ResourceExhausted` with `RetryInfo` (`status.Throttled`). See
-  `internal/config`, "Rate limiting". Such an answer is a throttle: `Logger` and
-  `UnaryLogger` record it at DEBUG, one line per call, where they record any
-  other 4xx at WARN and any other failed call at ERROR. That is the level of the
-  line, not the number of lines: `log.level` defaults to `info`, which drops the
-  line; at `debug` it is written. A follower that proxies or forwards the
-  leader's answer logs it at DEBUG as well, the header and the detail being the
+- The agent API has no per-IP limit. Each call reserves an attempt per (client
+  IP, agent ID) before the token check, so checks in flight and failures count
+  together, and one agent with a stale token never blocks the other agents
+  behind its egress IP: `ResourceExhausted`.
+- The agent API also limits how fast each agent ID calls, with a budget per
+  call: 10 polls, one back per second; 20 reports, one per 500 ms; 40 log
+  uploads, one per 250 ms. A budget is looked at before the token check (a call
+  that finds it empty is refused without touching the store) and charged after
+  it. The leader also limits the log bytes it takes in
+  (`history.logs.ingest_rate`). Each answers `ResourceExhausted` with
+  `RetryInfo` (`status.Throttled`). See "Budgets" in
+  `internal/handler/README.md`. Such an answer is a throttle: `UnaryLogger`
+  records it at DEBUG, one line per call, where it records any other failed call
+  at ERROR, as `Logger` records an HTTP 429 that carries `Retry-After`
+  (`response.TooManyRequests`), where it records any other 4xx at WARN. That is
+  the level of the line, not the number of lines: `log.level` defaults to
+  `info`, which drops the line; at `debug` it is written. A follower that
+  forwards the leader's answer logs it at DEBUG as well, the detail being the
   leader's.
-- `middleware.StreamLimit` caps concurrent streams per client IP.
+- `middleware.StreamLimit` caps the long-lived streams (events, logs) one client
+  IP may hold open, `streams.max_per_ip`, 10 by default: past it, 429.
 
 ## Error model (shared)
 
@@ -185,7 +189,7 @@ transport only maps `Kind` to its wire form.
 
 ```text
                                     ┌─────────────────────────────┐
-   domain sentinels ──────────────► │  errkind.Classify → Kind    │ ◄─── proxy AgentError
+   domain sentinels ──────────────► │  errkind.Classify → Kind    │ ◄─── an error that carries its Kind
    (auth.*, storage.*, cluster.*,   │  (single source of truth)   │      (ErrorKind() tag)
     context.*)                      │                             │
                                     └──────────────┬──────────────┘
@@ -195,12 +199,9 @@ transport only maps `Kind` to its wire form.
                http/response.FromError → status + helper        grpc/status.FromError → codes.*
 ```
 
-Errors coming **from an agent** through the proxy are translated at the
-boundary: `internal/proxy` is an anti-corruption layer that reads the agent's
-gRPC code / HTTP status and tags the error with a `Kind`
-(`AgentError.ErrorKind()`). Downstream code never sniffs gRPC/HTTP details - it
-just calls `errkind.Classify`, which trusts the tag. `NotFound` from an agent
-surfaces to the user as 404 / NotFound.
+An error that carries its own `Kind` (`ErrorKind()`), such as the refusals of
+the agent service's credential reset, `FailedPrecondition`, is classified by its
+tag: `errkind.Classify` trusts it.
 
 ## Leader hint: `X-Leader`
 
@@ -221,8 +222,6 @@ It goes out on:
   the leadership over first and answers with `response.NotLeader`, given the
   leader's address the handler read once, so that the removal is repeated at the
   new leader (see "Cluster" in `internal/handler/README.md`);
-- the 503 of a discovery sync that met a leadership error on the node that
-  served it (`response.StoreFailed`);
 - the 502 the `Leader` middleware answers when it cannot reach the leader it
   forwards a write to. A forward that fails to connect sent nothing, as at a
   handover: the follower first waits up to `cluster.HandoverWait`, 3 s, for its
@@ -277,51 +276,64 @@ at most; as with `X-Podium-Forwarded`, a client that sends it itself only keeps
 its own call from being forwarded), and a forward the leader never answered
 (`leader unreachable`), once the follower waited up to 3 s for its view of the
 leader to move and it did not: a view that moves has the follower serve the
-`Sync` itself or send it to the next leader, a `Sync` being safe to repeat
-(`TestUnaryLeaderSendsASyncAgainAfterAHandover`). A follower that knows no
-leader holds a `Sync` it forwards for a leader the same way, and a caller that
-gives up meanwhile gets its own deadline, which counts as no refusal. The first
-connect to a leader, handshakes included, gives up after 2 s
+write itself or send it to the next leader, a `Report` and an `UploadLogs` being
+safe to repeat (`TestUnaryLeaderSendsAReportAgainAfterAHandover`). A follower
+that knows no leader holds a write it forwards for a leader the same way, and a
+caller that gives up meanwhile gets its own deadline, which counts as no
+refusal. The first connect to a leader, handshakes included, gives up after 2 s
 (`TestForwarderGivesUpOnALeaderThatNeverAnswers`); later attempts on the same
-connection follow grpc-go's backoff. A `Sync` that a follower forwards gets the
+connection follow grpc-go's backoff. A write that a follower forwards gets the
 leader's own answer instead, and its hint when that answer is the `Unavailable`
-of a node that does not lead, which refused the call as a forwarded one. As for
-HTTP, it is not sent when no leader is known or the gRPC port is unknown, and
-the raft address is never sent in its place.
+of a node that does not lead, which refused the call as a forwarded one. The
+heartbeat of a poll, which the agent API sends with `Forwarder.Call`, waits for
+no handover: without a leader it is `Unavailable` with a `RetryInfo` of 2 s, and
+the agent polls again. As for HTTP, it is not sent when no leader is known or
+the gRPC port is unknown, and the raft address is never sent in its place. The
+follower's own `Unavailable` answers, `not the leader` and `leader unreachable`,
+carry a `RetryInfo` of 2 s with or without the hint
+(`TestUnaryLeaderAnswersWithTheLeadersGRPCAddress`): the SDK waits it out and
+calls again, where an `Unavailable` without one has it back off.
 
 A `not the leader` answer with the hint is a routing condition, so `UnaryLogger`
-logs it at WARN, where any other failure is an ERROR: an `Unavailable` without
-the hint, and `leader unreachable`, which keeps its hint but is a failure, as
-HTTP logs the 502 of an unreachable leader at ERROR
-(`TestUnaryLoggerLogsRoutingAnswersAtWarn`). A call that `UnaryLeader` passed on
-carries in its context how to ask where the leader is: a handler whose call
-meets a leadership error all the same, as gRPC discovery does on a leader that
-lost its leadership, answers it with `interceptor.HintLeader`, which sets the
-hint of the leader the node knows then, and the mark of a routing answer, so
-`UnaryLogger` logs it at WARN as well; with no leader known it sets neither.
-`StreamLogger` logs every stream at INFO when it ends, a failed one included, as
-before, but a health `Watch` (see "gRPC" above).
+logs it at WARN. An `Unavailable` that carries a `RetryInfo` tells the client
+when to come back, so `UnaryLogger` logs it at WARN too: the follower's own
+answers, `leader unreachable` included, which HTTP logs as an ERROR 502, and the
+agent API's answers of a node that cannot serve a call yet. An `Unavailable`
+with neither stays an ERROR (`TestUnaryLoggerLogsRoutingAnswersAtWarn`). A call
+that `UnaryLeader` passed on carries in its context how to ask where the leader
+is: a handler whose call meets a leadership error all the same, as the agent API
+does on a leader that lost its leadership, answers it with
+`interceptor.HintLeader`, which sets the hint of the leader the node knows then,
+and the mark of a routing answer, so `UnaryLogger` logs it at WARN as well; with
+no leader known it sets neither. `StreamLogger` logs every stream at INFO when
+it ends, a failed one included, as before, but a health `Watch` (see "gRPC"
+above).
 
 ## TLS
 
 `tlsconf` turns PEM file config into `*tls.Config`; the shared `config.TLS`
-block drives it. Both halves are opt-in (empty = plaintext):
+block drives it. Both halves are opt-in:
 
-- `tls.server` → the CP's serving identity for the HTTP, HTTP-discovery, and
-  gRPC listeners (`client_ca_file` enables mTLS - client cert required on the
-  HTTP-discovery and gRPC listeners; the UI and API listener never asks for one,
-  so browsers keep working). The ops listener serves plain HTTP.
-- `tls.client` → the CP as a client when dialing agents (proxy); verifies agent
-  certs and optionally presents a client cert.
+- `tls.server` → the CP's serving identity for the UI and API listener and the
+  agents' gRPC listener. Neither asks for a client certificate: browsers log in,
+  and agents authenticate with their bearer token. The ops listener serves plain
+  HTTP. Empty, the listeners serve plaintext, and a follower forwards in
+  plaintext.
+- `tls.forward` → how a follower checks the leader it forwards a write to:
+  `ca_file` in place of the system roots, `server_name` in place of the leader's
+  host. A follower presents no client certificate. Empty is no plaintext: a
+  follower that forwards over TLS, as it does with `tls.server`, checks the
+  leader against the system roots, for the leader's host.
 
 Applied uniformly: one server certificate for those listeners, one client config
-for the proxy pool, for the `Leader` middleware, whose follower forwards writes
-to the leader over TLS when `tls.server` is set
-(`LeaderOptions.TLSClientConfig`), and for the gRPC `Forwarder`, which forwards
-a follower's syncs under the same rule: TLS with `tls.client` when `tls.server`
-is set, checked for the leader's host (of its raft, or database, advertise
-address), with `tls.client`'s certificate presented when the leader asks for
-one. Both forwards dial the leader directly: the `Leader` middleware's transport
-has no proxy, and the `Forwarder` dials with `grpc.WithNoProxy`, so neither
-takes `HTTP_PROXY` or `HTTPS_PROXY` from the environment. The raft transport
-between nodes has TLS of its own, `cluster.raft.tls` (see `internal/raft`).
+for the `Leader` middleware, whose follower forwards writes to the leader over
+TLS when `tls.server` is set (`LeaderOptions.TLSClientConfig`), and for the gRPC
+`Forwarder`, which forwards a follower's agent writes and polls' heartbeats
+under the same rule: TLS when `tls.server` is set, checked against
+`tls.forward.ca_file`, or the system roots, for `tls.forward.server_name`, or
+the leader's host (of its raft, or database, advertise address). podium dials
+nothing else, an agent least of all. Both forwards dial the leader directly: the
+`Leader` middleware's transport has no proxy, and the `Forwarder` dials with
+`grpc.WithNoProxy`, so neither takes `HTTP_PROXY` or `HTTPS_PROXY` from the
+environment. The raft transport between nodes has TLS of its own,
+`cluster.raft.tls` (see `internal/raft`).

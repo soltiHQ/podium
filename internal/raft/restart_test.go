@@ -50,7 +50,7 @@ func TestRaftCurrentStateRestoresFromLogAndSnapshot(t *testing.T) {
 		t.Run(map[bool]string{false: "command-log", true: "snapshot"}[compact], func(t *testing.T) {
 			dir := privateTestDir(t)
 			p, _, hub := openRestartProfile(t, dir)
-			agent, err := model.NewAgent("restart-agent", "persisted", "http://agent")
+			agent, err := model.NewAgent("restart-agent", "persisted")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -190,7 +190,7 @@ func TestRestartChecksTheNodeAgainstItsStoredConfiguration(t *testing.T) {
 func TestRaftFirstTransactionAfterElectionReadsRestoredState(t *testing.T) {
 	dir := privateTestDir(t)
 	p, _, hub := openRestartProfile(t, dir)
-	agent, err := model.NewAgent("first-tx-agent", "persisted", "http://agent")
+	agent, err := model.NewAgent("first-tx-agent", "persisted")
 	if err != nil {
 		_ = p.Shutdown()
 		hub.Close()

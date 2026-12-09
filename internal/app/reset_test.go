@@ -3,11 +3,14 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rs/zerolog"
 
 	restv1 "github.com/soltiHQ/control-plane/api/rest/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
@@ -17,14 +20,14 @@ import (
 )
 
 // Three whole nodes run as main runs them, with one enrollment secret. An agent
-// enrolls through one follower, and an operator who holds agents:reset resets
-// its credential through another: the follower forwards the POST to the leader,
+// enrolls on the leader, and an operator who holds agents:reset resets its
+// credential through a follower: the follower forwards the POST to the leader,
 // which applies it as any write, and answers the new token, once, through the
 // follower. Every node then holds the credential derived at the generation of
 // the answer, the time of the reset in Unix seconds, the leader's access log
 // holds the reset and the follower's does not, and every node holds the event
-// of the reset. The old token is refused at the next sync, through a follower,
-// and the new one is accepted. The token is in no node's log.
+// of the reset. The old token is refused from then on, and the new one is
+// accepted. The token is in no node's log.
 func TestResetThroughFollowerForwards(t *testing.T) {
 	const secret = "0123456789abcdef0123456789abcdef"
 	ctx := context.Background()
@@ -35,21 +38,13 @@ func TestResetThroughFollowerForwards(t *testing.T) {
 		}
 	}, "n1", "n2", "n3")
 	leader, followers := readyNodes(t, nodes)
-	enrolling, resetting := followers[1], followers[0]
+	resetting := followers[0]
 	client := httpClient()
 
 	oldToken := agent.DeriveToken(secret, "agent-1", 0)
-	syncVia := func(via *clusterNode, token string) int {
-		t.Helper()
-		resp, body := send(t, client, http.MethodPost, "http://"+via.cfg.HTTPDiscovery.Addr+"/api/v1/discovery/sync", jsonType,
-			`{"id":"agent-1","endpoint":"http://10.0.0.5:8085","endpointType":"ENDPOINT_TYPE_HTTP","apiVersion":1}`, token, nil)
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("sync through %s: %d %q, want the leader's 200 or 401", via.id, resp.StatusCode, body)
-		}
-		return resp.StatusCode
-	}
-	if got := syncVia(enrolling, oldToken); got != http.StatusOK {
-		t.Fatalf("agent-1 enrolling through %s: %d, want 200", enrolling.id, got)
+	agents := agent.New(leader.app.store, zerolog.Nop(), agent.WithEnrollSecret(secret))
+	if err := agents.VerifyOrEnrollToken(ctx, "agent-1", oldToken); err != nil {
+		t.Fatalf("agent-1 enrolling on %s: %v", leader.id, err)
 	}
 	generationHeld := func(generation uint32) func(storage.Storage) bool {
 		return func(s storage.Storage) bool {
@@ -106,11 +101,11 @@ func TestResetThroughFollowerForwards(t *testing.T) {
 		t.Fatalf("%s served the reset itself", resetting.id)
 	}
 
-	if got := syncVia(enrolling, oldToken); got != http.StatusUnauthorized {
-		t.Fatalf("sync with the old token through %s: %d, want 401", enrolling.id, got)
+	if err := agents.VerifyOrEnrollToken(ctx, "agent-1", oldToken); !errors.Is(err, agent.ErrUnauthenticated) {
+		t.Fatalf("the old token on %s: %v, want ErrUnauthenticated", leader.id, err)
 	}
-	if got := syncVia(enrolling, newToken); got != http.StatusOK {
-		t.Fatalf("sync with the new token through %s: %d, want 200", enrolling.id, got)
+	if err := agents.VerifyOrEnrollToken(ctx, "agent-1", newToken); err != nil {
+		t.Fatalf("the new token on %s: %v", leader.id, err)
 	}
 
 	for _, n := range nodes {

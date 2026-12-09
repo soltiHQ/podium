@@ -2,45 +2,38 @@ package model
 
 import (
 	"fmt"
-	"net"
-	"net/url"
-	"path"
 	"regexp"
-	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/soltiHQ/control-plane/domain"
-	"github.com/soltiHQ/control-plane/domain/enum"
 )
 
-// Limits for agent-supplied discovery fields.
+// Limits for the agent-supplied fields of a poll.
 const (
 	agentIDMaxBytes            = 128
 	agentNameMaxBytes          = 256
 	agentMetadataMaxEntries    = 64
 	agentMetadataKeyMaxBytes   = 128
 	agentMetadataValueMaxBytes = 1024
-	agentHeartbeatMaxSeconds   = 3600
 )
 
-// Limits for the platform and capability fields of a discovery payload: os,
-// arch and platform, and the runners with their names, labels and workloads.
+// Limits for the platform and capability fields of a poll: os, arch and
+// platform, and the runners with their names, labels and workloads.
 //
-// The SDK treats a refusal, HTTP 400 or gRPC InvalidArgument, as permanent, so
-// no byte limit here that refuses is below the SDK's own. A label key there is a
-// qualified name, an optional DNS prefix of at most 253 bytes, a slash and a name
-// of at most 63; an api_version is a CRD group of at most 253 bytes, a slash and
-// a version of at most 63; both are 317 at most. Its runner names, label values
-// and kinds are 63 at most, below the limits here. The counts are another
-// matter: the SDK sets none, so the caps on runners, labels and workloads are
-// below what it lets an agent send, and an agent over them gets a 400 that the
-// SDK does not retry. A schema fingerprint is empty or the lowercase hex of a
-// sha256 digest, as the contract fixes it, and the fingerprints of all the
-// runners are at most agentFingerprintsMax distinct ones: each unknown one costs
-// discovery a lookup on every sync and stays in the catalog. os, arch and
-// platform are cut to their limit, never refused: on Linux, os is the
-// PRETTY_NAME of the host's os-release, which the SDK does not bound.
+// A refusal, gRPC InvalidArgument, refuses every poll of the agent, as nothing
+// in it changes until the agent does, so no byte limit here that refuses is
+// below the SDK's own. A label key there is a qualified name, an optional DNS
+// prefix of at most 253 bytes, a slash and a name of at most 63; an api_version
+// is a CRD group of at most 253 bytes, a slash and a version of at most 63; both
+// are 317 at most. Its runner names, label values and kinds are 63 at most,
+// below the limits here. The counts are another matter: the SDK sets none, so
+// the caps on runners, labels and workloads are below what it lets an agent
+// send, and an agent over them is refused at every poll. A schema fingerprint is
+// empty or the lowercase hex of a sha256 digest, as the contract fixes it, and
+// the fingerprints of all the runners are at most agentFingerprintsMax distinct
+// ones: each unknown one costs a lookup on every poll and stays in the catalog.
+// os, arch and platform are cut to their limit, never refused: on Linux, os is
+// the PRETTY_NAME of the host's os-release, which the SDK does not bound.
 const (
 	agentPlatformMaxBytes           = 256 // os, arch and platform are cut to this, each
 	agentRunnersMax                 = 64
@@ -73,112 +66,10 @@ func ValidateAgentID(id string) error {
 	return nil
 }
 
-// ValidateAgentEndpoint accepts the address forms the proxy can call:
-//   - HTTP: an absolute http or https URL with a host, an optional port
-//     1-65535 and an optional reverse-proxy base path; no userinfo, query or
-//     fragment. A base path is absolute, has no empty, "." or ".." segments
-//     and at most one trailing "/". It must not need percent-encoding:
-//     encoded bytes such as %2F or %2E are rejected rather than decoded,
-//     because a proxy in front of the agent may decode them differently.
-//   - gRPC: "host:port" with a port 1-65535 and an optional trailing "/".
-//     The "http://" and "https://" prefixes that the proxy strips before
-//     dialing are accepted too; they do not select TLS.
-func ValidateAgentEndpoint(endpoint string, t enum.EndpointType) error {
-	switch t {
-	case enum.EndpointHTTP:
-		u, err := parseAgentURL(endpoint)
-		if err != nil {
-			return err
-		}
-		if !validBasePath(u) {
-			return invalidEndpoint(`base path must be absolute, without empty, "." or ".." segments or percent-encoding`)
-		}
-		return nil
-	case enum.EndpointGRPC:
-		target := endpoint
-		if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
-			target = "http://" + target
-		}
-		u, err := parseAgentURL(target)
-		if err != nil {
-			return err
-		}
-		if u.Path != "" && u.Path != "/" {
-			return invalidEndpoint("must not contain a path")
-		}
-		if u.Port() == "" {
-			return invalidEndpoint("requires a port")
-		}
-		return nil
-	default:
-		return fmt.Errorf("%w: %w", domain.ErrInvalidArgument, domain.ErrUnknownEndpointType)
-	}
-}
-
-// validBasePath reports whether u's path is empty, "/", or a clean absolute
-// path with at most one trailing "/" and nothing that needs percent-encoding.
-func validBasePath(u *url.URL) bool {
-	if u.Path == "" || u.Path == "/" {
-		return true
-	}
-	if strings.Contains(u.EscapedPath(), "%") {
-		return false
-	}
-	trimmed := strings.TrimSuffix(u.Path, "/")
-	return trimmed != "/" && path.Clean(trimmed) == trimmed
-}
-
-// parseAgentURL parses endpoint under the scheme, credential and host:port
-// rules shared by both endpoint types. Path rules are per endpoint type.
-func parseAgentURL(endpoint string) (*url.URL, error) {
-	// A bare "?" or "#" parses to an empty query or fragment; check the raw delimiters.
-	if strings.ContainsAny(endpoint, "?#") {
-		return nil, invalidEndpoint("must not contain a query or fragment")
-	}
-	u, err := url.Parse(endpoint)
-	switch {
-	case err != nil:
-		return nil, invalidEndpoint("is not a valid URL")
-	case u.Scheme != "http" && u.Scheme != "https":
-		return nil, invalidEndpoint("must use http or https")
-	case u.User != nil:
-		return nil, invalidEndpoint("must not contain credentials")
-	}
-	host := u.Host
-	// A port follows the last ':' only when that ':' comes after any ']': the
-	// colons of a bracketed IPv6 literal such as "[::1]" are not a port
-	// separator. A bare IPv6 host like "::1:8085" has a ':' last too, but
-	// SplitHostPort rejects it, so an unbracketed IPv6 literal never passes.
-	if strings.LastIndexByte(host, ':') > strings.LastIndexByte(host, ']') {
-		h, port, err := net.SplitHostPort(host)
-		if err != nil {
-			return nil, invalidEndpoint("has an invalid host or port")
-		}
-		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
-			return nil, invalidEndpoint("port must be 1-65535")
-		}
-		host = h
-	}
-	if strings.Trim(host, "[]") == "" {
-		return nil, invalidEndpoint("must contain a host")
-	}
-	return u, nil
-}
-
-func invalidEndpoint(reason string) error {
-	return fmt.Errorf("%w: agent endpoint %s", domain.ErrInvalidArgument, reason)
-}
-
-// validateAgentParams bounds the discovery-supplied fields of an agent.
-func validateAgentParams(p AgentParams, epType enum.EndpointType) error {
-	if err := ValidateAgentEndpoint(p.Endpoint, epType); err != nil {
-		return err
-	}
+// validateAgentParams bounds the agent-supplied fields of an agent.
+func validateAgentParams(p AgentParams) error {
 	if len(p.Name) > agentNameMaxBytes {
 		return fmt.Errorf("%w: agent name exceeds %d bytes", domain.ErrInvalidArgument, agentNameMaxBytes)
-	}
-	if p.HeartbeatIntervalS < 0 || p.HeartbeatIntervalS > agentHeartbeatMaxSeconds {
-		return fmt.Errorf("%w: heartbeat interval must be 0 or 1-%d seconds", domain.ErrInvalidArgument, agentHeartbeatMaxSeconds)
 	}
 	if len(p.Metadata) > agentMetadataMaxEntries {
 		return fmt.Errorf("%w: agent metadata exceeds %d entries", domain.ErrInvalidArgument, agentMetadataMaxEntries)
@@ -205,10 +96,10 @@ func cutUTF8(s string, limit int) string {
 	return s[:limit]
 }
 
-// validateCapabilities bounds the runner inventory of a discovery payload: the
-// runners, per runner its name, labels and workloads, and the distinct schema
-// fingerprints of them all. A refusal names the field, as the SDK's SyncRequest
-// does, with the index of the runner or the workload.
+// validateCapabilities bounds the runner inventory of a poll: the runners, per
+// runner its name, labels and workloads, and the distinct schema fingerprints of
+// them all. A refusal names the field, as the poll's capabilities do, with the
+// index of the runner or the workload.
 func validateCapabilities(runners []RunnerCapability) error {
 	if len(runners) > agentRunnersMax {
 		return fmt.Errorf("%w: agent capabilities exceed %d runners", domain.ErrInvalidArgument, agentRunnersMax)

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
 	"github.com/soltiHQ/control-plane/internal/service"
 	"github.com/soltiHQ/control-plane/internal/storage"
@@ -23,7 +22,7 @@ import (
 )
 
 // ErrUnauthenticated indicates an agent presented a missing or wrong bearer
-// token during discovery. Handlers map it to HTTP 401 / gRPC Unauthenticated.
+// token on a call. Handlers map it to gRPC Unauthenticated.
 var ErrUnauthenticated = errors.New("agent: unauthenticated")
 
 // ErrEnrollRefused indicates an unknown agent ID presented a token other than
@@ -32,8 +31,7 @@ var ErrUnauthenticated = errors.New("agent: unauthenticated")
 var ErrEnrollRefused = fmt.Errorf("%w: not the enrollment token of this agent ID", ErrUnauthenticated)
 
 // ErrTokenTooLong indicates a bearer token over model.AgentTokenMaxBytes,
-// which discovery never enrolls. Handlers map it to HTTP 400 / gRPC
-// InvalidArgument.
+// which podium never enrolls. Handlers map it to gRPC InvalidArgument.
 var ErrTokenTooLong = errors.New("agent: token too long")
 
 // refusal is the error of a request that podium cannot carry out in the state it
@@ -48,8 +46,8 @@ func (refusal) ErrorKind() errkind.Kind { return errkind.FailedPrecondition }
 
 var (
 	// ErrAuthDisabled refuses ResetCredential while agent authentication is off
-	// (agent_auth.require false): podium checks and presents no token, so there is
-	// no credential to reset.
+	// (agent_auth.require false): podium checks no token, so there is no
+	// credential to reset.
 	ErrAuthDisabled = refusal("agent: agent authentication is off, so there is no credential to reset")
 
 	// ErrGenerationExhausted refuses ResetCredential for a derived credential at
@@ -62,8 +60,7 @@ var (
 // DerivedCredentialError says that podium cannot use the derived credential of
 // an agent: no enrollment secret is set (NoSecret), or the credential derives
 // from another secret than the current one. It is an ErrUnauthenticated, so
-// discovery refuses the agent's syncs with it. AgentToken returns it too, so
-// podium makes no call to the agent; errkind classifies it as
+// the agent's requests are refused with it; errkind classifies it as
 // FailedPrecondition, not as the caller's own failed authentication. Its text
 // names the agent and every way back, never a token: setting the secret it
 // derives from again; with a secret set, re-provisioning the agent with the
@@ -96,6 +93,9 @@ type Service struct {
 	enrollSecret string
 	secretID     []byte // SecretID of enrollSecret, nil without one
 	authDisabled bool
+	// heartbeat is how long after a heartbeat the agent's next one is due, zero
+	// for none (WithHeartbeat).
+	heartbeat time.Duration
 
 	// clock replaces time.Now in tests; nil means time.Now.
 	clock func() time.Time
@@ -155,10 +155,18 @@ func WithEnrollSecret(secret string) Option {
 }
 
 // WithAuthDisabled tells the service that agent auth is off
-// (agent_auth.require false): podium checks no token and presents none, so
-// AgentToken looks none up and returns "".
+// (agent_auth.require false): podium checks no token, so there is no
+// credential to reset.
 func WithAuthDisabled() Option {
 	return func(s *Service) { s.authDisabled = true }
+}
+
+// WithHeartbeat makes a heartbeat set the time by which the agent's next one is
+// due, interval after it: lifecycle.Config.Heartbeat, so that the lifecycle
+// runner looks at an agent only once it is due. Without it the time stays
+// unset, and the runner looks at the agent at every tick.
+func WithHeartbeat(interval time.Duration) Option {
+	return func(s *Service) { s.heartbeat = interval }
 }
 
 // EnrollSecretSet reports whether an enrollment secret closes enrollment.
@@ -203,6 +211,15 @@ func (s *Service) Get(ctx context.Context, id string) (*model.Agent, error) {
 	return s.store.GetAgent(ctx, id)
 }
 
+// Tasks returns the tasks the agent agentID reported, orphans included, sorted
+// by name: none for an agent that reported none.
+func (s *Service) Tasks(ctx context.Context, agentID string) ([]*model.AgentTask, error) {
+	if agentID == "" {
+		return nil, storage.ErrInvalidArgument
+	}
+	return s.store.ListAgentTasks(ctx, agentID)
+}
+
 // VerifyOrEnrollToken implements bearer auth for an agent: trust on first use,
 // or enrollment by derived token when an enrollment secret is set.
 //
@@ -213,7 +230,7 @@ func (s *Service) Get(ctx context.Context, id string) (*model.Agent, error) {
 // other returns ErrEnrollRefused, an ErrUnauthenticated, and stores nothing.
 // Without a secret, it enrolls the presented token as a stored credential.
 //
-// A later sync is checked against the credential:
+// A later call is checked against the credential:
 //   - a stored one is compared with the presented token (constant-time),
 //     whatever the length of the stored one and whether a secret is set. With
 //     the secret set, a stored token that DeriveToken derives for the agent ID
@@ -223,7 +240,7 @@ func (s *Service) Get(ctx context.Context, id string) (*model.Agent, error) {
 //     secret, which the agent got when it was re-provisioned under the current
 //     secret, moves the credential to the current secret, at the same
 //     generation. Without a secret, or with the token of another secret, the
-//     sync is refused with a DerivedCredentialError.
+//     call is refused with a DerivedCredentialError.
 //
 // A missing or wrong token returns ErrUnauthenticated. The read-check-write
 // runs inside one transaction so two concurrent first-contacts can't both
@@ -324,39 +341,6 @@ func (s *Service) rederive(ctx context.Context, tx storage.Storage, c *model.Age
 	return tx.UpsertAgentCredential(ctx, cred)
 }
 
-// AgentToken returns the bearer token podium presents to this agent: the token
-// of a stored credential, the token DeriveToken derives for the generation of a
-// derived one, or "" if the agent is not enrolled. A missing credential is not
-// an error. A derived credential with no secret set, or of another secret,
-// returns a DerivedCredentialError, so the caller makes no call. It writes
-// nothing. With agent auth disabled it returns "" at once: podium presents no
-// token.
-func (s *Service) AgentToken(ctx context.Context, agentID string) (string, error) {
-	if agentID == "" {
-		return "", storage.ErrInvalidArgument
-	}
-	if s.authDisabled {
-		return "", nil
-	}
-	c, err := s.store.GetAgentCredential(ctx, agentID)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			return "", nil
-		}
-		return "", err
-	}
-	if !c.Derived() {
-		return c.Token(), nil
-	}
-	if s.enrollSecret == "" {
-		return "", &DerivedCredentialError{AgentID: agentID, Generation: c.Generation(), NoSecret: true}
-	}
-	if !bytes.Equal(c.SecretID(), s.secretID) {
-		return "", &DerivedCredentialError{AgentID: agentID, Generation: c.Generation()}
-	}
-	return DeriveToken(s.enrollSecret, agentID, c.Generation()), nil
-}
-
 // CredentialSweep is what SweepCredentials found.
 type CredentialSweep struct {
 	// Converted is the stored credentials it made derived: their token was the
@@ -376,7 +360,7 @@ type CredentialSweep struct {
 // which keeps its enrollment time, and counts what is left (CredentialSweep).
 // It lists the credentials, then converts in one transaction each one that is
 // still such a stored credential when the transaction reads it again; one that
-// a sync converted or changed in between is left as it is. Without a secret it
+// a poll converted or changed in between is left as it is. Without a secret it
 // converts nothing, and a sweep with nothing to convert writes nothing.
 func (s *Service) SweepCredentials(ctx context.Context) (CredentialSweep, error) {
 	creds, err := storage.CollectPages(ctx, func(o storage.ListOptions) (*storage.AgentCredentialListResult, error) {
@@ -430,76 +414,90 @@ func (s *Service) SweepCredentials(ctx context.Context) (CredentialSweep, error)
 	return res, nil
 }
 
-// Upsert an agent. The row keeps its creation time, the labels that the control
-// plane owns and, when the sync reports none, its heartbeat interval.
+// Heartbeat writes the row of the agent that a poll describes, hb.Agent. The
+// row keeps its creation time, the labels the control plane owns, its revision,
+// its purge request and what the agent reported applied, which Report records;
+// the rest is the poll's. A new row takes the next revision of the store meta,
+// in the same transaction, and asks for no purge; without a store meta it is
+// refused with storage.ErrNoStoreMeta. With a heartbeat interval set
+// (WithHeartbeat) the next heartbeat is due that long after the poll.
 //
-// The result says what the sync changed in the row: see UpsertResult. It is
-// judged inside the transaction, against the row the sync replaces, and is zero
-// when the sync fails. A reconnected agent also gets its failed rollouts back
-// to pending.
-func (s *Service) Upsert(ctx context.Context, m *model.Agent) (UpsertResult, error) {
+// A poll that says the agent applied a revision of this store above the one
+// the store holds for it, the row's or, for a new row, the store meta's, comes
+// from an agent that applied it before the store was restored from a backup:
+// the store's revision moves past it and the row takes the next one, in the
+// same transaction (storage.AdvancePastApplied), so that the agent gets the
+// store's desired state at once instead of waiting for a revision above the
+// one it applied. That is logged at WARN.
+//
+// The result says what the poll changed in the row: see UpsertResult. It is
+// judged inside the transaction, against the row the poll replaces, and is zero
+// when the heartbeat fails.
+func (s *Service) Heartbeat(ctx context.Context, hb HeartbeatInput) (UpsertResult, error) {
+	m := hb.Agent
 	if m == nil {
 		return UpsertResult{}, storage.ErrInvalidArgument
 	}
+	if s.heartbeat > 0 {
+		m.SetStaleAt(m.LastSeenAt().Add(s.heartbeat))
+	}
 
 	var (
-		res     UpsertResult
-		existed bool
+		res      UpsertResult
+		existed  bool
+		advanced bool
 	)
 	err := s.store.WithTx(ctx, func(tx storage.Storage) error {
-		res, existed = UpsertResult{}, false
+		res, existed, advanced = UpsertResult{}, false, false
 		existing, err := tx.GetAgent(ctx, m.ID())
 		switch {
 		case err == nil:
 			existed = true
-			// m comes from a sync, so it is active: a reconnect is an
+			// m comes from a poll, so it is active: a reconnect is an
 			// existing row that was not, or an uptime that went down.
 			res.Reconnected = m.ReconnectedSince(existing.Status(), existing.UptimeSeconds())
 			m.SetCreatedAt(existing.CreatedAt())
+			m.SetRevision(existing.Revision())
+			m.SetPurgeOrphans(existing.PurgeOrphans())
+			m.SetAppliedRevision(existing.AppliedRevision())
+			m.SetAppliedStoreID(existing.AppliedStoreID())
+			m.SetAppliedAt(existing.AppliedAt())
 			for k, v := range existing.LabelsAll() {
 				m.LabelAdd(k, v)
 			}
-			if m.HeartbeatInterval() == 0 && existing.HeartbeatInterval() > 0 {
-				m.SetHeartbeatInterval(existing.HeartbeatInterval())
-			}
 			res.Visible = m.ChangedVisiblySince(existing)
+			if advanced, err = storage.AdvancePastApplied(ctx, tx, m, hb.AppliedStoreID, hb.AppliedRevision); err != nil {
+				return err
+			}
 		case errors.Is(err, storage.ErrNotFound):
 			res = UpsertResult{Visible: true, Reconnected: true}
-		default:
-			return err
-		}
-		if hb := m.HeartbeatInterval(); hb > 0 {
-			m.SetStaleAt(m.LastSeenAt().Add(hb))
-		}
-		if err := tx.UpsertAgent(ctx, m); err != nil {
-			return err
-		}
-		if res.Reconnected {
-			rollouts, err := storage.AllRollouts(ctx, tx, tx.BuildRolloutFilter(storage.RolloutQueryCriteria{AgentID: m.ID()}))
+			meta, err := storage.RequireStoreMeta(ctx, tx)
 			if err != nil {
 				return err
 			}
-			for _, ro := range rollouts {
-				if ro.Status() != enum.SyncStatusFailed && ro.Status() != enum.SyncStatusUnknown {
-					continue
-				}
-				if ro.Intent() == enum.RolloutIntentNoop {
-					if ro.ActualTaskID() == "" {
-						ro.SetIntent(enum.RolloutIntentInstall)
-					} else {
-						ro.SetIntent(enum.RolloutIntentUpdate)
-					}
-				}
-				ro.MarkPending(ro.DesiredGeneration())
-				if err = tx.UpsertRollout(ctx, ro); err != nil {
-					return err
-				}
+			advanced = hb.AppliedStoreID == meta.ID() && meta.AdvanceRevision(hb.AppliedRevision)
+			m.SetRevision(meta.NextRevision())
+			m.SetPurgeOrphans(false)
+			m.SetAppliedRevision(0)
+			m.SetAppliedStoreID("")
+			m.SetAppliedAt(time.Time{})
+			if err := tx.UpsertStoreMeta(ctx, meta); err != nil {
+				return err
 			}
+		default:
+			return err
 		}
-		return nil
+		return tx.UpsertAgent(ctx, m)
 	})
 	if err != nil {
 		return UpsertResult{}, err
+	}
+	if advanced {
+		s.logger.Warn().
+			Str("agent_id", m.ID()).
+			Uint64("applied_revision", hb.AppliedRevision).
+			Uint64("revision", m.Revision()).
+			Msg("agent applied a revision of this store above any the store holds for it: the store was restored from a backup; its revisions now continue past it")
 	}
 
 	s.logger.Debug().
@@ -507,8 +505,7 @@ func (s *Service) Upsert(ctx context.Context, m *model.Agent) (UpsertResult, err
 		Bool("existed", existed).
 		Bool("visible", res.Visible).
 		Bool("reconnected", res.Reconnected).
-		Str("heartbeat", m.HeartbeatInterval().String()).
-		Msg("agent upserted")
+		Msg("agent heartbeat")
 	return res, nil
 }
 
@@ -579,9 +576,8 @@ func (s *Service) now() time.Time {
 }
 
 // ResetCredential issues the agent a new credential in place of the one it
-// holds, in one transaction: from its commit discovery refuses the old token,
-// and AgentToken returns the new one, so the old token stops working in both
-// directions at once. The credential keeps its enrollment time.
+// holds, in one transaction: from its commit the old token is refused. The
+// credential keeps its enrollment time.
 //
 // With an enrollment secret set, the new credential is derived, and names the
 // current secret, whatever secret the old one derived from. Its generation is the
@@ -674,14 +670,16 @@ func generationFloor(now time.Time) uint32 {
 	}
 }
 
-// Delete removes the agent's row, if it has one, and every rollout of the agent
-// ID in one transaction, so that an agent never loses its rollouts and keeps its
-// row, or the reverse. It returns the row it removed, nil when there was none:
-// lifecycle deletion drops the row and leaves the rollouts, which this drops. The
-// credential of the agent stays, and so does its execution history: an agent that
-// still runs registers again at its next sync, with its credential, and without
-// the labels operators set and without rollouts. ErrNotFound when the store holds
-// neither a row nor a rollout of the ID.
+// Delete removes the agent's row, if it has one, every rollout of the agent ID
+// and every task it reported, orphans included, in one transaction, so that an
+// agent never loses its rollouts and keeps its row, or the reverse. It returns
+// the row it removed, nil when there was none: lifecycle deletion drops the row
+// and leaves the rollouts, which this drops. The credential of the agent stays,
+// and so does its execution history: an agent that still runs registers again
+// at its next poll, with its credential, and without the labels operators set
+// and without rollouts. ErrNotFound when the store holds neither a row nor a
+// rollout of the ID. Delete issues no revision, as no row is left to hold one:
+// the agent's next row takes the store's next revision (Heartbeat).
 func (s *Service) Delete(ctx context.Context, id string) (*model.Agent, error) {
 	if id == "" {
 		return nil, storage.ErrInvalidArgument
@@ -708,6 +706,9 @@ func (s *Service) Delete(ctx context.Context, id string) (*model.Agent, error) {
 			if err = tx.DeleteRollout(ctx, ro.ID()); err != nil {
 				return err
 			}
+		}
+		if err = tx.DeleteAgentTasksByAgent(ctx, id); err != nil {
+			return err
 		}
 		if ag != nil {
 			if err = tx.DeleteAgent(ctx, id); err != nil {

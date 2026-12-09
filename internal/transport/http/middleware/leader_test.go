@@ -40,7 +40,7 @@ func TestBuildTarget(t *testing.T) {
 		{"ipv4 host:port → http", "10.0.0.1:7000", 8080, false, "http://10.0.0.1:8080"},
 		{"ipv4 with tls → https", "10.0.0.1:7000", 8080, true, "https://10.0.0.1:8080"},
 		{"ipv6 bracketed → rebracketed", "[::1]:7000", 8080, false, "http://[::1]:8080"},
-		{"bare host (no port)", "leader-host", 8082, false, "http://leader-host:8082"},
+		{"bare host (no port)", "leader-host", 9090, false, "http://leader-host:9090"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

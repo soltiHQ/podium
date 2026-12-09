@@ -2,16 +2,19 @@ package wire
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
 	restv1 "github.com/soltiHQ/control-plane/api/rest/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
-	"github.com/soltiHQ/control-plane/internal/proxy"
 )
 
-// AgentToREST maps a domain Agent to its REST DTO.
-func AgentToREST(a *model.Agent) restv1.Agent {
+// AgentToREST maps a domain Agent to its REST DTO. storeID is the ID of this
+// store, empty before it has one: the agent is in sync when the revision it
+// applied is its current one, of this store.
+func AgentToREST(a *model.Agent, storeID string) restv1.Agent {
 	if a == nil {
 		return restv1.Agent{}
 	}
@@ -36,13 +39,94 @@ func AgentToREST(a *model.Agent) restv1.Agent {
 		Metadata: a.MetadataAll(),
 		Labels:   a.LabelsAll(),
 
-		Endpoint:     a.Endpoint(),
-		EndpointType: string(a.EndpointType()),
-		APIVersion:   a.APIVersion().String(),
+		Status:     a.Status().String(),
+		LastSeenAt: a.LastSeenAt().Format(time.RFC3339),
 
-		Status:            a.Status().String(),
-		LastSeenAt:        a.LastSeenAt().Format(time.RFC3339),
-		HeartbeatInterval: int(a.HeartbeatInterval().Seconds()),
+		Revision:        a.Revision(),
+		AppliedRevision: a.AppliedRevision(),
+		InSync:          storeID != "" && a.AppliedStoreID() == storeID && a.AppliedRevision() == a.Revision(),
+	}
+}
+
+// AgentTaskToREST maps a task an agent reported to its REST DTO, with r, the
+// rollout of the task's spec on the agent, nil for a task podium does not
+// manage: the slot is the one of the manifest the rollout deployed.
+func AgentTaskToREST(t *model.AgentTask, r *model.Rollout) restv1.AgentTask {
+	if t == nil {
+		return restv1.AgentTask{}
+	}
+	st := t.Status()
+	out := restv1.AgentTask{
+		CreatedAt: t.CreatedAt().UnixMilli(),
+		UpdatedAt: t.ReportedAt().UnixMilli(),
+		Attempt:   int(st.GetAttempt()),
+
+		UID:                t.UID(),
+		Generation:         t.Generation(),
+		ObservedGeneration: st.GetObservedGeneration(),
+		ID:                 t.Name(),
+		Status:             taskPhaseString(st.GetPhase()),
+		Error:              st.GetError(),
+		StoreID:            t.StoreID(),
+
+		ExitCode:   st.ExitCode,
+		Conditions: make([]restv1.AgentTaskCondition, 0, len(st.GetConditions())),
+	}
+	for _, c := range st.GetConditions() {
+		at := c.GetLastTransitionTime()
+		out.Conditions = append(out.Conditions, restv1.AgentTaskCondition{
+			Type: c.GetType(), Status: conditionStatusString(c.GetStatus()), ObservedGeneration: c.GetObservedGeneration(),
+			LastTransitionTime: &at, Reason: c.GetReason(), Message: c.GetMessage(),
+		})
+	}
+	setRollout(&out, r)
+	return out
+}
+
+// RolloutTaskToREST maps r, a rollout of a spec on an agent whose task the
+// agent has not reported, to the REST DTO of that task: its name, the slot of
+// the manifest r deployed, and r.
+func RolloutTaskToREST(r *model.Rollout) restv1.AgentTask {
+	out := restv1.AgentTask{Conditions: []restv1.AgentTaskCondition{}}
+	if r != nil {
+		out.ID = TaskNameForSpec(r.SpecID())
+		setRollout(&out, r)
+	}
+	return out
+}
+
+// setRollout gives t the rollout r that manages it, if any, and the slot of
+// the manifest r deployed.
+func setRollout(t *restv1.AgentTask, r *model.Rollout) {
+	if r == nil {
+		return
+	}
+	t.Slot = r.Manifest().GetSpec().GetSlot()
+	entry := RolloutEntryToREST(r)
+	t.Rollout = &entry
+}
+
+// taskPhaseString is the lowercase name of a task phase: TASK_PHASE_RUNNING is
+// "running".
+func taskPhaseString(p taskv1.TaskPhase) string {
+	return strings.ToLower(strings.TrimPrefix(p.String(), "TASK_PHASE_"))
+}
+
+// conditionStatusString is a condition status as the SDK names it: True, False
+// or Unknown, empty for none, and the number of a status this version does not
+// know.
+func conditionStatusString(s taskv1.ConditionStatus) string {
+	switch s {
+	case taskv1.ConditionStatus_CONDITION_STATUS_UNKNOWN:
+		return "Unknown"
+	case taskv1.ConditionStatus_CONDITION_STATUS_TRUE:
+		return "True"
+	case taskv1.ConditionStatus_CONDITION_STATUS_FALSE:
+		return "False"
+	case taskv1.ConditionStatus_CONDITION_STATUS_UNSPECIFIED:
+		return ""
+	default:
+		return s.String()
 	}
 }
 
@@ -115,9 +199,9 @@ func SessionToREST(s *model.Session) restv1.Session {
 	}
 }
 
-// SpecToREST maps a domain Spec to its REST DTO. Attaches the canonical
-// proto-JSON preview via proxy.SpecToProto — used by the UI to show what
-// the agent will actually receive.
+// SpecToREST maps a domain Spec to its REST DTO. Attaches the manifest
+// preview — used by the UI to show what the agent will actually receive,
+// without the store's label, which a deploy adds (SpecManifest).
 func SpecToREST(ts *model.Spec) restv1.Spec {
 	if ts == nil {
 		return restv1.Spec{}
@@ -149,8 +233,8 @@ func SpecToREST(ts *model.Spec) restv1.Spec {
 	if w := ts.Workload(); !w.IsZero() {
 		out.Workload = &restv1.Workload{APIVersion: w.APIVersion, Kind: w.Kind, SchemaFingerprint: w.SchemaFingerprint, Body: w.Body}
 	}
-	if p, err := proxy.SpecToProto(ts); err == nil {
-		if preview, perr := proxy.CreateSpecWirePreview(p); perr == nil && len(preview) > 0 {
+	if p, err := specManifest(ts); err == nil {
+		if preview, perr := CreateSpecWirePreview(p); perr == nil && len(preview) > 0 {
 			out.CreateSpec = json.RawMessage(preview)
 		}
 	}
@@ -186,18 +270,15 @@ func RolloutEntryToREST(ss *model.Rollout) restv1.RolloutEntry {
 	}
 	out := restv1.RolloutEntry{
 		Status:             ss.Status().String(),
-		Intent:             ss.Intent().String(),
 		DesiredGeneration:  ss.DesiredGeneration(),
 		ObservedGeneration: ss.ObservedGeneration(),
-		Attempts:           ss.Attempts(),
 		AgentID:            ss.AgentID(),
-		ActualTaskID:       ss.ActualTaskID(),
-	}
-	if !ss.LastPushedAt().IsZero() {
-		out.LastPushedAt = ss.LastPushedAt().Format(time.RFC3339)
 	}
 	if !ss.LastSyncedAt().IsZero() {
 		out.LastSyncedAt = ss.LastSyncedAt().Format(time.RFC3339)
+	}
+	if ss.Status() == enum.SyncStatusPending && !ss.UpdatedAt().IsZero() {
+		out.PendingSince = ss.UpdatedAt().Format(time.RFC3339)
 	}
 	if ss.Error() != "" {
 		out.Error = ss.Error()

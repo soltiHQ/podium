@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/domain/model"
@@ -18,7 +19,7 @@ func TestCountsMatchAScan(t *testing.T) {
 	s := New()
 	statuses := []enum.AgentStatus{enum.AgentStatusActive, enum.AgentStatusInactive, enum.AgentStatusDisconnected}
 	for i := range 30 {
-		a, err := model.NewAgent(fmt.Sprintf("agent-%d", i), "n", "http://10.0.0.1:8085")
+		a, err := model.NewAgent(fmt.Sprintf("agent-%d", i), "n")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -33,7 +34,7 @@ func TestCountsMatchAScan(t *testing.T) {
 		case 1:
 			r.MarkSynced(1)
 		case 2:
-			r.MarkDrift()
+			r.RestoreState(enum.SyncStatusDrift, 0, "", time.Time{})
 		case 3:
 			r.MarkFailed("x")
 		}

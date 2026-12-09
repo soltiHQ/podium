@@ -156,10 +156,10 @@ func benchPrune(b *testing.B, open func(*testing.B) storage.Storage, rows, due i
 	}
 }
 
-// addDue captures n rows through the service, so that its counters know of them,
-// a millisecond apart from just inside retention, which opens at from: a clock
-// that moves on by a second leaves them all past it. pass gives each call rows of
-// new identities.
+// addDue archives n rows through the service, as a report does (RecordInTx),
+// so that its counters know of them, a millisecond apart from just inside
+// retention, which opens at from: a clock that moves on by a second leaves them
+// all past it. pass gives each call rows of new identities.
 func addDue(ctx context.Context, svc *Service, from time.Time, pass, n int) error {
 	records := make([]*model.ExecutionRecord, n)
 	for i := range n {
@@ -180,6 +180,5 @@ func addDue(ctx context.Context, svc *Service, from time.Time, pass, n int) erro
 		}
 		records[i] = e
 	}
-	_, err := svc.commit(ctx, records, CaptureResult{})
-	return err
+	return svc.store.WithTx(ctx, func(tx storage.Storage) error { return svc.RecordInTx(ctx, tx, records) })
 }

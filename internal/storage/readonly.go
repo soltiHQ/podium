@@ -15,8 +15,15 @@ func MarkReadOnly(ctx context.Context) context.Context {
 }
 
 // IsReadOnly reports whether ctx, or a context it derives from, was marked by
-// MarkReadOnly.
+// MarkReadOnly, and ReadPrimary did not unmark it since.
 func IsReadOnly(ctx context.Context) bool {
 	marked, _ := ctx.Value(readOnlyKey{}).(bool)
 	return marked
+}
+
+// ReadPrimary returns a copy of ctx that is not read-only, whether or not ctx
+// was marked by MarkReadOnly: a read that must see the latest commit, as one
+// that a change feed woke for it, reads the primary within a marked request.
+func ReadPrimary(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readOnlyKey{}, false)
 }

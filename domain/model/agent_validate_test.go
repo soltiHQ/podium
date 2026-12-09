@@ -8,7 +8,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/soltiHQ/control-plane/domain"
-	"github.com/soltiHQ/control-plane/domain/enum"
 )
 
 // The rule is the SDK AgentId rule (solti-model validate_identity).
@@ -25,103 +24,13 @@ func TestValidateAgentIDRejectsUnsafeCharacters(t *testing.T) {
 	}
 }
 
-// Addresses the SDK advertises, plus the gRPC forms normalizeGrpcTarget accepts.
-func TestValidateAgentEndpointAcceptsSDKForms(t *testing.T) {
-	for _, tc := range []struct {
-		endpoint string
-		kind     enum.EndpointType
-	}{
-		{"http://127.0.0.1:8085", enum.EndpointHTTP},
-		{"http://10.0.0.5:8085", enum.EndpointHTTP},
-		{"https://agent.example.com:8443", enum.EndpointHTTP},
-		{"http://[::1]:8085", enum.EndpointHTTP},
-		{"http://agent.example.com", enum.EndpointHTTP},
-		{"http://127.0.0.1:8085/", enum.EndpointHTTP},
-		{"http://10.0.0.5:1", enum.EndpointHTTP},
-		{"http://10.0.0.5:65535", enum.EndpointHTTP},
-		{"127.0.0.1:50051", enum.EndpointGRPC},
-		{"10.0.0.5:1", enum.EndpointGRPC},
-		{"[::1]:65535", enum.EndpointGRPC},
-		{"localhost:50052", enum.EndpointGRPC},
-		{"[::1]:50051", enum.EndpointGRPC},
-		{"localhost:50052/", enum.EndpointGRPC},
-		{"http://localhost:50052", enum.EndpointGRPC},
-		{"https://agent.example.com:443/", enum.EndpointGRPC},
-	} {
-		if err := ValidateAgentEndpoint(tc.endpoint, tc.kind); err != nil {
-			t.Errorf("ValidateAgentEndpoint(%q, %s) = %v, want nil", tc.endpoint, tc.kind, err)
-		}
-	}
-}
-
-// Reverse-proxy base paths the SDK documents for advertised HTTP agent URLs.
-func TestValidateAgentEndpointAcceptsBasePath(t *testing.T) {
-	for _, endpoint := range []string{
-		"http://h:1/admin",
-		"https://gw.example.com/agents/a1",
-		"https://gw.example.com/agents/a1/",
-		"http://10.0.0.5:8085/solti/node-1.example.com_x",
-	} {
-		if err := ValidateAgentEndpoint(endpoint, enum.EndpointHTTP); err != nil {
-			t.Errorf("ValidateAgentEndpoint(%q, http) = %v, want nil", endpoint, err)
-		}
-	}
-}
-
-func TestValidateAgentEndpointRejectsUnsafeForms(t *testing.T) {
-	for _, tc := range []struct {
-		endpoint string
-		kind     enum.EndpointType
-	}{
-		{"http://[", enum.EndpointHTTP},
-		{"http://u:p@h:1", enum.EndpointHTTP},
-		{"http://h:1/admin#", enum.EndpointHTTP},
-		{"http://h:1?x=1", enum.EndpointHTTP},
-		{"ftp://h:1", enum.EndpointHTTP},
-		{"http://:80", enum.EndpointHTTP},
-		{"", enum.EndpointHTTP},
-		{"h:1", enum.EndpointHTTP},
-		{"http://h:1/agents/../admin", enum.EndpointHTTP},
-		{"http://h:1/agents/./a1", enum.EndpointHTTP},
-		{"http://h:1/agents/..", enum.EndpointHTTP},
-		{"http://h:1//admin", enum.EndpointHTTP},
-		{"http://h:1/agents//a1", enum.EndpointHTTP},
-		{"http://h:1/agents/a1//", enum.EndpointHTTP},
-		{"http://h:1//", enum.EndpointHTTP},
-		{"http://h:1/%2e%2e/admin", enum.EndpointHTTP},
-		{"http://h:1/agents%2Fa1", enum.EndpointHTTP},
-		{"http://h:1/agents%20a1", enum.EndpointHTTP},
-		{"http://h:1/agents a1", enum.EndpointHTTP},
-		{"http://h:1?", enum.EndpointHTTP},
-		{"http://h:1#", enum.EndpointHTTP},
-		{"http://h:0", enum.EndpointHTTP},
-		{"http://h:65536", enum.EndpointHTTP},
-		{"http://h:", enum.EndpointHTTP},
-		{"http://::1:8085", enum.EndpointHTTP},
-		{"h", enum.EndpointGRPC},
-		{"h:0", enum.EndpointGRPC},
-		{"http://h", enum.EndpointGRPC},
-		{"u@h:1", enum.EndpointGRPC},
-		{"h:1/admin", enum.EndpointGRPC},
-		{"h:1?x=1", enum.EndpointGRPC},
-		{"unix:///run/agent.sock", enum.EndpointGRPC},
-		{"dns:///h:1", enum.EndpointGRPC},
-		{"::1:50051", enum.EndpointGRPC},
-		{"http://h:1", enum.EndpointType("smtp")},
-	} {
-		if err := ValidateAgentEndpoint(tc.endpoint, tc.kind); !errors.Is(err, domain.ErrInvalidArgument) {
-			t.Errorf("ValidateAgentEndpoint(%q, %s) = %v, want ErrInvalidArgument", tc.endpoint, tc.kind, err)
-		}
-	}
-}
-
-// The capability fields of a sync are bounded one by one: the runners, and per
+// The capability fields of a poll are bounded one by one: the runners, and per
 // runner its name, labels and workloads. Each row is a value at its limit, which
 // passes, or one over it, which is refused with the field named. The runner and
 // the workload that break a limit come second, to show the index in the name.
 // No byte limit is below the SDK's own (a label key and an api_version of 317
-// bytes), because the SDK treats a refusal as permanent; the counts are caps that
-// the SDK does not have.
+// bytes), because a refused poll is refused again at every poll until the agent
+// changes; the counts are caps that the SDK does not have.
 func TestNewAgentFromEnforcesCapabilityLimits(t *testing.T) {
 	text := func(n int) string { return strings.Repeat("x", n) }
 	// labels builds entries with distinct zero-padded keys of exactly keyBytes.
@@ -213,7 +122,7 @@ func TestNewAgentFromEnforcesCapabilityLimits(t *testing.T) {
 		{"distinct fingerprints over limit", distinct(200, 57, 0), "agent capabilities declare more than 256 distinct schema fingerprints"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := AgentParams{ID: "agent-1", Name: "Agent", Endpoint: "http://10.0.0.5:8085", EndpointType: 2, APIVersion: 1}
+			p := AgentParams{ID: "agent-1", Name: "Agent"}
 			tc.edit(&p)
 			_, err := NewAgentFrom(p)
 			switch {
@@ -255,7 +164,7 @@ func TestNewAgentFromCutsPlatformFields(t *testing.T) {
 			"platform": {func(p *AgentParams, v string) { p.Platform = v }, (*Agent).Platform},
 		} {
 			t.Run(field+", "+tc.name, func(t *testing.T) {
-				p := AgentParams{ID: "agent-1", Name: "Agent", Endpoint: "http://10.0.0.5:8085", EndpointType: 2, APIVersion: 1}
+				p := AgentParams{ID: "agent-1", Name: "Agent"}
 				set.edit(&p, tc.in)
 				a, err := NewAgentFrom(p)
 				if err != nil {
@@ -312,11 +221,6 @@ func TestNewAgentFromEnforcesFieldLimits(t *testing.T) {
 		edit  func(*AgentParams)
 		valid bool
 	}{
-		{"heartbeat unset", func(p *AgentParams) { p.HeartbeatIntervalS = 0 }, true},
-		{"heartbeat one second", func(p *AgentParams) { p.HeartbeatIntervalS = 1 }, true},
-		{"heartbeat one hour", func(p *AgentParams) { p.HeartbeatIntervalS = 3600 }, true},
-		{"negative heartbeat", func(p *AgentParams) { p.HeartbeatIntervalS = -1 }, false},
-		{"heartbeat over one hour", func(p *AgentParams) { p.HeartbeatIntervalS = 3601 }, false},
 		{"name at limit", func(p *AgentParams) { p.Name = strings.Repeat("n", 256) }, true},
 		{"name over limit", func(p *AgentParams) { p.Name = strings.Repeat("n", 257) }, false},
 		{"metadata at limits", func(p *AgentParams) { p.Metadata = metadata(64, 128, 1024) }, true},
@@ -325,11 +229,9 @@ func TestNewAgentFromEnforcesFieldLimits(t *testing.T) {
 		{"metadata value over limit", func(p *AgentParams) { p.Metadata = metadata(1, 8, 1025) }, false},
 		{"empty id", func(p *AgentParams) { p.ID = "" }, false},
 		{"unsafe id", func(p *AgentParams) { p.ID = "a/b" }, false},
-		{"unparsable endpoint", func(p *AgentParams) { p.Endpoint = "http://[" }, false},
-		{"missing endpoint", func(p *AgentParams) { p.Endpoint = "" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := AgentParams{ID: "agent-1", Name: "Agent", Endpoint: "http://10.0.0.5:8085", EndpointType: 2, APIVersion: 1}
+			p := AgentParams{ID: "agent-1", Name: "Agent"}
 			tc.edit(&p)
 			_, err := NewAgentFrom(p)
 			if tc.valid && err != nil {

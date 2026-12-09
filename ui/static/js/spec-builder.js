@@ -269,9 +269,9 @@
       if(base.agents.length===0 && base.label_rows.length>0) base.target_mode='labels';
     }
     return {...base,
-      // Every known agent, plus selected ones discovery no longer lists.
+      // Every known agent, plus selected ones no longer registered.
       get agentOptions() { return [...new Set([...this.agents_opts,...this.agents])].sort(); },
-      agentTypes(id) { const a=this.agents_info[id]; if(!a) return 'not in discovery'; const kinds=[...declaredTypes(a).values()].map(t=>t.kind); return kinds.length ? kinds.join(', ') : 'no workload types'; },
+      agentTypes(id) { const a=this.agents_info[id]; if(!a) return 'not registered'; const kinds=[...declaredTypes(a).values()].map(t=>t.kind); return kinds.length ? kinds.join(', ') : 'no workload types'; },
       // Groups of agents that declare one type with one schema, from the catalog.
       get groupList() {
         const out=[];

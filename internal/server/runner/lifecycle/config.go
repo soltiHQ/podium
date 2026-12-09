@@ -17,11 +17,18 @@ const (
 	defaultInactiveMultiplier   = 2
 	defaultDisconnectMultiplier = 5
 	defaultDeleteMultiplier     = 10
+
+	// pollMargin is what an agent's inactive window keeps past a poll's wait:
+	// the poll's round trip and the agent's turn before the next one.
+	pollMargin = 5 * time.Second
 )
 
 // Config configures the lifecycle runner.
 //
-// An agent is deleted once its silence exceeds the larger of DeleteAfter and DeleteMultiplier × its heartbeat interval.
+// An agent is alive by its last poll: each poll is its heartbeat, and its silence counts from the last one. A poll
+// waits up to 25 seconds, and the agent polls again at once, so DefaultHeartbeat is the interval within which an
+// agent polls. An agent is deleted once its silence exceeds the larger of DeleteAfter and DeleteMultiplier ×
+// DefaultHeartbeat.
 type Config struct {
 	TickInterval         time.Duration `yaml:"tick_interval"`
 	DefaultHeartbeat     time.Duration `yaml:"default_heartbeat"`
@@ -67,6 +74,10 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+// Heartbeat is DefaultHeartbeat, or its default when unset: the interval within
+// which an agent polls again.
+func (c Config) Heartbeat() time.Duration { return c.withDefaults().DefaultHeartbeat }
+
 // ErrNegativeValue indicates a negative interval, multiplier or count; zero
 // keeps the default.
 var ErrNegativeValue = errors.New("lifecycle: negative value")
@@ -89,6 +100,26 @@ func (c Config) Validate() error {
 		if v.neg {
 			return fmt.Errorf("%w: %s", ErrNegativeValue, v.key)
 		}
+	}
+	return nil
+}
+
+// ErrHeartbeatBelowPoll indicates a DefaultHeartbeat and InactiveMultiplier
+// under which an agent that waits on its polls turns inactive between two.
+var ErrHeartbeatBelowPoll = errors.New("lifecycle: an agent waiting on a poll would turn inactive before its next poll")
+
+// CheckPollWait reports a configuration under which an agent that polls again
+// as each poll ends, after up to pollWait, turns inactive in between:
+// DefaultHeartbeat times InactiveMultiplier, each with its default when zero,
+// shorter than pollWait and 5 s more.
+func (c Config) CheckPollWait(pollWait time.Duration) error {
+	c = c.withDefaults()
+	mult := time.Duration(c.InactiveMultiplier)
+	need := pollWait + pollMargin
+	if window := c.DefaultHeartbeat * mult; window < need {
+		least := (need + mult - 1) / mult
+		return fmt.Errorf("%w: default_heartbeat %s × inactive_multiplier %d is %s, and a poll waits up to %s, with %s more for its round trip: set default_heartbeat to %s or more, or raise inactive_multiplier",
+			ErrHeartbeatBelowPoll, c.DefaultHeartbeat, c.InactiveMultiplier, window, pollWait, pollMargin, least)
 	}
 	return nil
 }

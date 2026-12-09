@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/soltiHQ/control-plane/internal/auth/session"
 	"github.com/soltiHQ/control-plane/internal/auth/token"
 	"github.com/soltiHQ/control-plane/internal/auth/token/jwt"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/storage"
 	"github.com/soltiHQ/control-plane/internal/transport/errkind"
@@ -62,7 +64,7 @@ func TestFollowerWriteIsUnavailableWithLeaderHint(t *testing.T) {
 	store := follower.profile.Store()
 	wantLeader := net.JoinHostPort("127.0.0.1", strconv.Itoa(httpPort))
 
-	agent, err := model.NewAgent("a1", "agent-1", "http://a1")
+	agent, err := model.NewAgent("a1", "agent-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,6 +115,88 @@ func TestFollowerWriteIsUnavailableWithLeaderHint(t *testing.T) {
 	}
 	if _, err := follower.profile.inner.GetAgent(ctx, "a1"); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("the follower holds the agent of a refused write: %v", err)
+	}
+}
+
+// keyCounts counts the keys a node's inner store tells its sink, by key.
+type keyCounts struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (k *keyCounts) add(keys ...string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for _, key := range keys {
+		k.counts[key]++
+	}
+}
+
+func (k *keyCounts) of(key string) int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.counts[key]
+}
+
+// TestRaftFollowerNotifiedOnApply writes an agent on the leader of three nodes,
+// whose inner stores each tell a change feed of their own the keys of the
+// commands the node applies. A waiter of the agent's key on a follower's feed,
+// watching before the write, wakes within a second of it, as the follower
+// applies the command; and the store of every node tells the key once, the
+// leader's too, which proposed the command and applied it.
+func TestRaftFollowerNotifiedOnApply(t *testing.T) {
+	c := loopbackNodes(t, "n1", "n2", "n3")
+	feeds := make(map[string]*changefeed.Feed, len(c.nodes))
+	counts := make(map[string]*keyCounts, len(c.nodes))
+	for _, n := range c.nodes {
+		feed, count := changefeed.New(), &keyCounts{counts: map[string]int{}}
+		feeds[n.id], counts[n.id] = feed, count
+		n.sink = func(keys ...string) {
+			count.add(keys...)
+			feed.Notify(keys...)
+		}
+		n.start(t, c.discovery(t))
+	}
+	leader := c.leader(t, 10*time.Second)
+	follower := c.follower(t, leader)
+	key := changefeed.RevKey("a1")
+
+	type wake struct {
+		woke bool
+		at   time.Time
+	}
+	woken := make(chan wake, 1)
+	watch := feeds[follower.id].Watch(key)
+	go func() {
+		woke := watch.Wait(context.Background(), 10*time.Second)
+		woken <- wake{woke, time.Now()}
+	}()
+	start := time.Now()
+	if err := leader.profile.Store().UpsertAgent(context.Background(), testAgent(t, "a1")); err != nil {
+		t.Fatalf("write on the leader: %v", err)
+	}
+	if n := counts[leader.id].of(key); n != 1 {
+		t.Fatalf("the leader's store told %s %d times once the write returned, want once", key, n)
+	}
+	w := <-woken
+	if !w.woke {
+		t.Fatalf("the waiter on follower %s did not wake within 10s of the write", follower.id)
+	}
+	if elapsed := w.at.Sub(start); elapsed >= time.Second {
+		t.Fatalf("the waiter on follower %s woke %s after the write began, want within a second", follower.id, elapsed)
+	}
+	waitFor(t, 10*time.Second, "every node applying the write", func() bool {
+		for _, count := range counts {
+			if count.of(key) == 0 {
+				return false
+			}
+		}
+		return true
+	})
+	for id, count := range counts {
+		if n := count.of(key); n != 1 {
+			t.Errorf("the store of %s told %s %d times, want once", id, key, n)
+		}
 	}
 }
 

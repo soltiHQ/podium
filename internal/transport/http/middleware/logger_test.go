@@ -105,7 +105,7 @@ func TestAccessLogOfAThrottleIsDebug(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			h := RequestID()(Logger(zerolog.New(&logs))(http.HandlerFunc(tc.answer)))
-			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v1/discovery/sync", nil))
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v1/users", nil))
 
 			var line struct {
 				Level string `json:"level"`
@@ -169,7 +169,7 @@ func TestAccessLogOfAForwardedThrottleIsDebug(t *testing.T) {
 					http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("the follower served a write itself") })))))
 			t.Cleanup(follower.Close)
 
-			resp, err := follower.Client().Post(follower.URL+"/api/v1/discovery/sync", "application/json", strings.NewReader("{}"))
+			resp, err := follower.Client().Post(follower.URL+"/api/v1/users", "application/json", strings.NewReader("{}"))
 			if err != nil {
 				t.Fatal(err)
 			}
