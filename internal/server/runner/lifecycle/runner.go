@@ -83,15 +83,15 @@ const (
 // term start alone, so tick can ask it of a snapshot and reconcile of the re-read agent.
 func (r *Runner) due(a *model.Agent, now time.Time) action {
 	hb := r.cfg.DefaultHeartbeat
-	// Count the silence from the later of the last sync and the start of this leadership term: a control plane
-	// that was down, or a replica that did not lead, must not delete agents that had no chance to sync yet.
+	// Count the silence from the later of the last poll and the start of this leadership term: a control plane
+	// that was down, or a replica that did not lead, must not delete agents that had no chance to poll yet.
 	since := a.LastSeenAt()
 	if r.startedAt.After(since) {
 		since = r.startedAt
 	}
 	silence := now.Sub(since)
 	// Statuses rank active < inactive < disconnected and lifecycle never lowers one: the silence restarts at
-	// zero after a restart, and only a sync makes an agent active again.
+	// zero after a restart, and only a poll makes an agent active again.
 	switch {
 	case silence > max(r.cfg.DeleteAfter, hb*time.Duration(r.cfg.DeleteMultiplier)):
 		return actionDelete
@@ -143,7 +143,7 @@ func (r *Runner) reconcile(ctx context.Context, now time.Time, observed *model.A
 		if err != nil {
 			return err
 		}
-		// Discovery may have refreshed this agent after the stale snapshot was taken.
+		// A poll may have refreshed this agent after the stale snapshot was taken.
 		if !a.LastSeenAt().Equal(observed.LastSeenAt()) {
 			return nil
 		}

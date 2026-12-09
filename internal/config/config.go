@@ -69,11 +69,11 @@ var ErrEnrollSecretNeedsRequire = errors.New("enroll secret is set while agent_a
 // When Require is true (the default), enrolled agents are authenticated: the
 // first request of an unknown agent ID enrolls its token, and every later
 // request must present that token. By itself that does not keep other hosts
-// from enrolling new agent IDs (trust on first use). Set EnrollSecret, or
-// require client certificates (tls.server.client_ca_file), or keep the agents'
-// gRPC listener reachable only from agent networks; startup warns when neither
-// EnrollSecret nor a client CA is set. When false, no token is verified, and
-// startup logs a warning. Orthogonal to TLS.
+// from enrolling new agent IDs (trust on first use). Set EnrollSecret, or keep
+// the agents' gRPC listener reachable only from agent networks; startup warns
+// when no EnrollSecret is set. The listener asks for no client certificate.
+// When false, no token is verified, and startup logs a warning. Orthogonal to
+// TLS.
 type AgentAuthConfig struct {
 	Require bool `yaml:"require"`
 
@@ -183,7 +183,7 @@ type Config struct {
 func Default() Config {
 	return Config{
 		HTTP:      httpserver.Config{Name: "http", Addr: ":8080"},
-		GRPC:      grpcserver.Config{Name: "grpc-discovery", Addr: ":50051"},
+		GRPC:      grpcserver.Config{Name: "grpc", Addr: ":50051"},
 		Ops:       ops.Config{Name: "ops", Addr: "127.0.0.1:8081"},
 		Auth:      auth.Config{CookieSecure: auth.CookieSecureAuto}, // JWTSecret must be supplied externally
 		Cluster:   cluster.DefaultConfig(),

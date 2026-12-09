@@ -39,7 +39,9 @@ func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 	cfg.Auth = cfg.Auth.WithDefaults()
 	store := inmemory.New()
 	authModel := kit.New(store, cfg.Auth, bcrypt.MinCost)
-	svc, err := initServices(store, authModel, cfg.History, cfg.AgentAuth, logger, bcrypt.MinCost)
+	events := event.NewHub(logger)
+	defer events.Close()
+	svc, err := initServices(store, authModel, events, cfg, logger, bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,8 +75,6 @@ func TestAuthenticatedEventAndTaskLogStreamsShareLimitAndRelease(t *testing.T) {
 	}
 	allowed := tokenFor("allowed", []string{string(enum.AgentsGet)})
 	noPermission := tokenFor("no-permission", []string{string(enum.SpecsGet)})
-	events := event.NewHub(logger)
-	defer events.Close()
 	handler := buildMainHandler(cfg, logger, svc, authModel, events, memory.NewLeadership(), nil, nil, nil)
 	server := httptest.NewServer(handler)
 	defer server.Close()

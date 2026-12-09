@@ -141,11 +141,11 @@ func TestOneBarrierPerTerm(t *testing.T) {
 				return err
 			}
 			a.SetUptimeSeconds(int64(100 + i))
-			_, err = svc.Upsert(ctx, a)
+			_, err = svc.Heartbeat(ctx, agent.HeartbeatInput{Agent: a})
 			return err
 		}
 		if got, want := step("a heartbeat", heartbeat), (logged{entries: 1, commands: 1}); got != want {
-			t.Fatalf("heartbeat %d logged %+v, want %+v: the upsert's command alone", i, got, want)
+			t.Fatalf("heartbeat %d logged %+v, want %+v: the heartbeat's command alone", i, got, want)
 		}
 	}
 	holdsAll(t, c, "first", "later-0", "later-1", "later-2")

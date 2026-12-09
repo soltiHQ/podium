@@ -36,7 +36,7 @@ func Route(mux http.Handler) http.Handler {
 }
 
 // HTTP returns the middleware that counts and times the requests of the listener
-// server, "ui" or "discovery". Put it outside every other middleware, with [Route]
+// server, "ui". Put it outside every other middleware, with [Route]
 // around the mux, so that a request that an inner middleware answers is counted
 // too. The route label is the matched mux pattern, or "other"; the method label is
 // one of the standard methods, or "other". A response that is an event stream is

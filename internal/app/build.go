@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 
+	agentv1 "github.com/soltiHQ/control-plane/api/gen/solti/agent/v1"
 	"github.com/soltiHQ/control-plane/domain/enum"
 	"github.com/soltiHQ/control-plane/internal/auth"
 	"github.com/soltiHQ/control-plane/internal/auth/kit"
@@ -36,8 +37,10 @@ import (
 	"github.com/soltiHQ/control-plane/internal/service/agent"
 	clustersvc "github.com/soltiHQ/control-plane/internal/service/cluster"
 	"github.com/soltiHQ/control-plane/internal/service/credential"
+	"github.com/soltiHQ/control-plane/internal/service/desired"
 	"github.com/soltiHQ/control-plane/internal/service/history"
 	"github.com/soltiHQ/control-plane/internal/service/logs"
+	"github.com/soltiHQ/control-plane/internal/service/report"
 	"github.com/soltiHQ/control-plane/internal/service/role"
 	"github.com/soltiHQ/control-plane/internal/service/session"
 	"github.com/soltiHQ/control-plane/internal/service/spec"
@@ -58,6 +61,8 @@ type services struct {
 	credential *credential.Service
 	history    *history.Service
 	logs       *logs.Service
+	desired    *desired.Service
+	report     *report.Service
 	session    *session.Service
 	access     *access.Service
 	agent      *agent.Service
@@ -70,26 +75,29 @@ type services struct {
 }
 
 // initServices constructs the domain services. passwordCost is the bcrypt cost
-// of the passwords the credential service stores. agentAuth gives the agent
+// of the passwords the credential service stores. cfg.AgentAuth gives the agent
 // service the enrollment secret that closes enrollment to unknown agent IDs and
-// that derived credentials derive from, and tells it when agent auth is off.
-// historyCfg bounds the archive and the task logs.
-func initServices(store storage.Storage, authModel *kit.Auth, historyCfg config.HistoryConfig, agentAuth config.AgentAuthConfig, logger zerolog.Logger, passwordCost int) (services, error) {
-	historySVC, err := history.New(store, historyCfg.Archive)
+// that derived credentials derive from, and tells it when agent auth is off;
+// cfg.Lifecycle the interval within which an agent polls. cfg.History bounds the
+// archive and the task logs. The report service tells hub what reports change.
+func initServices(store storage.Storage, authModel *kit.Auth, hub *event.Hub, cfg config.Config, logger zerolog.Logger, passwordCost int) (services, error) {
+	historySVC, err := history.New(store, cfg.History.Archive)
 	if err != nil {
 		return services{}, err
 	}
-	if err := historyCfg.Logs.Validate(); err != nil {
+	if err := cfg.History.Logs.Validate(); err != nil {
 		return services{}, err
 	}
-	agentOpts := []agent.Option{agent.WithEnrollSecret(agentAuth.EnrollSecret)}
-	if !agentAuth.Require {
+	agentOpts := []agent.Option{agent.WithEnrollSecret(cfg.AgentAuth.EnrollSecret), agent.WithHeartbeat(cfg.Lifecycle.Heartbeat())}
+	if !cfg.AgentAuth.Require {
 		agentOpts = append(agentOpts, agent.WithAuthDisabled())
 	}
 	workloadSVC := workload.New(store, logger)
 	return services{
 		history:    historySVC,
-		logs:       logs.New(store, historyCfg.Logs, time.Now),
+		logs:       logs.New(store, cfg.History.Logs, time.Now),
+		desired:    desired.New(store, logger),
+		report:     report.New(store, historySVC, hub, logger),
 		access:     access.New(authModel, store, logger),
 		credential: credential.New(store, logger, passwordCost),
 		session:    session.New(store, logger),
@@ -296,16 +304,13 @@ func entries(n int) uint64 {
 	return uint64(n)
 }
 
-// agentCAs reads the agents' CA bundle, tls.server.client_ca_file, as
+// agentCAs reads the bundle of tls.server.client_ca_file, as
 // tlsconf.ServerConfig.Build reads it, and fails as Build fails on it, with its
 // error: a bundle that cannot be read, or holds no certificate, fails the start
 // of a raft node, or of a replica of the database mode, here, before the
-// cluster starts, as it fails a memory start in Build. It gives no certificates
-// while the discovery listeners require no client certificate. A raft node or a
-// database replica reads the bundle once, with this, and both digests it
-// (sharedSettings) and builds the discovery listeners' pool from what it read
-// (agentListenerTLS), so its digest names the very certificates its listeners
-// verify agents against.
+// cluster starts. A raft node or a database replica digests what it read
+// (sharedSettings). No listener asks agents for a client certificate: the
+// agents' gRPC listener serves TLS without one (BuildNoClientAuth).
 func agentCAs(cfg config.Config) ([]*x509.Certificate, error) {
 	cas, err := cfg.TLS.Server.ClientCAs()
 	if err != nil {
@@ -314,24 +319,12 @@ func agentCAs(cfg config.Config) ([]*x509.Certificate, error) {
 	return cas, nil
 }
 
-// agentListenerTLS is the TLS of the agent-facing listeners, HTTP discovery and
-// gRPC: with an elected leader, in raft mode and in the database mode, built from
-// cas, the agents' CA bundle that New read for the digests (agentCAs), so the
-// bundle is read once, however the file changes in between; in memory from the
-// file, by Build, as before.
-func agentListenerTLS(cfg config.Config, elected bool, cas []*x509.Certificate) (*tls.Config, error) {
-	if elected {
-		return cfg.TLS.Server.BuildWithClientCAs(cas)
-	}
-	return cfg.TLS.Server.Build()
-}
-
 // sharedSettings are the settings of cfg that every replica of a raft cluster,
 // or of the database mode, must share (cluster.SharedSettings), as the replica
 // applies them: auth with its
 // defaults, trusted_proxies as the client IP resolver parses them, cors with
-// the defaults that the CORS middleware fills in, and cas, the agents' CA
-// bundle as agentCAs read it and the discovery listeners' pool holds it.
+// the defaults that the CORS middleware fills in, and cas, the bundle of
+// tls.server.client_ca_file as agentCAs read it.
 // cluster.Fingerprint cannot take cfg itself: config imports cluster.
 func sharedSettings(cfg config.Config, cas []*x509.Certificate) (cluster.SharedSettings, error) {
 	proxies, err := clientip.ParseTrusted(cfg.TrustedProxies)
@@ -567,19 +560,19 @@ func cookieSecure(mode string, resolver *clientip.Resolver) func(*http.Request) 
 	}
 }
 
-// warnOpenDiscovery logs who can register agents through the agents' gRPC
+// warnOpenEnrollment logs who can register agents through the agents' gRPC
 // listener. agent_auth.require authenticates enrolled agents only: the first
 // request of an unknown agent ID enrolls its token. Besides the network, only an
-// enrollment secret (SOLTI_AGENT_AUTH_ENROLL_SECRET) or client certificates
-// (tls.server.client_ca_file) keep other hosts out of enrollment.
-func warnOpenDiscovery(logger zerolog.Logger, cfg config.Config) {
+// enrollment secret (SOLTI_AGENT_AUTH_ENROLL_SECRET) keeps other hosts out of
+// enrollment: the listener asks for no client certificate.
+func warnOpenEnrollment(logger zerolog.Logger, cfg config.Config) {
 	switch {
 	case !cfg.AgentAuth.Require:
 		logger.Warn().Msg("agent authentication disabled: any host that reaches the agents' gRPC listener can register agents")
-	case cfg.AgentAuth.EnrollSecret == "" && cfg.TLS.Server.ClientCAFile == "":
+	case cfg.AgentAuth.EnrollSecret == "":
 		logger.Warn().
 			Str("grpc_addr", cfg.GRPC.Addr).
-			Msg("agent authentication covers enrolled agents only: the first request of an unknown agent ID enrolls it, so set SOLTI_AGENT_AUTH_ENROLL_SECRET or tls.server.client_ca_file, or keep the agents' gRPC listener reachable only from agent networks")
+			Msg("agent authentication covers enrolled agents only: the first request of an unknown agent ID enrolls it, so set SOLTI_AGENT_AUTH_ENROLL_SECRET, or keep the agents' gRPC listener reachable only from agent networks")
 	}
 }
 
@@ -636,23 +629,38 @@ func addrPort(addr string) int {
 	return n
 }
 
-// buildGRPCServer wires the agents' gRPC listener, which serves on port. It
-// registers no agent service yet; on a follower, a write the leader interceptor
-// does not forward answers Unavailable with the leader's address in the
-// x-leader hint, at the host of the leader's raft address and port, which every
-// replica is assumed to serve it on. m counts and times the calls, first in the
-// chain.
-func buildGRPCServer(logger zerolog.Logger, leadership cluster.Leadership, serverTLS *tls.Config, port int, m *metrics.Metrics) *grpc.Server {
-	// Write methods (must run on leader): none yet, so every call is a read.
-	writeMethods := map[string]struct{}{}
-	isWrite := func(full string) bool { _, ok := writeMethods[full]; return ok }
+// maxAgentMessageBytes caps a message of the agents' gRPC listener: a full report
+// of hundreds of tasks whose errors run to 32 KiB. The agent API caps its polls
+// and uploads below it.
+const maxAgentMessageBytes = 64 << 20
+
+// agentWrites are the methods of the agent service that write: a follower sends
+// them to the leader (agentForwarder).
+var agentWrites = map[string]struct{}{
+	agentv1.AgentService_Report_FullMethodName:     {},
+	agentv1.AgentService_UploadLogs_FullMethodName: {},
+}
+
+// buildGRPCServer wires the agents' gRPC listener, which serves api, the agent
+// service, on port. Poll runs on every replica; on a follower, forwarder sends
+// Report and UploadLogs to the leader's listener, at the host of the leader's
+// raft address and port, which every replica is assumed to serve it on, and a
+// write it cannot send answers Unavailable with that address in the x-leader
+// hint. It takes messages of up to maxAgentMessageBytes and headers of up to 16
+// KiB. m counts and times the calls, first in the chain, counts the writes a
+// follower forwards, and each it cannot send as an unavailable call of its
+// method.
+func buildGRPCServer(logger zerolog.Logger, leadership cluster.Leadership, api agentv1.AgentServiceServer, serverTLS *tls.Config, port int, forwarder *interceptor.Forwarder, m *metrics.Metrics) *grpc.Server {
+	isWrite := func(full string) bool { _, ok := agentWrites[full]; return ok }
 	leaderOpts := interceptor.LeaderOptions{
-		IsWrite: isWrite, Port: port,
+		IsWrite: isWrite, Port: port, Forwarder: forwarder,
+		Refused:   func(method string) { m.AgentRequest(agentRPC(method), metrics.AgentUnavailable) },
 		Forwarded: func() { m.Forwarded(metrics.ServerGRPC) },
 	}
 
 	opts := []grpc.ServerOption{
-		// Bounded headers, streams, pings and idle connections.
+		// Bounded messages, headers, streams, pings and idle connections.
+		grpc.MaxRecvMsgSize(maxAgentMessageBytes),
 		grpc.MaxHeaderListSize(16 << 10),
 		grpc.MaxConcurrentStreams(256),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second}),
@@ -675,7 +683,52 @@ func buildGRPCServer(logger zerolog.Logger, leadership cluster.Leadership, serve
 	if serverTLS != nil {
 		opts = append(opts, grpc.Creds(credentials.NewTLS(serverTLS)))
 	}
-	return grpc.NewServer(opts...)
+	srv := grpc.NewServer(opts...)
+	agentv1.RegisterAgentServiceServer(srv, api)
+	return srv
+}
+
+// agentRPC is the rpc label of a write of the agent service, by its full
+// method.
+func agentRPC(method string) string {
+	if method == agentv1.AgentService_UploadLogs_FullMethodName {
+		return metrics.RPCUploadLogs
+	}
+	return metrics.RPCReport
+}
+
+// agentForwarder returns the forwarder of a follower's writes of the agent
+// service, and of the heartbeats of its polls (handler.AgentAPI), with an
+// elected leader, in raft mode and in the database mode; nil in memory. It sends
+// a call through the generated client, over TLS with forwardTLS, the forward
+// configuration of outboundTLS, when the gRPC listener serves TLS (tls.server),
+// as the HTTP listeners forward their writes. The caller closes it.
+func agentForwarder(cfg config.Config, leadership cluster.Leadership, forwardTLS *tls.Config) *interceptor.Forwarder {
+	if _, elected := leadership.(cluster.Membership); !elected {
+		return nil
+	}
+	return interceptor.NewForwarder(cfg.TLS.Server.Enabled(), forwardTLS, map[string]interceptor.ForwardFunc{
+		agentv1.AgentService_Report_FullMethodName:     forwardReport,
+		agentv1.AgentService_UploadLogs_FullMethodName: forwardUploadLogs,
+	})
+}
+
+// forwardReport forwards a Report with the generated client.
+func forwardReport(ctx context.Context, conn grpc.ClientConnInterface, req any, opts ...grpc.CallOption) (any, error) {
+	in, ok := req.(*agentv1.ReportRequest)
+	if !ok {
+		return nil, fmt.Errorf("forward report: the request is a %T", req)
+	}
+	return agentv1.NewAgentServiceClient(conn).Report(ctx, in, opts...)
+}
+
+// forwardUploadLogs forwards an UploadLogs with the generated client.
+func forwardUploadLogs(ctx context.Context, conn grpc.ClientConnInterface, req any, opts ...grpc.CallOption) (any, error) {
+	in, ok := req.(*agentv1.UploadLogsRequest)
+	if !ok {
+		return nil, fmt.Errorf("forward logs: the request is a %T", req)
+	}
+	return agentv1.NewAgentServiceClient(conn).UploadLogs(ctx, in, opts...)
 }
 
 // clientResolver returns the client IP resolver of cfg, which trusts the

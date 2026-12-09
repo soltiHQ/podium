@@ -93,6 +93,40 @@ func TestThrottled(t *testing.T) {
 	}
 }
 
+// Unavailable answers a call that this node cannot serve yet, as Throttled
+// answers a throttle: Unavailable with the message, RetryInfo with the delay
+// after which the client may try again, and the request ID.
+func TestUnavailable(t *testing.T) {
+	ctx := transportctx.WithErrorSlot(transportctx.WithRequestID(context.Background(), "rid-2"))
+	err := Unavailable(ctx, 2*time.Second, "not ready: %s", "store")
+
+	st := grpcstatus.Convert(err)
+	if st.Code() != codes.Unavailable || st.Message() != "not ready: store" {
+		t.Fatalf("Unavailable = %v, want Unavailable: not ready: store", err)
+	}
+	var (
+		retry   *errdetails.RetryInfo
+		request *errdetails.RequestInfo
+	)
+	for _, detail := range st.Details() {
+		switch d := detail.(type) {
+		case *errdetails.RetryInfo:
+			retry = d
+		case *errdetails.RequestInfo:
+			request = d
+		}
+	}
+	if retry == nil || retry.GetRetryDelay().AsDuration() != 2*time.Second {
+		t.Fatalf("RetryInfo = %v, want a delay of 2s", retry)
+	}
+	if request == nil || request.GetRequestId() != "rid-2" {
+		t.Fatalf("RequestInfo = %v, want the request ID rid-2", request)
+	}
+	if got := transportctx.TryError(ctx); got != "not ready: store" {
+		t.Fatalf("error slot = %q, want the message", got)
+	}
+}
+
 // An error that is not a throttle carries no RetryInfo: UnaryLogger would take
 // it for one.
 func TestErrorfCarriesNoRetryInfo(t *testing.T) {

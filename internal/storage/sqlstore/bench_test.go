@@ -108,7 +108,7 @@ func BenchmarkAgentSyncs(b *testing.B) {
 				}
 				svc := agent.New(s, zerolog.Nop())
 				storagetest.Measure(b, func(i int) error {
-					// The payload is built per sync, as discovery does. An agent
+					// The payload is built per heartbeat, as a poll does. An agent
 					// reports a longer uptime each time, or it would look restarted.
 					p := storagetest.AgentParams(i % n)
 					p.UptimeSeconds += int64(i)
@@ -122,7 +122,7 @@ func BenchmarkAgentSyncs(b *testing.B) {
 					if _, err = svc.Get(ctx, p.ID); err != nil {
 						return err
 					}
-					_, err = svc.Upsert(ctx, a)
+					_, err = svc.Heartbeat(ctx, agent.HeartbeatInput{Agent: a})
 					return err
 				})
 				b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "syncs/s")

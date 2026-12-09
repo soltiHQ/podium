@@ -6,7 +6,6 @@ package app
 
 import (
 	"context"
-	"crypto/x509"
 	"sync"
 	"time"
 
@@ -17,9 +16,11 @@ import (
 	"github.com/soltiHQ/control-plane/internal/auth/kit"
 	"github.com/soltiHQ/control-plane/internal/bootstrap"
 	"github.com/soltiHQ/control-plane/internal/buildinfo"
+	"github.com/soltiHQ/control-plane/internal/changefeed"
 	"github.com/soltiHQ/control-plane/internal/cluster"
 	"github.com/soltiHQ/control-plane/internal/config"
 	"github.com/soltiHQ/control-plane/internal/event"
+	"github.com/soltiHQ/control-plane/internal/handler"
 	"github.com/soltiHQ/control-plane/internal/metrics"
 	"github.com/soltiHQ/control-plane/internal/server"
 	"github.com/soltiHQ/control-plane/internal/server/runner/grpcserver"
@@ -29,6 +30,7 @@ import (
 	"github.com/soltiHQ/control-plane/internal/server/runner/ops"
 	clustersvc "github.com/soltiHQ/control-plane/internal/service/cluster"
 	"github.com/soltiHQ/control-plane/internal/storage"
+	"github.com/soltiHQ/control-plane/internal/transport/clientip"
 	"github.com/soltiHQ/control-plane/internal/transport/http/responder"
 	"github.com/soltiHQ/control-plane/internal/transport/http/response"
 	"github.com/soltiHQ/control-plane/internal/uikit/htmx"
@@ -135,22 +137,18 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		dbHooks databaseHooks
 	)
 	m := metrics.New(buildinfo.Read())
+	// The store tells the feed of its commits, which the agents' polls wait on.
+	feed := changefeed.New()
 	clusterOpts := []clusterOption{
 		withHubOptions(hubOptions(cfg)...), withProbes(&hooks), withMetrics(m),
 		withStartContext(ctx), withTimings(o.database), withDatabaseHooks(&dbHooks),
-		withLogSnapshotBytes(cfg.History.Logs.WithDefaults().MaxBytes),
+		withLogSnapshotBytes(cfg.History.Logs.WithDefaults().MaxBytes), withChangeFeed(feed),
 	}
 	// A raft node, and a replica of the database mode, digests the settings that
 	// every replica must share, and checks them against its leader's (configCheckRunner):
 	// a raft node answers its peers' configuration requests with the digests, a
 	// database replica heartbeats them into the registry. Memory does neither.
-	var (
-		digests cluster.Digests
-		// clientCAs is the agents' CA bundle that a raft node or a database
-		// replica reads once, for its digests and for the pool of its agents'
-		// listener (agentListenerTLS).
-		clientCAs []*x509.Certificate
-	)
+	var digests cluster.Digests
 	if elected {
 		// A replica cannot know at start whether a term of its own will seed: it
 		// checks before anything starts what any seed needs, which would
@@ -162,8 +160,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		if err != nil {
 			return nil, err
 		}
-		clientCAs = cas
-		shared, err := sharedSettings(cfg, clientCAs)
+		shared, err := sharedSettings(cfg, cas)
 		if err != nil {
 			return nil, err
 		}
@@ -182,7 +179,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 
 	m.Inventory(store)
 	authModel := kit.New(store, cfg.Auth, o.passwordCost)
-	svc, err := initServices(store, authModel, cfg.History, cfg.AgentAuth, logger, o.passwordCost)
+	svc, err := initServices(store, authModel, eventHub, cfg, logger, o.passwordCost)
 	if err != nil {
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
@@ -218,20 +215,12 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		}
 	}
 
-	// TLS: the agent-facing gRPC listener gets the full server config, including
-	// mTLS when a client CA is set. The human-facing UI gets the SAME cert but
-	// WITHOUT a client-certificate requirement, so enabling mTLS for agents does
-	// not lock browsers (which have no client cert) out of the dashboard. The
-	// client config for outbound calls is tls.client's with tls.forward's CA and
-	// server name over it, from a follower to the leader when it forwards a write.
-	// All opt-in (nil = plaintext). A raft node, or a database replica, builds the
-	// agent-facing listener's pool from the bundle it read for its digests.
-	serverTLS, err := agentListenerTLS(cfg, elected, clientCAs)
-	if err != nil {
-		closeOnError(raftShutdown, eventHub)
-		return nil, err
-	}
-	uiServerTLS, err := cfg.TLS.Server.BuildNoClientAuth()
+	// TLS: the agents' gRPC listener and the UI listener serve tls.server's
+	// certificate and ask for no client certificate: an agent authenticates with
+	// its token alone. The client config for outbound calls is tls.client's with
+	// tls.forward's CA and server name over it, from a follower to the leader when
+	// it forwards a write. All opt-in (nil = plaintext).
+	serverTLS, err := cfg.TLS.Server.BuildNoClientAuth()
 	if err != nil {
 		closeOnError(raftShutdown, eventHub)
 		return nil, err
@@ -246,13 +235,12 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 	// half-enable TLS (e.g. server on, but CP→agent still plaintext).
 	logger.Info().
 		Bool("server_tls", cfg.TLS.Server.Enabled()).
-		Bool("server_mtls", cfg.TLS.Server.ClientCAFile != "").
 		Bool("client_tls", cfg.TLS.Client.Enabled()).
 		Bool("client_mtls", cfg.TLS.Client.CertFile != "").
 		Bool("forward_ca", cfg.TLS.Forward.CAFile != "").
 		Str("forward_server_name", cfg.TLS.Forward.ServerName).
 		Msg("tls configuration")
-	warnOpenDiscovery(logger, cfg)
+	warnOpenEnrollment(logger, cfg)
 	if elected {
 		warnForwarding(logger, cfg, cfg.Cluster.Backend)
 	}
@@ -305,7 +293,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 
 	mainHandler := buildMainHandler(cfg, logger, svc, authModel, eventHub, leadership, resolver, forwardTLS, m)
 	httpCfg := cfg.HTTP
-	httpCfg.TLSConfig = uiServerTLS
+	httpCfg.TLSConfig = serverTLS
 	// The streams end as the UI listener starts to shut down, so that one that
 	// stays open cannot hold the requests in flight until the timeout. A listener
 	// that stops without a signal, because a runner exited, is not ready either.
@@ -320,11 +308,31 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger, opts ...
 		return nil, err
 	}
 
-	grpcSrv := buildGRPCServer(logger, leadership, serverTLS, addrPort(cfg.GRPC.Addr), m)
+	// A follower sends the agents' writes and the heartbeats of their polls to
+	// the leader. The forwarder lives as long as the cluster, and closes first.
+	forwarder := agentForwarder(cfg, leadership, forwardTLS)
+	if forwarder != nil {
+		raftShutdown = before(func() { _ = forwarder.Close() }, raftShutdown)
+	}
+	// With an elected leader the agents' calls a follower forwards carry the
+	// agent's IP in x-forwarded-for; memory keeps the peer's.
+	var agentClients *clientip.Resolver
+	if _, elected := leadership.(cluster.Membership); elected {
+		agentClients = resolver
+	}
+	agentAPI := handler.NewAgentAPI(logger, svc.agent, svc.desired, svc.report, svc.logs, feed, svc.workload,
+		leadership, forwarder, kit.NewLimiter(cfg.Auth), agentClients, cfg.AgentAuth.Require)
+	agentAPI.UseHub(eventHub)
+	agentAPI.Observe(m)
+	grpcSrv := buildGRPCServer(logger, leadership, agentAPI, serverTLS, addrPort(cfg.GRPC.Addr), forwarder, m)
 	healthpb.RegisterHealthServer(grpcSrv, grpcHealth)
 
 	grpcCfg := cfg.GRPC
-	grpcCfg.OnShutdown = grpcHealth.end
+	// The polls that wait end as the listener starts its graceful stop.
+	grpcCfg.OnShutdown = func() {
+		grpcHealth.end()
+		agentAPI.Drain()
+	}
 	grpcRunner, err := grpcserver.New(grpcCfg, logger, grpcSrv)
 	if err != nil {
 		closeOnError(raftShutdown, eventHub)

@@ -879,3 +879,145 @@ func TestResumeRacingDecisionsKeepsCountersExact(t *testing.T) {
 		t.Fatalf("counters %+v, store %+v", got, want)
 	}
 }
+
+// RecordInTx archives within the transaction of its caller, through the
+// transaction's handle alone: the rows land when the caller commits, with what
+// else the caller wrote, and with nothing when it rolls back. It skips a run
+// archived already, a resend of the same report, and enforces retention in the
+// same transaction: past MaxRecords the oldest captures leave.
+func TestRecordInTxArchivesInTheCallersTransaction(t *testing.T) {
+	ctx := context.Background()
+	svc, store := newService(t, Config{MaxRecords: 3})
+	t0 := svc.now()
+	errRollback := errors.New("the caller rolls back")
+
+	// The caller rolls back: nothing lands, and the counters the service moved
+	// are counted again once the caller says so (Resume).
+	err := store.WithTx(ctx, func(tx storage.Storage) error {
+		if err := svc.RecordInTx(ctx, tx, []*model.ExecutionRecord{captured(t, 1, t0)}); err != nil {
+			return err
+		}
+		return errRollback
+	})
+	if !errors.Is(err, errRollback) {
+		t.Fatalf("WithTx: %v, want the caller's rollback", err)
+	}
+	svc.Resume()
+	if rows := all(t, store); len(rows) != 0 {
+		t.Fatalf("the rolled back transaction archived %d rows", len(rows))
+	}
+
+	for attempt, at := range map[int]time.Time{1: t0.Add(-3 * time.Minute), 2: t0.Add(-2 * time.Minute), 3: t0.Add(-time.Minute)} {
+		err := store.WithTx(ctx, func(tx storage.Storage) error {
+			return svc.RecordInTx(ctx, tx, []*model.ExecutionRecord{captured(t, attempt, at)})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A resend of attempt 3 and a fourth attempt: the resend is skipped, and
+	// the fourth pushes the oldest, attempt 1, out of the three the archive
+	// keeps.
+	err = store.WithTx(ctx, func(tx storage.Storage) error {
+		return svc.RecordInTx(ctx, tx, []*model.ExecutionRecord{captured(t, 3, t0), captured(t, 4, t0)})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts []uint32
+	for _, row := range all(t, store) {
+		attempts = append(attempts, row.Attempt())
+	}
+	slices.Sort(attempts)
+	if !slices.Equal(attempts, []uint32{2, 3, 4}) {
+		t.Fatalf("archived attempts %v, want 2, 3 and 4", attempts)
+	}
+	if svc.usage.rows != 3 {
+		t.Fatalf("the counters hold %d rows, want 3", svc.usage.rows)
+	}
+}
+
+// holdingTxStore is a store whose transactions, like those of every store, run
+// one at a time: a transaction waits for the one in flight.
+type holdingTxStore struct {
+	storage.Storage
+	mu sync.Mutex
+}
+
+func (s *holdingTxStore) WithTx(ctx context.Context, fn func(storage.Storage) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Storage.WithTx(ctx, fn)
+}
+
+// Retention holds the service's gate across its own transaction, which waits
+// for the caller's transaction in flight: RecordInTx inside that transaction
+// does not wait for the gate, which would hold both until the caller gave up.
+// It archives without the retention pass, and the next decision counts the
+// archive again and enforces the limits.
+func TestRecordInTxDoesNotWaitForRetention(t *testing.T) {
+	ctx := context.Background()
+	store := &holdingTxStore{Storage: inmemory.New()}
+	svc, err := New(store, Config{MaxRecords: 1, Retention: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return t0 }
+	// Two rows over a limit of one: the next Prune opens a transaction.
+	for attempt := range 2 {
+		if err := store.UpsertExecution(ctx, captured(t, attempt+1, t0.Add(-time.Duration(2-attempt)*time.Minute))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	inTx := make(chan struct{})
+	release := make(chan struct{})
+	recorded := make(chan error, 1)
+	go func() {
+		recorded <- store.WithTx(ctx, func(tx storage.Storage) error {
+			close(inTx)
+			<-release
+			return svc.RecordInTx(ctx, tx, []*model.ExecutionRecord{captured(t, 3, t0)})
+		})
+	}()
+	<-inTx
+	pruned := make(chan error, 1)
+	go func() {
+		_, err := svc.Prune(ctx)
+		pruned <- err
+	}()
+	// Prune takes the gate and waits for the transaction in flight.
+	waitUntil(t, func() bool { return !svc.gate.TryAcquire(1) || func() bool { svc.gate.Release(1); return false }() })
+	close(release)
+
+	select {
+	case err := <-recorded:
+		if err != nil {
+			t.Fatalf("the caller's transaction: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RecordInTx waited for the gate that retention holds")
+	}
+	if err := <-pruned; err != nil {
+		t.Fatal(err)
+	}
+	// The next decision counts again and enforces the limit.
+	if _, err := svc.Prune(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows := all(t, store)
+	if len(rows) != 1 || rows[0].Attempt() != 3 {
+		t.Fatalf("archive after retention: %d rows, want the newest, attempt 3", len(rows))
+	}
+}
+
+// waitUntil polls cond every millisecond for five seconds at most.
+func waitUntil(t *testing.T, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the condition did not hold within 5s")
+		}
+	}
+}

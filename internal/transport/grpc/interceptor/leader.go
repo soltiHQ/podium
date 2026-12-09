@@ -47,7 +47,7 @@ var errLeaderUnreachable = status.Error(codes.Unavailable, "leader unreachable")
 // LeaderOptions tunes the [UnaryLeader] and [StreamLeader] interceptors.
 type LeaderOptions struct {
 	// IsWrite decides whether an RPC must run on the leader.
-	// The argument is the full method name, e.g. "/solti.discover.v1.DiscoverService/Sync".
+	// The argument is the full method name, e.g. "/solti.agent.v1.AgentService/Report".
 	// If nil, UnaryLeader treats every call as a write, the safe default, and StreamLeader none.
 	IsWrite func(fullMethod string) bool
 
@@ -61,9 +61,10 @@ type LeaderOptions struct {
 	Forwarder *Forwarder
 
 	// Refused, when set, is called once for each write that UnaryLeader answers itself because it cannot
-	// send it to a leader: "not the leader", and "leader unreachable". A write that it forwards, and the
-	// leader's answer to it, are not refusals, even when that answer is an Unavailable.
-	Refused func()
+	// send it to a leader, with the write's full method: "not the leader", and "leader unreachable". A write
+	// that it forwards, and the leader's answer to it, are not refusals, even when that answer is an
+	// Unavailable.
+	Refused func(fullMethod string)
 
 	// Forwarded, when set, is called once for each write that UnaryLeader sends to the leader, as it sends it,
 	// whatever the leader answers: a leader it cannot reach included, which Refused hears as well. A write sent
@@ -101,7 +102,7 @@ func UnaryLeader(leadership cluster.Leadership, opts LeaderOptions) grpc.UnarySe
 	}
 	refused := opts.Refused
 	if refused == nil {
-		refused = func() {}
+		refused = func(string) {}
 	}
 	forwarded := opts.Forwarded
 	if forwarded == nil {
@@ -124,7 +125,7 @@ func UnaryLeader(leadership cluster.Leadership, opts LeaderOptions) grpc.UnarySe
 			return handler(context.WithValue(ctx, leaderKey{}, leaderOf), req)
 		}
 		raft := leadership.CurrentLeader()
-		forwardable := opts.Port != 0 && opts.Forwarder.forwards(info.FullMethod) && !forwardedHere(ctx)
+		forwardable := opts.Port != 0 && opts.Forwarder.forwards(info.FullMethod) && !IsForwarded(ctx)
 		if raft == "" && forwardable {
 			// No leader known, as between a release and the takeover: the call went nowhere, and waits for a
 			// leader as it does after a forward the leader never answered.
@@ -160,14 +161,14 @@ func UnaryLeader(leadership cluster.Leadership, opts LeaderOptions) grpc.UnarySe
 				}
 			}
 			if err == errLeaderUnreachable {
-				refused()
+				refused(info.FullMethod)
 				// The hint without the not-leader mark: a leader this node cannot reach is a failure, logged at
 				// ERROR, as the HTTP forward logs its 502.
 				setLeaderHint(ctx, leader)
 			}
 			return resp, err
 		}
-		refused()
+		refused(info.FullMethod)
 		hintNotLeader(ctx, leader)
 		return nil, status.Error(codes.Unavailable, "not the leader")
 	}
@@ -180,6 +181,16 @@ func allWrites(string) bool { return true }
 // leader.
 type leaderKey struct{}
 
+// leaderOf returns the leader's gRPC address that UnaryLeader put in ctx as this node knows it when it is called:
+// empty for a call it did not pass on, while this node leads, or while it knows no leader.
+func leaderOf(ctx context.Context) string {
+	leader, ok := ctx.Value(leaderKey{}).(func() string)
+	if !ok {
+		return ""
+	}
+	return leader()
+}
+
 // HintLeader answers, for a handler, a call that met a leadership error after UnaryLeader passed it on: on a leader
 // that lost its leadership while it served the call, or on a deposed leader whose check of its leadership failed. It
 // sets the x-leader hint to the leader's gRPC address as this node knows it then, and marks the call as a routing
@@ -187,11 +198,7 @@ type leaderKey struct{}
 // Unavailable. Without a leader known, or for a call that UnaryLeader did not pass on, it sets nothing, and the call
 // stays a failure, at ERROR, as an Unavailable without the hint is.
 func HintLeader(ctx context.Context) {
-	leader, ok := ctx.Value(leaderKey{}).(func() string)
-	if !ok {
-		return
-	}
-	hintNotLeader(ctx, leader())
+	hintNotLeader(ctx, leaderOf(ctx))
 }
 
 // hintKey is the context key of a hintSlot.
@@ -225,20 +232,20 @@ func hintNotLeader(ctx context.Context, leader string) {
 	}
 }
 
-// forwardedHere reports whether another node forwarded the call ctx carries here, see ForwardedKey.
-func forwardedHere(ctx context.Context) bool {
+// IsForwarded reports whether another node forwarded the call ctx carries here, see ForwardedKey.
+func IsForwarded(ctx context.Context) bool {
 	md, _ := metadata.FromIncomingContext(ctx)
 	return len(md.Get(ForwardedKey)) > 0
 }
 
 // ForwardFunc sends req, the request of a forwarded call, to the leader over conn with opts, and returns the
-// leader's response: the method of the generated client, such as DiscoverServiceClient.Sync.
+// leader's response: the method of the generated client, such as AgentServiceClient.Report.
 type ForwardFunc func(ctx context.Context, conn grpc.ClientConnInterface, req any, opts ...grpc.CallOption) (any, error)
 
 // Forwarder sends the writes of a follower to the leader over one client connection, which it keeps while the
-// leader keeps its address, and replaces when the leader moves. Close closes it. The methods it forwards must be
-// safe to repeat, as a Sync is: UnaryLeader sends a write the leader never answered to the next leader after a
-// handover, and the leader that left may have run it.
+// leader keeps its address, and replaces when the leader moves, and the calls a handler sends there itself (Call).
+// Close closes it. The methods it forwards must be safe to repeat, as a Report is: UnaryLeader sends a write the
+// leader never answered to the next leader after a handover, and the leader that left may have run it.
 type Forwarder struct {
 	creds credentials.TransportCredentials
 	calls map[string]ForwardFunc // by full method name
@@ -258,7 +265,7 @@ type Forwarder struct {
 func NewForwarder(targetTLS bool, tlsConfig *tls.Config, calls map[string]ForwardFunc) *Forwarder {
 	creds := insecure.NewCredentials()
 	if targetTLS {
-		// NewTLS works on a copy, so the proxy pool keeps sharing tlsConfig untouched.
+		// NewTLS works on a copy, so tlsConfig stays shared untouched.
 		creds = credentials.NewTLS(tlsConfig)
 	}
 	return &Forwarder{creds: creds, calls: calls}
@@ -273,15 +280,53 @@ func (f *Forwarder) forwards(method string) bool {
 	return ok
 }
 
+// ErrNoLeader is the error of a Call that reached no leader: this node knows none, as while it leads itself, or
+// the one it knows could not be reached. Call waits for no handover: its caller answers, and its client retries.
+var ErrNoLeader = errors.New("no leader reachable")
+
+// Call sends req, a call of method, the full method name, to the leader at the gRPC address UnaryLeader derives
+// for the call ctx carries, the one it forwards writes to, with the metadata of a forwarded write
+// (forwardMetadata), before the caller's own deadline, and fills reply with the leader's answer. The leader's
+// error is Call's as the leader sent it, details included, with the x-leader hint of an Unavailable that carries
+// one. A call the leader never answered, and one in a context UnaryLeader did not pass on or that names no leader,
+// is ErrNoLeader, and the error slot says why; one whose caller gave up is the caller's own Canceled or
+// DeadlineExceeded.
+func (f *Forwarder) Call(ctx context.Context, method string, req, reply any) error {
+	leader := leaderOf(ctx)
+	if leader == "" {
+		transportctx.SetError(ctx, "no leader known")
+		return ErrNoLeader
+	}
+	err := f.send(ctx, leader, func(ctx context.Context, conn grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+		return conn.Invoke(ctx, method, req, reply, opts...)
+	})
+	if err == errLeaderUnreachable {
+		return ErrNoLeader
+	}
+	return err
+}
+
 // forward sends the call ctx carries to the leader at leader, its gRPC address, before the caller's own deadline,
 // and returns the leader's answer, an error included. A call the leader never answered, as it could not be
 // reached, is errLeaderUnreachable, and the error slot says why; the caller sets the x-leader hint once it gives
 // up on the call. One whose caller gave up is the caller's own Canceled or DeadlineExceeded.
 func (f *Forwarder) forward(ctx context.Context, leader, method string, req any) (any, error) {
+	var resp any
+	err := f.send(ctx, leader, func(ctx context.Context, conn grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+		var err error
+		resp, err = f.calls[method](ctx, conn, req, opts...)
+		return err
+	})
+	return resp, err
+}
+
+// send runs invoke, a call on the connection to the leader at leader, with the metadata of a forwarded call, and
+// returns the leader's answer, as forward and Call answer.
+func (f *Forwarder) send(ctx context.Context, leader string, invoke func(ctx context.Context, conn grpc.ClientConnInterface, opts ...grpc.CallOption) error) error {
 	conn, err := f.conn(leader)
 	if err == nil {
 		var header metadata.MD
-		resp, callErr := f.calls[method](metadata.NewOutgoingContext(ctx, forwardMetadata(ctx)), conn, req, grpc.Header(&header))
+		callErr := invoke(metadata.NewOutgoingContext(ctx, forwardMetadata(ctx)), conn, grpc.Header(&header))
 		// The leader's interceptors send header metadata, its request ID, with every answer: a call that got
 		// none never reached them.
 		if callErr == nil || len(header) > 0 {
@@ -290,15 +335,15 @@ func (f *Forwarder) forward(ctx context.Context, leader, method string, req any)
 				// the caller, and the answer stays a routing answer.
 				hintNotLeader(ctx, hint[0])
 			}
-			return resp, callErr
+			return callErr
 		}
 		err = callErr
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, status.FromContextError(ctxErr).Err()
+		return status.FromContextError(ctxErr).Err()
 	}
 	transportctx.SetError(ctx, "forward to the leader at "+leader+": "+status.Convert(err).Message())
-	return nil, errLeaderUnreachable
+	return errLeaderUnreachable
 }
 
 // conn returns the connection to the leader at addr: the one f keeps when it is for addr, or a new one in its
@@ -328,8 +373,8 @@ func (f *Forwarder) conn(addr string) (*grpc.ClientConn, error) {
 		// Unavailable "leader unreachable", when the former leader had not begun to answer, or Canceled, the
 		// code grpc-go gives a call cut on a closing connection, when it had. That is transient, as this node now
 		// knows another leader: a client retries an Unavailable as any other, and a Canceled call as it retries
-		// one it gave up itself, and an agent's next sync goes to the new leader in either case; a Sync is safe
-		// to repeat.
+		// one it gave up itself, and an agent's next call goes to the new leader in either case; the writes a
+		// Forwarder forwards are safe to repeat.
 		_ = f.client.Close()
 	}
 	f.addr, f.client = addr, conn

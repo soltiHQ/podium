@@ -174,6 +174,78 @@ func (s *Service) commit(ctx context.Context, records []*model.ExecutionRecord, 
 	return result, nil
 }
 
+// RecordInTx archives recs, terminal attempts not archived yet, within tx, a
+// write transaction of the caller on the service's store, and enforces
+// retention in it, as the service's own writes do: through tx alone, as the
+// store excludes every other read and write until tx ends. A record archived
+// already, as one a report sends again, is skipped. Retention holds the gate of
+// the counters across its own transaction, which waits for tx: RecordInTx does
+// not wait for the gate then, and archives without the retention pass, which
+// the next decision makes once it counted the archive again. The counters move
+// as if tx commits: a caller whose transaction fails calls Resume.
+func (s *Service) RecordInTx(ctx context.Context, tx storage.Storage, recs []*model.ExecutionRecord) error {
+	if len(recs) == 0 {
+		return nil
+	}
+	if !s.gate.TryAcquire(1) {
+		if _, err := s.insert(ctx, tx, recs); err != nil {
+			return err
+		}
+		s.resumed.Store(true)
+		return nil
+	}
+	defer s.gate.Release(1)
+	if s.resumed.Swap(false) {
+		s.exact = false
+	}
+	if !s.exact {
+		rows, err := allRows(ctx, tx)
+		if err != nil {
+			return err
+		}
+		s.usage, s.exact = measure(rows), true
+	}
+	now := s.now()
+	added, err := s.insert(ctx, tx, recs)
+	if err != nil {
+		return err
+	}
+	after := s.usage
+	for _, record := range added {
+		after.add(record)
+	}
+	if after.exceeds(s.cfg, now) {
+		if _, after, err = s.evict(ctx, tx, now); err != nil {
+			return err
+		}
+	}
+	s.usage = after
+	return nil
+}
+
+// insert writes in tx the records of recs that the archive does not hold, and
+// returns them.
+func (s *Service) insert(ctx context.Context, tx storage.Storage, recs []*model.ExecutionRecord) ([]*model.ExecutionRecord, error) {
+	var added []*model.ExecutionRecord
+	for _, record := range recs {
+		if record == nil {
+			return nil, storage.ErrInvalidArgument
+		}
+		_, err := tx.GetExecution(ctx, record.ID())
+		switch {
+		case err == nil:
+			continue
+		case !errors.Is(err, storage.ErrNotFound):
+			return nil, err
+		}
+		if err := tx.UpsertExecution(ctx, record); err != nil {
+			return nil, err
+		}
+		added = append(added, record)
+	}
+	return added, nil
+}
+
 // allRows reads every row of st in one pass, newest first.
 func allRows(ctx context.Context, st storage.Storage) ([]*model.ExecutionRecord, error) {
 	return storage.AllExecutions(ctx, st, st.BuildExecutionFilter(storage.ExecutionQueryCriteria{}))

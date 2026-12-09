@@ -32,20 +32,27 @@ type PatchLabels struct {
 	ID     string
 }
 
-// UpsertResult says what an Upsert changed in the agent's row.
+// HeartbeatInput is what a poll tells of its agent.
+type HeartbeatInput struct {
+	// Agent is the agent as the poll describes it, built by model.NewAgentFrom,
+	// which sets its last-seen time.
+	Agent *model.Agent
+}
+
+// UpsertResult says what a heartbeat changed in the agent's row.
 type UpsertResult struct {
-	// Visible is true when the agent is new, or its status, name, endpoint,
-	// labels or capabilities differ from the stored row: what operators watch
-	// and a sync can change (model.Agent.ChangedVisiblySince). The time of the
-	// sync and the uptime move with every sync and are not visible, so a
-	// heartbeat that changes nothing else reports false.
+	// Visible is true when the agent is new, or its status, name, labels or
+	// capabilities differ from the stored row: what operators watch and a poll
+	// can change (model.Agent.ChangedVisiblySince). The time of the poll and the
+	// uptime move with every poll and are not visible, so a heartbeat that
+	// changes nothing else reports false.
 	Visible bool
 
-	// Reconnected is true when the agent syncs again after being away: it is
+	// Reconnected is true when the agent polls again after being away: it is
 	// new to the store, its row was not active (inactive or disconnected, so it
 	// came back), or it reports less uptime than the row (it restarted between
-	// two syncs). It is model.Agent.ReconnectedSince, the rule that re-arms
-	// failed rollouts and ends the sync runner's backoff.
+	// two polls). It is model.Agent.ReconnectedSince; the agent views are told
+	// of it as of a visible change.
 	Reconnected bool
 }
 

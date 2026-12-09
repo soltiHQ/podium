@@ -1,0 +1,488 @@
+package report
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/rs/zerolog"
+	"google.golang.org/protobuf/proto"
+
+	agentv1 "github.com/soltiHQ/control-plane/api/gen/solti/agent/v1"
+	taskv1 "github.com/soltiHQ/control-plane/api/gen/solti/task/v1"
+	"github.com/soltiHQ/control-plane/domain/enum"
+	"github.com/soltiHQ/control-plane/domain/model"
+	"github.com/soltiHQ/control-plane/domain/wire"
+	"github.com/soltiHQ/control-plane/internal/event"
+	"github.com/soltiHQ/control-plane/internal/service/history"
+	"github.com/soltiHQ/control-plane/internal/storage"
+	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
+)
+
+const agentID = "agent-1"
+
+// now is the time of every fixture's clock.
+var now = time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
+// fixture is a store with its store meta and the row of agent-1, the report
+// service over it, and the archive and the hub it writes to.
+type fixture struct {
+	store   *inmemory.Store
+	meta    *model.StoreMeta
+	history *history.Service
+	hub     *event.Hub
+	svc     *Service
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	ctx := context.Background()
+	store := inmemory.New()
+	meta, err := storage.EnsureStoreMeta(ctx, store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := model.NewAgent(agentID, "Agent One")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertAgent(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	hist, err := history.New(store, history.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := event.NewHub(zerolog.Nop())
+	t.Cleanup(hub.Close)
+	svc := New(store, hist, hub, zerolog.Nop())
+	svc.now = func() time.Time { return now }
+	return &fixture{store: store, meta: meta, history: hist, hub: hub, svc: svc}
+}
+
+// deployed stores the spec id, named "Spec <id>", and its rollout on agent-1
+// at the spec generation generation, with the spec's manifest and the agent
+// revision revision, as a deploy leaves them, and returns the rollout's task
+// name.
+func (f *fixture) deployed(t *testing.T, id string, generation int, revision uint64) string {
+	t.Helper()
+	ctx := context.Background()
+	ts, err := model.NewSpec(id, "Spec "+id, "slot-"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.SetWorkload(model.Workload{APIVersion: "solti.io/v1", Kind: "Container", Body: map[string]any{"image": "busybox"}})
+	if err := f.store.UpsertSpec(ctx, ts); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := wire.SpecManifest(ts, f.meta.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := model.NewRollout(id, agentID, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetManifest(manifest)
+	r.SetRevision(revision)
+	if err := f.store.UpsertRollout(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	return wire.TaskNameForSpec(id)
+}
+
+func (f *fixture) apply(t *testing.T, r *agentv1.ReportRequest) {
+	t.Helper()
+	if err := f.svc.Apply(context.Background(), agentID, r); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+}
+
+func (f *fixture) rollout(t *testing.T, specID string) *model.Rollout {
+	t.Helper()
+	r, err := f.store.GetRollout(context.Background(), model.RolloutID(specID, agentID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func (f *fixture) tasks(t *testing.T) map[string]*model.AgentTask {
+	t.Helper()
+	list, err := f.store.ListAgentTasks(context.Background(), agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[string]*model.AgentTask, len(list))
+	for _, task := range list {
+		out[task.Name()] = task
+	}
+	return out
+}
+
+func (f *fixture) agent(t *testing.T) *model.Agent {
+	t.Helper()
+	a, err := f.store.GetAgent(context.Background(), agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// reconciled is the status of a task the agent's controller processed at
+// generation, with its Reconciled condition at status.
+func reconciled(generation uint64, status taskv1.ConditionStatus) *taskv1.TaskStatus {
+	return &taskv1.TaskStatus{
+		ObservedGeneration: generation,
+		Phase:              taskv1.TaskPhase_TASK_PHASE_RUNNING,
+		Attempt:            1,
+		Conditions: []*taskv1.TaskCondition{{
+			Type: "Reconciled", Status: status, ObservedGeneration: generation,
+			Reason: "RunnerNotFound", Message: "no runner takes the workload",
+		}},
+	}
+}
+
+// finished is a finished run of the task name, uid-<name>, attempt attempt of
+// generation 1, in phase.
+func finished(name string, attempt uint32, phase taskv1.TaskPhase) *agentv1.RunReport {
+	end, code := int64(2_000), int32(0)
+	return &agentv1.RunReport{TaskName: name, TaskUid: "uid-" + name, Run: &taskv1.TaskRunInfo{
+		Generation: 1, Attempt: attempt, Phase: phase, StartedAt: 1_000, FinishedAt: &end, ExitCode: &code,
+		WorkloadApiVersion: "solti.io/v1", WorkloadKind: "Container",
+	}}
+}
+
+// The rollout a task belongs to, by its name (wire.TaskNameForSpec), follows
+// what the agent reports of the task once it applied the rollout's revision:
+// Synced when its controller processed the task's generation and the
+// Reconciled condition is not False, Failed with the reason when the agent
+// refused the manifest or Reconciled is False, and Pending otherwise. Before
+// the agent applied the rollout's revision, what it reports is of an earlier
+// manifest, and the rollout stays Pending.
+func TestRolloutStatusFollowsTheReport(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		applied uint64 // the rollout's revision is 7
+		task    *agentv1.TaskReport
+		status  enum.SyncStatus
+		reason  string
+	}{
+		{"processed and reconciled", 7, &agentv1.TaskReport{Generation: 3, Status: reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)}, enum.SyncStatusSynced, ""},
+		{"a later revision applied", 9, &agentv1.TaskReport{Generation: 3, Status: reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_UNKNOWN)}, enum.SyncStatusSynced, ""},
+		{"the revision not applied yet", 6, &agentv1.TaskReport{Generation: 3, Status: reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)}, enum.SyncStatusPending, ""},
+		{"the generation not processed yet", 7, &agentv1.TaskReport{Generation: 4, Status: reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)}, enum.SyncStatusPending, ""},
+		{"no status yet", 7, &agentv1.TaskReport{Generation: 1}, enum.SyncStatusPending, ""},
+		{"not reconciled", 7, &agentv1.TaskReport{Generation: 3, Status: reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_FALSE)}, enum.SyncStatusFailed, "RunnerNotFound: no runner takes the workload"},
+		{"the manifest refused", 7, &agentv1.TaskReport{ApplyError: "the runner selector matches no runner"}, enum.SyncStatusFailed, "the runner selector matches no runner"},
+		{"a refusal of an earlier manifest", 6, &agentv1.TaskReport{ApplyError: "the runner selector matches no runner"}, enum.SyncStatusPending, ""},
+		{"the task deleted", 7, &agentv1.TaskReport{Deleted: true}, enum.SyncStatusPending, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			name := f.deployed(t, "spec-1", 2, 7)
+			tc.task.Name, tc.task.Uid = name, "uid-1"
+			f.apply(t, &agentv1.ReportRequest{AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: tc.applied, Tasks: []*agentv1.TaskReport{tc.task}})
+			r := f.rollout(t, "spec-1")
+			if r.Status() != tc.status || r.Error() != tc.reason {
+				t.Fatalf("rollout %s %q, want %s %q", r.Status(), r.Error(), tc.status, tc.reason)
+			}
+			if tc.status == enum.SyncStatusSynced && r.ObservedGeneration() != 2 {
+				t.Fatalf("synced rollout observed generation %d, want the spec's 2", r.ObservedGeneration())
+			}
+		})
+	}
+}
+
+// A report of the agent's store records what it applied, the tasks it reports
+// with their status and the store they belong to, and the finished runs into
+// the archive: with the spec of the task's rollout, the agent's name and the
+// time podium received them. A run of a task without a rollout is archived
+// without a spec; a run that is not terminal is not. The agent views and the
+// spec views are told; a rollout that turns Failed records a SyncFailed issue.
+func TestApplyRecordsTasksRunsAndAppliedRevision(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	name := f.deployed(t, "spec-1", 2, 7)
+	pulses := f.hub.Subscribe(t.Context())
+
+	f.apply(t, &agentv1.ReportRequest{
+		AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 7,
+		Tasks: []*agentv1.TaskReport{{Name: name, Uid: "uid-" + name, Generation: 3, Status: reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)}},
+		Runs: []*agentv1.RunReport{
+			finished(name, 1, taskv1.TaskPhase_TASK_PHASE_SUCCEEDED),
+			finished("unmanaged", 1, taskv1.TaskPhase_TASK_PHASE_FAILED),
+			finished(name, 2, taskv1.TaskPhase_TASK_PHASE_RUNNING),
+		},
+	})
+
+	a := f.agent(t)
+	if a.AppliedRevision() != 7 || a.AppliedStoreID() != f.meta.ID() || !a.AppliedAt().Equal(now) {
+		t.Fatalf("agent applied revision %d of %q at %v, want 7 of %q at %v", a.AppliedRevision(), a.AppliedStoreID(), a.AppliedAt(), f.meta.ID(), now)
+	}
+	task := f.tasks(t)[name]
+	if task == nil || task.UID() != "uid-"+name || task.Generation() != 3 || task.StoreID() != f.meta.ID() || task.Orphan(f.meta.ID()) ||
+		!proto.Equal(task.Status(), reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)) || !task.ReportedAt().Equal(now) {
+		t.Fatalf("stored task %+v, want the reported one of this store", task)
+	}
+	if r := f.rollout(t, "spec-1"); r.Status() != enum.SyncStatusSynced {
+		t.Fatalf("rollout %s, want synced", r.Status())
+	}
+
+	rows, err := storage.AllExecutions(ctx, f.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(rows, func(a, b *model.ExecutionRecord) int { return strings.Compare(a.TaskName(), b.TaskName()) })
+	if len(rows) != 2 {
+		t.Fatalf("archived %d runs, want the two terminal ones", len(rows))
+	}
+	own, other := rows[0], rows[1]
+	if own.TaskName() != name || own.SpecID() != "spec-1" || own.SpecName() != "Spec spec-1" || own.AgentName() != "Agent One" ||
+		own.Status() != "succeeded" || own.Attempt() != 1 || own.FinishedAtMs() != 2_000 || !own.CapturedAt().Equal(now) ||
+		own.WorkloadKind() != "Container" || own.TaskUID() != "uid-"+name {
+		t.Fatalf("archived run %+v, want the rollout's spec, the agent's name and the receipt time", own.Params())
+	}
+	if other.TaskName() != "unmanaged" || other.SpecID() != "" || other.Status() != "failed" {
+		t.Fatalf("archived run %+v, want the run of the task without a rollout, without a spec", other.Params())
+	}
+	if got := pulsed(pulses); !got[event.RefreshAgents] || !got[event.RefreshSpecs] {
+		t.Fatalf("pulses %v, want the agent and the spec views told", got)
+	}
+
+	// The agent refuses the manifest: the rollout turns Failed and records an issue.
+	f.apply(t, &agentv1.ReportRequest{
+		AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 7,
+		Tasks: []*agentv1.TaskReport{{Name: name, ApplyError: "the runner selector matches no runner"}},
+	})
+	if r := f.rollout(t, "spec-1"); r.Status() != enum.SyncStatusFailed || r.Error() != "the runner selector matches no runner" {
+		t.Fatalf("rollout %s %q, want failed with the agent's reason", r.Status(), r.Error())
+	}
+	issues := f.hub.RecentIssues(10)
+	if len(issues) != 1 || issues[0].Kind != event.SyncFailed || issues[0].Payload.ID != "spec-1" || issues[0].Payload.Name != "Spec spec-1" ||
+		issues[0].Payload.Detail != "the runner selector matches no runner" {
+		t.Fatalf("issues %+v, want one SyncFailed of spec-1 with the reason", issues)
+	}
+}
+
+// pulsed returns the kinds of the pulses waiting on ch.
+func pulsed(ch <-chan string) map[string]bool {
+	got := map[string]bool{}
+	for {
+		select {
+		case kind := <-ch:
+			got[kind] = true
+		default:
+			return got
+		}
+	}
+}
+
+// A report applied twice, as a follower sends a write again after a leader
+// handover, leaves what it left once: the same tasks and rollout, the archive
+// without a second row of a run, and one SyncFailed issue.
+func TestApplyIsSafeToRepeat(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	name := f.deployed(t, "spec-1", 2, 7)
+	report := &agentv1.ReportRequest{
+		AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 7, Full: true,
+		Tasks:   []*agentv1.TaskReport{{Name: name, ApplyError: "refused"}},
+		Runs:    []*agentv1.RunReport{finished(name, 1, taskv1.TaskPhase_TASK_PHASE_FAILED)},
+		Orphans: []*agentv1.OrphanTask{{Name: "orphan", Uid: "uid-o", StoreId: strings.Repeat("e", 32)}},
+	}
+	f.apply(t, report)
+	tasks, first := f.tasks(t), f.rollout(t, "spec-1")
+	f.apply(t, report)
+
+	if again := f.tasks(t); len(again) != len(tasks) || again[name] == nil || again["orphan"] == nil {
+		t.Fatalf("tasks after the repeat: %v, want %v", again, tasks)
+	}
+	if r := f.rollout(t, "spec-1"); r.Status() != first.Status() || r.Error() != first.Error() {
+		t.Fatalf("rollout after the repeat %s %q, want %s %q", r.Status(), r.Error(), first.Status(), first.Error())
+	}
+	rows, err := storage.AllExecutions(ctx, f.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("archived %d rows after the repeat, want 1", len(rows))
+	}
+	if issues := f.hub.RecentIssues(10); len(issues) != 1 {
+		t.Fatalf("%d issues after the repeat, want 1", len(issues))
+	}
+}
+
+// A full report lists every task of the store on the agent and every orphan:
+// a stored task it does not list left the agent, and the orphans it lists
+// replace those stored. A full report without orphans ends the purge the
+// desired state asked for. A report that is not full leaves the tasks it does
+// not list, and the orphans.
+func TestFullReportReplacesTasksAndOrphans(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	other := strings.Repeat("e", 32)
+	for _, task := range []struct{ name, store string }{{"kept", f.meta.ID()}, {"left", f.meta.ID()}, {"old-orphan", other}} {
+		row, err := model.NewAgentTask(agentID, task.name, "uid", 1, task.store, nil, "", now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.UpsertAgentTask(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := f.agent(t)
+	a.SetPurgeOrphans(true)
+	if err := f.store.UpsertAgent(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	names := func() []string {
+		var out []string
+		for name := range f.tasks(t) {
+			out = append(out, name)
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	f.apply(t, &agentv1.ReportRequest{AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 1, Tasks: []*agentv1.TaskReport{{Name: "new", Uid: "u"}}})
+	if got := names(); !slices.Equal(got, []string{"kept", "left", "new", "old-orphan"}) {
+		t.Fatalf("tasks after a report that is not full: %v", got)
+	}
+
+	f.apply(t, &agentv1.ReportRequest{
+		AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 1, Full: true,
+		Tasks:   []*agentv1.TaskReport{{Name: "kept", Uid: "u"}, {Name: "new", Uid: "u"}},
+		Orphans: []*agentv1.OrphanTask{{Name: "orphan", Uid: "uid-o", StoreId: other}},
+	})
+	if got := names(); !slices.Equal(got, []string{"kept", "new", "orphan"}) {
+		t.Fatalf("tasks after a full report: %v, want kept, new and the reported orphan", got)
+	}
+	if orphan := f.tasks(t)["orphan"]; !orphan.Orphan(f.meta.ID()) || orphan.StoreID() != other {
+		t.Fatalf("the reported orphan is stored as %+v", orphan)
+	}
+	if !f.agent(t).PurgeOrphans() {
+		t.Fatal("a full report with orphans ended the purge")
+	}
+
+	f.apply(t, &agentv1.ReportRequest{AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 1, Full: true, Tasks: []*agentv1.TaskReport{{Name: "kept", Uid: "u"}}})
+	if got := names(); !slices.Equal(got, []string{"kept"}) {
+		t.Fatalf("tasks after a full report without orphans: %v", got)
+	}
+	if f.agent(t).PurgeOrphans() {
+		t.Fatal("a full report without orphans left the purge asked for")
+	}
+}
+
+// A report of another store, which the agent applied before this store's
+// desired state reached it, records what the agent applied and nothing else:
+// no task, no rollout status and no run.
+func TestApplyOfAnotherStoreIgnoresItsContent(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	name := f.deployed(t, "spec-1", 2, 7)
+	other := strings.Repeat("e", 32)
+	f.apply(t, &agentv1.ReportRequest{
+		AgentId: agentID, StoreId: other, AppliedRevision: 40, Full: true,
+		Tasks:   []*agentv1.TaskReport{{Name: name, Uid: "u", Generation: 3, Status: reconciled(3, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)}},
+		Runs:    []*agentv1.RunReport{finished(name, 1, taskv1.TaskPhase_TASK_PHASE_SUCCEEDED)},
+		Orphans: []*agentv1.OrphanTask{{Name: "orphan", Uid: "o", StoreId: f.meta.ID()}},
+	})
+	if a := f.agent(t); a.AppliedStoreID() != other || a.AppliedRevision() != 40 {
+		t.Fatalf("agent applied %d of %q, want 40 of the other store", a.AppliedRevision(), a.AppliedStoreID())
+	}
+	if tasks := f.tasks(t); len(tasks) != 0 {
+		t.Fatalf("a report of another store stored tasks %v", tasks)
+	}
+	if r := f.rollout(t, "spec-1"); r.Status() != enum.SyncStatusPending {
+		t.Fatalf("rollout %s, want it left pending", r.Status())
+	}
+	if rows, err := storage.AllExecutions(ctx, f.store, nil); err != nil || len(rows) != 0 {
+		t.Fatalf("a report of another store archived %d runs: %v", len(rows), err)
+	}
+}
+
+// What the agent reports is bounded before it is stored: the error of a
+// task's status and the refusal of a manifest keep 32 KiB at most
+// (model.ExecutionErrorMaxBytes), cut on a UTF-8 boundary, as the archive keeps
+// a run's error; the reason a rollout and its issue keep is cut to
+// model.MaxAgentTextBytes, as for every agent text kept as an error.
+func TestApplyCapsTheAgentsText(t *testing.T) {
+	f := newFixture(t)
+	name := f.deployed(t, "spec-1", 2, 7)
+	long := strings.Repeat("é", model.ExecutionErrorMaxBytes) // two bytes a rune
+	status := reconciled(1, taskv1.ConditionStatus_CONDITION_STATUS_TRUE)
+	status.Error = &long
+	f.apply(t, &agentv1.ReportRequest{AgentId: agentID, StoreId: f.meta.ID(), AppliedRevision: 7, Tasks: []*agentv1.TaskReport{
+		{Name: "running", Uid: "u", Generation: 1, Status: status},
+		{Name: name, ApplyError: long},
+	}})
+	tasks := f.tasks(t)
+	for _, got := range []string{tasks["running"].Status().GetError(), tasks[name].ApplyError()} {
+		if len(got) > model.ExecutionErrorMaxBytes || len(got) < model.ExecutionErrorMaxBytes-1 || !utf8.ValidString(got) {
+			t.Fatalf("stored agent text of %d bytes (valid UTF-8: %v), want the first 32 KiB cut on a rune", len(got), utf8.ValidString(got))
+		}
+	}
+	if reason := f.rollout(t, "spec-1").Error(); reason != model.CapAgentText(long) {
+		t.Fatalf("the rollout keeps %d bytes of the refusal, want CapAgentText's %d", len(reason), len(model.CapAgentText(long)))
+	}
+}
+
+// A report of an agent without a row is refused with ErrUnknownAgent, which is
+// a storage.ErrNotFound: the agent registers with a Poll before it reports. A
+// store without its store meta refuses it with storage.ErrNoStoreMeta. Neither
+// writes anything.
+func TestApplyRefusals(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	report := &agentv1.ReportRequest{AgentId: "unknown", StoreId: f.meta.ID(), AppliedRevision: 1, Tasks: []*agentv1.TaskReport{{Name: "t", Uid: "u"}}}
+	if err := f.svc.Apply(ctx, "unknown", report); !errors.Is(err, ErrUnknownAgent) || !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Apply of an unknown agent: %v, want ErrUnknownAgent", err)
+	}
+	if tasks, _ := f.store.ListAgentTasks(ctx, "unknown"); len(tasks) != 0 {
+		t.Fatalf("the refused report stored tasks %v", tasks)
+	}
+
+	bare := inmemory.New()
+	a, err := model.NewAgent(agentID, agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bare.UpsertAgent(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	hist, err := history.New(bare, history.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(bare, hist, f.hub, zerolog.Nop())
+	if err := svc.Apply(ctx, agentID, &agentv1.ReportRequest{AgentId: agentID, AppliedRevision: 1}); !errors.Is(err, storage.ErrNoStoreMeta) {
+		t.Fatalf("Apply without a store meta: %v, want ErrNoStoreMeta", err)
+	}
+}
+
+// KnownTasks names the tasks of an agent that podium knows: those of its
+// rollouts, and those it reported, orphans included.
+func TestKnownTasks(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	deployed := f.deployed(t, "spec-1", 1, 1)
+	row, err := model.NewAgentTask(agentID, "reported", "uid", 1, strings.Repeat("e", 32), nil, "", now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.UpsertAgentTask(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	known, err := f.svc.KnownTasks(ctx, agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(known) != 2 || !known[deployed] || !known["reported"] {
+		t.Fatalf("known tasks %v, want the deployed and the reported one", known)
+	}
+}

@@ -21,7 +21,10 @@ const (
 
 // Config configures the lifecycle runner.
 //
-// An agent is deleted once its silence exceeds the larger of DeleteAfter and DeleteMultiplier × DefaultHeartbeat.
+// An agent is alive by its last poll: each poll is its heartbeat, and its silence counts from the last one. A poll
+// waits up to 25 seconds, and the agent polls again at once, so DefaultHeartbeat is the interval within which an
+// agent polls. An agent is deleted once its silence exceeds the larger of DeleteAfter and DeleteMultiplier ×
+// DefaultHeartbeat.
 type Config struct {
 	TickInterval         time.Duration `yaml:"tick_interval"`
 	DefaultHeartbeat     time.Duration `yaml:"default_heartbeat"`
@@ -66,6 +69,10 @@ func (c Config) withDefaults() Config {
 	}
 	return c
 }
+
+// Heartbeat is DefaultHeartbeat, or its default when unset: the interval within
+// which an agent polls again.
+func (c Config) Heartbeat() time.Duration { return c.withDefaults().DefaultHeartbeat }
 
 // ErrNegativeValue indicates a negative interval, multiplier or count; zero
 // keeps the default.

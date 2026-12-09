@@ -2,7 +2,9 @@ package storagecontract
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,8 +18,9 @@ var storeID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // storeMeta checks the store meta, the store's identity and its counters: it is
 // missing until EnsureStoreMeta creates it, once; BumpAgentRevision issues the
 // revisions of agents from it, which only go up, across the deletion of an
-// agent too; a rollout keeps its deployed manifest, revision and cancel epoch;
-// and a transaction commits and rolls the store meta back.
+// agent too, and are distinct when issued at once; a rollout keeps its deployed
+// manifest, revision and cancel epoch; and a transaction commits and rolls the
+// store meta back.
 func storeMeta(t *testing.T, newStore storeFunc) {
 	t.Run("get before creation is not found", func(t *testing.T) {
 		s, ctx := newStore(t), t.Context()
@@ -108,6 +111,44 @@ func storeMeta(t *testing.T, newStore storeFunc) {
 		must(t, s.UpsertAgent(ctx, minimalAgent(t, "agent-a", minute(1))))
 		must(t, storage.BumpAgentRevision(ctx, s, "agent-a"))
 		revisions(t, s, "after the bump of the new row", 7, 7)
+	})
+
+	t.Run("concurrent bumps issue distinct revisions", func(t *testing.T) {
+		const agents = 16
+		s, ctx := newStore(t), t.Context()
+		_, err := storage.EnsureStoreMeta(ctx, s, minute(0))
+		must(t, err)
+		id := func(i int) string { return fmt.Sprintf("agent-%02d", i) }
+		for i := range agents {
+			must(t, s.UpsertAgent(ctx, minimalAgent(t, id(i), minute(0))))
+		}
+		var wg sync.WaitGroup
+		errs := make([]error, agents)
+		for i := range agents {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = storage.BumpAgentRevision(ctx, s, id(i))
+			}()
+		}
+		wg.Wait()
+		must(t, errors.Join(errs...))
+
+		holder := make(map[uint64]string, agents)
+		for i := range agents {
+			a, err := s.GetAgent(ctx, id(i))
+			must(t, err)
+			if other, dup := holder[a.Revision()]; dup {
+				t.Errorf("GetAgent after the bumps: %s and %s hold revision %d", other, id(i), a.Revision())
+			}
+			if a.Revision() < 1 || a.Revision() > agents {
+				t.Errorf("GetAgent after the bumps: %s holds revision %d, want one of 1 to %d", id(i), a.Revision(), agents)
+			}
+			holder[a.Revision()] = id(i)
+		}
+		meta, err := s.GetStoreMeta(ctx)
+		must(t, err)
+		fields{t, "GetStoreMeta after the concurrent bumps"}.same("Revision", meta.Revision(), uint64(agents))
 	})
 
 	t.Run("rollout keeps manifest, revision and cancel epoch", func(t *testing.T) {

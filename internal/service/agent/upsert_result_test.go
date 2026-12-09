@@ -13,7 +13,7 @@ import (
 	"github.com/soltiHQ/control-plane/internal/storage/inmemory"
 )
 
-// syncParams is what agent-a reports in a sync at the given uptime.
+// syncParams is what agent-a reports in a poll at the given uptime.
 func syncParams(uptime int64) model.AgentParams {
 	return model.AgentParams{
 		ID:            "agent-a",
@@ -27,10 +27,10 @@ func syncParams(uptime int64) model.AgentParams {
 	}
 }
 
-// Upsert says what a sync changed in the stored row: whether a field operators
-// watch differs (Visible), and whether the agent reconnected (Reconnected): it
-// is new, was not active, or reports less uptime than before.
-func TestUpsertReportsWhatTheSyncChanged(t *testing.T) {
+// Heartbeat says what a poll changed in the stored row: whether a field
+// operators watch differs (Visible), and whether the agent reconnected
+// (Reconnected): it is new, was not active, or reports less uptime than before.
+func TestHeartbeatReportsWhatThePollChanged(t *testing.T) {
 	setStatus := func(s enum.AgentStatus) func(*testing.T, *inmemory.Store, *Service) {
 		return func(t *testing.T, store *inmemory.Store, _ *Service) {
 			t.Helper()
@@ -88,7 +88,7 @@ func TestUpsertReportsWhatTheSyncChanged(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err = svc.Upsert(ctx, first); err != nil {
+				if _, err = svc.Heartbeat(ctx, HeartbeatInput{Agent: first}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -107,12 +107,12 @@ func TestUpsertReportsWhatTheSyncChanged(t *testing.T) {
 			for k, v := range tc.labels {
 				next.LabelAdd(k, v)
 			}
-			got, err := svc.Upsert(ctx, next)
+			got, err := svc.Heartbeat(ctx, HeartbeatInput{Agent: next})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if got != tc.want {
-				t.Fatalf("Upsert = %+v, want %+v", got, tc.want)
+				t.Fatalf("Heartbeat = %+v, want %+v", got, tc.want)
 			}
 
 			// What the sync reported is stored, whether or not it shows.
@@ -140,20 +140,20 @@ type failingStore struct {
 
 func (f failingStore) WithTx(context.Context, func(storage.Storage) error) error { return f.err }
 
-// A sync that does not reach the store reports nothing, so that nobody sends
-// a pulse for a row that was not written.
-func TestUpsertFailureReportsNothing(t *testing.T) {
+// A heartbeat that does not reach the store reports nothing, so that nobody
+// sends a pulse for a row that was not written.
+func TestHeartbeatFailureReportsNothing(t *testing.T) {
 	ctx := context.Background()
-	if got, err := New(inmemory.New(), zerolog.Nop()).Upsert(ctx, nil); !errors.Is(err, storage.ErrInvalidArgument) || got != (UpsertResult{}) {
-		t.Fatalf("Upsert(nil) = %+v, %v, want nothing and ErrInvalidArgument", got, err)
+	if got, err := New(inmemory.New(), zerolog.Nop()).Heartbeat(ctx, HeartbeatInput{}); !errors.Is(err, storage.ErrInvalidArgument) || got != (UpsertResult{}) {
+		t.Fatalf("Heartbeat without an agent = %+v, %v, want nothing and ErrInvalidArgument", got, err)
 	}
 	a, err := model.NewAgentFrom(syncParams(100))
 	if err != nil {
 		t.Fatal(err)
 	}
 	svc := New(failingStore{Storage: inmemory.New(), err: storage.ErrUnavailable}, zerolog.Nop())
-	if got, err := svc.Upsert(ctx, a); !errors.Is(err, storage.ErrUnavailable) || got != (UpsertResult{}) {
-		t.Fatalf("Upsert with the store down = %+v, %v, want nothing and ErrUnavailable", got, err)
+	if got, err := svc.Heartbeat(ctx, HeartbeatInput{Agent: a}); !errors.Is(err, storage.ErrUnavailable) || got != (UpsertResult{}) {
+		t.Fatalf("Heartbeat with the store down = %+v, %v, want nothing and ErrUnavailable", got, err)
 	}
 }
 
@@ -182,11 +182,11 @@ func (f failingTx) UpsertAgent(context.Context, *model.Agent) error {
 	return f.failed.err
 }
 
-// A sync whose agent write fails inside the transaction reports nothing, though
-// the callback had found that the sync changed something before the write: that a
-// new agent is visible and reconnected, that a renamed one is visible. The row is
-// not stored.
-func TestUpsertFailureInsideTheTransactionReportsNothing(t *testing.T) {
+// A heartbeat whose agent write fails inside the transaction reports nothing,
+// though the callback had found that the poll changed something before the
+// write: that a new agent is visible and reconnected, that a renamed one is
+// visible. The row is not stored.
+func TestHeartbeatFailureInsideTheTransactionReportsNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		stored bool // the agent has a row before the sync
@@ -203,7 +203,7 @@ func TestUpsertFailureInsideTheTransactionReportsNothing(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err = New(store, zerolog.Nop()).Upsert(ctx, first); err != nil {
+				if _, err = New(store, zerolog.Nop()).Heartbeat(ctx, HeartbeatInput{Agent: first}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -217,13 +217,13 @@ func TestUpsertFailureInsideTheTransactionReportsNothing(t *testing.T) {
 			}
 			failing := &failingUpsert{Storage: store, err: storage.ErrUnavailable}
 
-			got, err := New(failing, zerolog.Nop()).Upsert(ctx, next)
+			got, err := New(failing, zerolog.Nop()).Heartbeat(ctx, HeartbeatInput{Agent: next})
 
 			if failing.writes != 1 {
 				t.Fatalf("the agent write failed %d times, want once: the callback must reach it", failing.writes)
 			}
 			if !errors.Is(err, storage.ErrUnavailable) || got != (UpsertResult{}) {
-				t.Fatalf("Upsert = %+v, %v, want nothing and ErrUnavailable", got, err)
+				t.Fatalf("Heartbeat = %+v, %v, want nothing and ErrUnavailable", got, err)
 			}
 			stored, err := store.GetAgent(ctx, "agent-a")
 			switch {

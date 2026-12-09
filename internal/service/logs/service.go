@@ -39,7 +39,9 @@ var ErrNotResumed = fmt.Errorf("%w: logs: not resumed in this leadership term", 
 // a call that may have committed, and a follower forwards a write again after
 // a leader handover. Append drops a line at or below the highest sequence
 // stored for its run and stream, and a second start or end of a run; it keeps a
-// lagged record as sent.
+// lagged record as sent. That holds as the Solti SDK uploads: within a run each
+// stream's lines rise by seq, a failed batch goes again before any later batch
+// of its run, and a restarted agent runs its tasks under new UIDs.
 //
 // There must be one Service per store on a replica: the count knows of the
 // writes of its own Service only.

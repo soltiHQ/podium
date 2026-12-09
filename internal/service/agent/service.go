@@ -22,7 +22,7 @@ import (
 )
 
 // ErrUnauthenticated indicates an agent presented a missing or wrong bearer
-// token during discovery. Handlers map it to HTTP 401 / gRPC Unauthenticated.
+// token on a call. Handlers map it to gRPC Unauthenticated.
 var ErrUnauthenticated = errors.New("agent: unauthenticated")
 
 // ErrEnrollRefused indicates an unknown agent ID presented a token other than
@@ -31,8 +31,7 @@ var ErrUnauthenticated = errors.New("agent: unauthenticated")
 var ErrEnrollRefused = fmt.Errorf("%w: not the enrollment token of this agent ID", ErrUnauthenticated)
 
 // ErrTokenTooLong indicates a bearer token over model.AgentTokenMaxBytes,
-// which discovery never enrolls. Handlers map it to HTTP 400 / gRPC
-// InvalidArgument.
+// which podium never enrolls. Handlers map it to gRPC InvalidArgument.
 var ErrTokenTooLong = errors.New("agent: token too long")
 
 // refusal is the error of a request that podium cannot carry out in the state it
@@ -94,6 +93,9 @@ type Service struct {
 	enrollSecret string
 	secretID     []byte // SecretID of enrollSecret, nil without one
 	authDisabled bool
+	// heartbeat is how long after a heartbeat the agent's next one is due, zero
+	// for none (WithHeartbeat).
+	heartbeat time.Duration
 
 	// clock replaces time.Now in tests; nil means time.Now.
 	clock func() time.Time
@@ -159,6 +161,14 @@ func WithAuthDisabled() Option {
 	return func(s *Service) { s.authDisabled = true }
 }
 
+// WithHeartbeat makes a heartbeat set the time by which the agent's next one is
+// due, interval after it: lifecycle.Config.Heartbeat, so that the lifecycle
+// runner looks at an agent only once it is due. Without it the time stays
+// unset, and the runner looks at the agent at every tick.
+func WithHeartbeat(interval time.Duration) Option {
+	return func(s *Service) { s.heartbeat = interval }
+}
+
 // EnrollSecretSet reports whether an enrollment secret closes enrollment.
 func (s *Service) EnrollSecretSet() bool { return s.enrollSecret != "" }
 
@@ -211,7 +221,7 @@ func (s *Service) Get(ctx context.Context, id string) (*model.Agent, error) {
 // other returns ErrEnrollRefused, an ErrUnauthenticated, and stores nothing.
 // Without a secret, it enrolls the presented token as a stored credential.
 //
-// A later sync is checked against the credential:
+// A later call is checked against the credential:
 //   - a stored one is compared with the presented token (constant-time),
 //     whatever the length of the stored one and whether a secret is set. With
 //     the secret set, a stored token that DeriveToken derives for the agent ID
@@ -395,18 +405,24 @@ func (s *Service) SweepCredentials(ctx context.Context) (CredentialSweep, error)
 	return res, nil
 }
 
-// Upsert an agent. The row keeps its creation time, the labels that the control
-// plane owns, its revision and its purge request; the applied revision, store
-// and time are m's. A new row takes the next revision of the store meta, in the
-// same transaction, and asks for no purge; without a store meta it is refused
-// with storage.ErrNoStoreMeta.
+// Heartbeat writes the row of the agent that a poll describes, hb.Agent. The
+// row keeps its creation time, the labels the control plane owns, its revision,
+// its purge request and what the agent reported applied, which Report records;
+// the rest is the poll's. A new row takes the next revision of the store meta,
+// in the same transaction, and asks for no purge; without a store meta it is
+// refused with storage.ErrNoStoreMeta. With a heartbeat interval set
+// (WithHeartbeat) the next heartbeat is due that long after the poll.
 //
-// The result says what the sync changed in the row: see UpsertResult. It is
-// judged inside the transaction, against the row the sync replaces, and is zero
-// when the sync fails.
-func (s *Service) Upsert(ctx context.Context, m *model.Agent) (UpsertResult, error) {
+// The result says what the poll changed in the row: see UpsertResult. It is
+// judged inside the transaction, against the row the poll replaces, and is zero
+// when the heartbeat fails.
+func (s *Service) Heartbeat(ctx context.Context, hb HeartbeatInput) (UpsertResult, error) {
+	m := hb.Agent
 	if m == nil {
 		return UpsertResult{}, storage.ErrInvalidArgument
+	}
+	if s.heartbeat > 0 {
+		m.SetStaleAt(m.LastSeenAt().Add(s.heartbeat))
 	}
 
 	var (
@@ -419,12 +435,15 @@ func (s *Service) Upsert(ctx context.Context, m *model.Agent) (UpsertResult, err
 		switch {
 		case err == nil:
 			existed = true
-			// m comes from a sync, so it is active: a reconnect is an
+			// m comes from a poll, so it is active: a reconnect is an
 			// existing row that was not, or an uptime that went down.
 			res.Reconnected = m.ReconnectedSince(existing.Status(), existing.UptimeSeconds())
 			m.SetCreatedAt(existing.CreatedAt())
 			m.SetRevision(existing.Revision())
 			m.SetPurgeOrphans(existing.PurgeOrphans())
+			m.SetAppliedRevision(existing.AppliedRevision())
+			m.SetAppliedStoreID(existing.AppliedStoreID())
+			m.SetAppliedAt(existing.AppliedAt())
 			for k, v := range existing.LabelsAll() {
 				m.LabelAdd(k, v)
 			}
@@ -437,6 +456,9 @@ func (s *Service) Upsert(ctx context.Context, m *model.Agent) (UpsertResult, err
 			}
 			m.SetRevision(meta.NextRevision())
 			m.SetPurgeOrphans(false)
+			m.SetAppliedRevision(0)
+			m.SetAppliedStoreID("")
+			m.SetAppliedAt(time.Time{})
 			if err := tx.UpsertStoreMeta(ctx, meta); err != nil {
 				return err
 			}
@@ -454,7 +476,7 @@ func (s *Service) Upsert(ctx context.Context, m *model.Agent) (UpsertResult, err
 		Bool("existed", existed).
 		Bool("visible", res.Visible).
 		Bool("reconnected", res.Reconnected).
-		Msg("agent upserted")
+		Msg("agent heartbeat")
 	return res, nil
 }
 
@@ -623,11 +645,12 @@ func generationFloor(now time.Time) uint32 {
 // and every task it reported, orphans included, in one transaction, so that an
 // agent never loses its rollouts and keeps its row, or the reverse. It returns
 // the row it removed, nil when there was none: lifecycle deletion drops the row
-// and leaves the rollouts, which this drops. The credential of the agent stays, and so does its execution history: an agent that
-// still runs registers again at its next sync, with its credential, and without
-// the labels operators set and without rollouts. ErrNotFound when the store holds
-// neither a row nor a rollout of the ID. Delete issues no revision, as no row is
-// left to hold one: the agent's next row takes the store's next revision (Upsert).
+// and leaves the rollouts, which this drops. The credential of the agent stays,
+// and so does its execution history: an agent that still runs registers again
+// at its next poll, with its credential, and without the labels operators set
+// and without rollouts. ErrNotFound when the store holds neither a row nor a
+// rollout of the ID. Delete issues no revision, as no row is left to hold one:
+// the agent's next row takes the store's next revision (Heartbeat).
 func (s *Service) Delete(ctx context.Context, id string) (*model.Agent, error) {
 	if id == "" {
 		return nil, storage.ErrInvalidArgument

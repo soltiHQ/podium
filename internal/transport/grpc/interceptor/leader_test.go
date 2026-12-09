@@ -2,6 +2,7 @@ package interceptor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -13,11 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	agentv1 "github.com/soltiHQ/control-plane/api/gen/solti/agent/v1"
 	"github.com/soltiHQ/control-plane/internal/cluster"
@@ -60,11 +63,13 @@ func (l *leaderStub) stepDown(leader string) {
 	l.leading, l.leader = false, leader
 }
 
-// served is a Report a node served: the metadata and the deadline it got.
+// served is a call a node served: the metadata and the deadline it got, and
+// whether it was marked forwarded (IsForwarded).
 type served struct {
 	md          metadata.MD
 	deadline    time.Time
 	hasDeadline bool
+	forwarded   bool
 }
 
 // agentService is an AgentService that records the reports it serves and answers
@@ -79,7 +84,7 @@ type agentService struct {
 func (d *agentService) Report(ctx context.Context, _ *agentv1.ReportRequest) (*agentv1.ReportResponse, error) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	deadline, ok := ctx.Deadline()
-	d.calls <- served{md: md.Copy(), deadline: deadline, hasDeadline: ok}
+	d.calls <- served{md: md.Copy(), deadline: deadline, hasDeadline: ok, forwarded: IsForwarded(ctx)}
 	if d.during != nil {
 		d.during(ctx)
 	}
@@ -87,6 +92,18 @@ func (d *agentService) Report(ctx context.Context, _ *agentv1.ReportRequest) (*a
 		return nil, d.answer
 	}
 	return &agentv1.ReportResponse{}, nil
+}
+
+// Poll records the poll it serves as Report does, and answers it with answer,
+// or with the schemas it wants of the agent.
+func (d *agentService) Poll(ctx context.Context, req *agentv1.PollRequest) (*agentv1.PollResponse, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	deadline, ok := ctx.Deadline()
+	d.calls <- served{md: md.Copy(), deadline: deadline, hasDeadline: ok, forwarded: IsForwarded(ctx)}
+	if d.answer != nil {
+		return nil, d.answer
+	}
+	return &agentv1.PollResponse{WantSchemas: []string{"wanted-by-" + req.GetId()}}, nil
 }
 
 // countingListener counts the connections it accepted and those of them closed
@@ -175,7 +192,7 @@ func syncForwarder(t *testing.T) *Forwarder {
 // followerOf serves a follower of leadership that forwards with forwarder to
 // port, and fails the test when it serves a write itself. refused, when given,
 // hears each write it refuses.
-func followerOf(t *testing.T, leadership *leaderStub, port int, forwarder *Forwarder, refused ...func()) *node {
+func followerOf(t *testing.T, leadership *leaderStub, port int, forwarder *Forwarder, refused ...func(string)) *node {
 	t.Helper()
 	// The stub's view of the leader moves only when a test moves it: no wait for a handover.
 	opts := LeaderOptions{Port: port, Forwarder: forwarder, HandoverWait: -1}
@@ -222,7 +239,7 @@ func TestUnaryLeaderForwardsAWriteWithItsMetadata(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			leader := serve(t, tc.answer)
 			follower := followerOf(t, &leaderStub{leader: "127.0.0.1:7000"}, leader.port, syncForwarder(t),
-				func() { t.Error("the follower refused a write it forwards, whatever the leader answered") })
+				func(string) { t.Error("the follower refused a write it forwards, whatever the leader answered") })
 			ctx := metadata.AppendToOutgoingContext(context.Background(),
 				"authorization", "Bearer agent-token",
 				"x-forwarded-for", "198.51.100.7",
@@ -314,7 +331,12 @@ func TestForwarderKeepsOneConnectionPerLeader(t *testing.T) {
 	leadership := &leaderStub{leader: "127.0.0.1:7000"}
 	forwarder := syncForwarder(t)
 	refused := 0
-	client := followerOf(t, leadership, leader.port, forwarder, func() { refused++ }).client(t)
+	client := followerOf(t, leadership, leader.port, forwarder, func(method string) {
+		if method != agentv1.AgentService_Report_FullMethodName {
+			t.Errorf("Refused heard method %q, want the Report's", method)
+		}
+		refused++
+	}).client(t)
 	ctx := context.Background()
 	sync := func() error {
 		_, err := client.Report(ctx, syncRequest())
@@ -401,7 +423,7 @@ func TestUnaryLeaderAnswersWithTheLeadersGRPCAddress(t *testing.T) {
 				forwarder = syncForwarder(t)
 			}
 			refused := 0
-			opts := LeaderOptions{Port: tc.port, Forwarder: forwarder, IsWrite: func(string) bool { return tc.isWrite }, Refused: func() { refused++ }, HandoverWait: -1}
+			opts := LeaderOptions{Port: tc.port, Forwarder: forwarder, IsWrite: func(string) bool { return tc.isWrite }, Refused: func(string) { refused++ }, HandoverWait: -1}
 			n := serve(t, nil, UnaryLeader(tc.leadership, opts))
 			ctx := context.Background()
 			if tc.incoming != nil {
@@ -520,7 +542,7 @@ func TestUnaryLeaderCountsTheWritesItForwards(t *testing.T) {
 	var forwarded, refused atomic.Int32
 	opts := LeaderOptions{
 		Port: leader.port, Forwarder: forwarder, HandoverWait: -1,
-		Forwarded: func() { forwarded.Add(1) }, Refused: func() { refused.Add(1) },
+		Forwarded: func() { forwarded.Add(1) }, Refused: func(string) { refused.Add(1) },
 	}
 	client := serve(t, nil, UnaryLeader(leadership, opts)).client(t)
 	ctx := context.Background()
@@ -624,7 +646,7 @@ func TestUnaryLeaderSendsASyncAgainAfterAHandover(t *testing.T) {
 			var forwarded, refused atomic.Int32
 			opts := LeaderOptions{
 				Port: next.port, Forwarder: syncForwarder(t), HandoverWait: tc.wait,
-				Forwarded: func() { forwarded.Add(1) }, Refused: func() { refused.Add(1) },
+				Forwarded: func() { forwarded.Add(1) }, Refused: func(string) { refused.Add(1) },
 			}
 			var returned atomic.Bool
 			watched := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -712,5 +734,183 @@ func TestForwarderGivesUpOnALeaderThatNeverAnswers(t *testing.T) {
 	}
 	if took > 3*cluster.ForwardDialTimeout {
 		t.Fatalf("Report failed after %s, want about %s", took, cluster.ForwardDialTimeout)
+	}
+}
+
+// callingService is an AgentService whose Poll sends the poll to the leader
+// with Forwarder.Call, as a follower's agent API does, and hands what Call
+// returned to errs. It answers Unavailable when Call fails.
+type callingService struct {
+	agentv1.UnimplementedAgentServiceServer
+	forwarder *Forwarder
+	errs      chan error
+}
+
+func (c *callingService) Poll(ctx context.Context, req *agentv1.PollRequest) (*agentv1.PollResponse, error) {
+	var reply agentv1.PollResponse
+	err := c.forwarder.Call(ctx, agentv1.AgentService_Poll_FullMethodName, req, &reply)
+	c.errs <- err
+	switch {
+	case errors.Is(err, ErrNoLeader):
+		return nil, status.Error(codes.Unavailable, "no leader answered")
+	case err != nil:
+		return nil, err
+	}
+	return &reply, nil
+}
+
+// callingFollower serves a callingService behind UnaryLeader with leadership,
+// which forwards to port: Poll passes the interceptor, as a read, and the
+// service sends it on itself.
+func callingFollower(t *testing.T, leadership *leaderStub, port int) (*callingService, agentv1.AgentServiceClient) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &callingService{forwarder: syncForwarder(t), errs: make(chan error, 4)}
+	opts := LeaderOptions{
+		Port: port, Forwarder: svc.forwarder, HandoverWait: -1,
+		IsWrite: func(method string) bool { return method == agentv1.AgentService_Report_FullMethodName },
+	}
+	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(UnaryRequestID(), UnaryLeader(leadership, opts)))
+	agentv1.RegisterAgentServiceServer(srv, svc)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient("passthrough:///"+lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return svc, agentv1.NewAgentServiceClient(conn)
+}
+
+// Call sends a call to the leader whose gRPC address UnaryLeader derives, the
+// one it forwards writes to, with the metadata of a forwarded write: the
+// leader sees the call marked forwarded (IsForwarded), with authorization
+// unchanged, the request ID and x-forwarded-for with the caller's peer
+// appended. The leader's answer is Call's: its reply, or its error as it sent
+// it, details included.
+func TestForwarderCallSendsToTheLeader(t *testing.T) {
+	retry := status.New(codes.Unavailable, "store identity not created yet")
+	retry, err := retry.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(2 * time.Second)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		answer error // the leader's
+	}{
+		{"the leader's reply", nil},
+		{"the leader's error", retry.Err()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leader := serve(t, tc.answer)
+			svc, client := callingFollower(t, &leaderStub{leader: "127.0.0.1:7000"}, leader.port)
+			ctx := metadata.AppendToOutgoingContext(context.Background(),
+				"authorization", "Bearer agent-token",
+				"x-forwarded-for", "198.51.100.7",
+				"x-request-id", "request-1",
+				"x-other", "not forwarded",
+			)
+			resp, err := client.Poll(ctx, &agentv1.PollRequest{Id: "agent-1"})
+			callErr := <-svc.errs
+			switch tc.answer {
+			case nil:
+				if err != nil || callErr != nil || len(resp.GetWantSchemas()) != 1 || resp.GetWantSchemas()[0] != "wanted-by-agent-1" {
+					t.Fatalf("Poll through Call: %v, %v (Call: %v), want the leader's reply", resp, err, callErr)
+				}
+			default:
+				got := status.Convert(callErr)
+				if got.Code() != codes.Unavailable || got.Message() != "store identity not created yet" || len(got.Details()) != 1 {
+					t.Fatalf("Call returned %v with details %v, want the leader's error as it sent it", callErr, got.Details())
+				}
+				if info, ok := got.Details()[0].(*errdetails.RetryInfo); !ok || info.GetRetryDelay().AsDuration() != 2*time.Second {
+					t.Fatalf("Call returned the detail %v, want the leader's RetryInfo of 2s", got.Details()[0])
+				}
+			}
+			s := leader.next(t)
+			if !s.forwarded {
+				t.Error("the leader saw the call unmarked")
+			}
+			for key, want := range map[string]string{
+				"authorization":   "Bearer agent-token",
+				"x-forwarded-for": "198.51.100.7, 127.0.0.1",
+				"x-request-id":    "request-1",
+				ForwardedKey:      "1",
+			} {
+				if got := s.md.Get(key); len(got) != 1 || got[0] != want {
+					t.Errorf("the leader got %s %q, want %q", key, got, want)
+				}
+			}
+			if got := s.md.Get("x-other"); len(got) != 0 {
+				t.Errorf("the leader got x-other %q, which Call must not send", got)
+			}
+		})
+	}
+}
+
+// A call that reaches no leader is ErrNoLeader: this node knows none, the one
+// it knows cannot be reached, or this node leads itself, which a caller
+// handles before it calls. Call waits for no handover; the caller retries.
+func TestForwarderCallWithoutALeaderIsErrNoLeader(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unreachable := l.Addr().(*net.TCPAddr).Port
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		leadership *leaderStub
+		port       int
+	}{
+		{"no leader known", &leaderStub{}, unreachable},
+		{"an unreachable leader", &leaderStub{leader: "127.0.0.1:7000"}, unreachable},
+		{"this node leads", &leaderStub{leading: true}, unreachable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, client := callingFollower(t, tc.leadership, tc.port)
+			start := time.Now()
+			_, err := client.Poll(context.Background(), &agentv1.PollRequest{Id: "agent-1"})
+			if callErr := <-svc.errs; !errors.Is(callErr, ErrNoLeader) {
+				t.Fatalf("Call: %v, want ErrNoLeader", callErr)
+			}
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("Poll: %v, want the service's Unavailable", err)
+			}
+			if took := time.Since(start); took > 3*cluster.ForwardDialTimeout {
+				t.Fatalf("Call gave up after %s, want about %s at most", took, cluster.ForwardDialTimeout)
+			}
+		})
+	}
+
+	// A context that UnaryLeader did not pass on names no leader either.
+	if err := syncForwarder(t).Call(context.Background(), agentv1.AgentService_Poll_FullMethodName, &agentv1.PollRequest{}, &agentv1.PollResponse{}); !errors.Is(err, ErrNoLeader) {
+		t.Fatalf("Call outside UnaryLeader: %v, want ErrNoLeader", err)
+	}
+}
+
+// IsForwarded tells a call that carries the mark of a forward, whatever its
+// value, an empty one included.
+func TestIsForwarded(t *testing.T) {
+	for _, tc := range []struct {
+		md   metadata.MD
+		want bool
+	}{
+		{nil, false},
+		{metadata.Pairs("x-other", "1"), false},
+		{metadata.Pairs(ForwardedKey, "1"), true},
+		{metadata.Pairs(ForwardedKey, ""), true},
+	} {
+		ctx := context.Background()
+		if tc.md != nil {
+			ctx = metadata.NewIncomingContext(ctx, tc.md)
+		}
+		if got := IsForwarded(ctx); got != tc.want {
+			t.Errorf("IsForwarded with %v = %v, want %v", tc.md, got, tc.want)
+		}
 	}
 }

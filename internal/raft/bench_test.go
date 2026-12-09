@@ -146,7 +146,7 @@ func BenchmarkThreeNodeHeartbeat(b *testing.B) {
 			first := leader.profile.raft.LastIndex()
 			refreshes := 0
 			storagetest.Measure(b, func(i int) error {
-				// The payload is built per heartbeat, as discovery does. An agent
+				// The payload is built per heartbeat, as a poll does. An agent
 				// reports a longer uptime each time, or it would look restarted.
 				p := storagetest.AgentParams(i % n)
 				p.UptimeSeconds += int64(i)
@@ -160,7 +160,7 @@ func BenchmarkThreeNodeHeartbeat(b *testing.B) {
 				if _, err = svc.Get(ctx, p.ID); err != nil {
 					return err
 				}
-				res, err := svc.Upsert(ctx, a)
+				res, err := svc.Heartbeat(ctx, agent.HeartbeatInput{Agent: a})
 				if res.Visible || res.Reconnected {
 					refreshes++
 				}
