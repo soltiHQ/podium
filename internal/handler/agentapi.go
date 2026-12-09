@@ -341,18 +341,14 @@ func (a *AgentAPI) await(ctx context.Context, r *agentv1.PollRequest, want []str
 
 // Report implements agentv1.AgentServiceServer: what the agent observed of its
 // tasks, on the leader. The call passes admit, with the agent's report budget,
-// and report.Service.Apply takes it in. A report of an agent that no poll
-// registered is Unauthenticated.
+// and report.Service.Apply takes it in. A report of an agent without a row is
+// Unavailable (failed).
 func (a *AgentAPI) Report(ctx context.Context, r *agentv1.ReportRequest) (*agentv1.ReportResponse, error) {
 	id := r.GetAgentId()
 	if err := a.admit(ctx, a.reportBudget, id); err != nil {
 		return nil, err
 	}
 	if err := a.reports.Apply(ctx, id, r); err != nil {
-		if errors.Is(err, report.ErrUnknownAgent) {
-			a.done(metrics.RPCReport, metrics.AgentUnauthenticated)
-			return nil, status.Errorf(ctx, codes.Unauthenticated, "agent not registered: a poll registers it")
-		}
 		a.done(metrics.RPCReport, metrics.AgentUnavailable)
 		return nil, a.failed(ctx, err, id, "report failed")
 	}
@@ -364,8 +360,9 @@ func (a *AgentAPI) Report(ctx context.Context, r *agentv1.ReportRequest) (*agent
 // the agent's tasks, on the leader. The upload is refused over
 // MaxUploadLogsBytes, passes admit, with the agent's upload budget, and keeps
 // the records of the tasks podium knows of the agent (report.Service.KnownTasks):
-// those of its rollouts and those it reported. The leader's ingest rate
-// (logs.Service.Admit) refuses the bytes it cannot take in yet with
+// those of its rollouts and those it reported. An upload of an agent without a
+// row is Unavailable (failed) before it takes from the leader's ingest rate
+// (logs.Service.Admit), which refuses the bytes it cannot take in yet with
 // ResourceExhausted and the RetryInfo of when they fit; logs.Service.Append
 // stores the rest, and drops the records it holds already, so an upload sent
 // again stores nothing twice.
@@ -517,14 +514,18 @@ func (a *AgentAPI) authenticate(ctx context.Context, rpc, id string) error {
 // it served the call, is Unavailable with the x-leader hint, and a store that
 // cannot serve yet, a storage.ErrUnavailable such as a store without its store
 // meta, logs not counted in this term or a read that kept changing, Unavailable
-// with its text: both carry a RetryInfo of two seconds. Anything else is its
-// status (status.FromError), and is logged as what, at ERROR, with the agent
-// ID, unless the caller gave up.
+// with its text, and a write of an agent without a row (report.ErrUnknownAgent),
+// as one deleted while it ran, Unavailable until its next poll registers it:
+// all carry a RetryInfo of two seconds. Anything else is its status
+// (status.FromError), and is logged as what, at ERROR, with the agent ID,
+// unless the caller gave up.
 func (a *AgentAPI) failed(ctx context.Context, err error, agentID, what string) error {
 	switch {
 	case cluster.IsLeadershipError(err):
 		interceptor.HintLeader(ctx)
 		return status.Unavailable(ctx, unavailableRetry, "not the leader")
+	case errors.Is(err, report.ErrUnknownAgent):
+		return status.Unavailable(ctx, unavailableRetry, "agent not registered: poll again")
 	case errors.Is(err, storage.ErrUnavailable):
 		return status.Unavailable(ctx, unavailableRetry, "%s", err.Error())
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):

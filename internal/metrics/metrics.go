@@ -26,8 +26,7 @@ const (
 	AgentOK = "ok"
 	// AgentEnrolled is a poll that added a new agent.
 	AgentEnrolled = "enrolled"
-	// AgentUnauthenticated is a missing or wrong token, or a report of an agent
-	// that no poll registered.
+	// AgentUnauthenticated is a missing or wrong token.
 	AgentUnauthenticated = "unauthenticated"
 	// AgentRefused is a first contact whose token the enrollment secret does not derive.
 	AgentRefused = "refused"
@@ -38,7 +37,8 @@ const (
 	// failures, or the leader's log ingest rate refused.
 	AgentRateLimited = "rate_limited"
 	// AgentUnavailable is a call that this node could not serve: it does not lead,
-	// no leader is known or reachable, or the store failed or was not ready.
+	// no leader is known or reachable, the store failed or was not ready, or the
+	// agent of a report or a log upload has no row.
 	AgentUnavailable = "unavailable"
 )
 

@@ -166,7 +166,7 @@ type apiOptions struct {
 	logs logs.Config
 	// pollWait replaces PollWait when set.
 	pollWait time.Duration
-	// clock replaces the clock of the buckets when set.
+	// clock replaces the clock of the buckets and of the logs when set.
 	clock func() time.Time
 	// leadership replaces the replica's: a follower's, for one.
 	leadership cluster.Leadership
@@ -206,7 +206,11 @@ func newAgentAPI(t *testing.T, backend agentBackend, opts apiOptions) *agentAPIF
 	if err != nil {
 		t.Fatal(err)
 	}
-	logSVC := logs.New(store, opts.logs, time.Now)
+	logsClock := time.Now
+	if opts.clock != nil {
+		logsClock = opts.clock
+	}
+	logSVC := logs.New(store, opts.logs, logsClock)
 	if err := logSVC.Resume(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -932,8 +936,7 @@ func TestAgentCallsOverTheirBudgetAreThrottled(t *testing.T) {
 }
 
 // Report and UploadLogs need the agent's token as Poll does: without one they
-// are Unauthenticated. A report of an agent that has no row, which a poll
-// registers, is Unauthenticated as well, and stores nothing.
+// are Unauthenticated.
 func TestReportAndUploadNeedAnAuthenticatedAgent(t *testing.T) {
 	ctx := context.Background()
 	f := memoryAPI(t, apiOptions{})
@@ -943,17 +946,71 @@ func TestReportAndUploadNeedAnAuthenticatedAgent(t *testing.T) {
 	if _, err := f.client.UploadLogs(ctx, &agentv1.UploadLogsRequest{AgentId: "agent-1"}); grpcstatus.Code(err) != codes.Unauthenticated {
 		t.Fatalf("UploadLogs without a token: %v, want Unauthenticated", err)
 	}
-	report := &agentv1.ReportRequest{AgentId: "agent-1", StoreId: "s", AppliedRevision: 1, Tasks: []*agentv1.TaskReport{{Name: "t", Uid: "u"}}}
-	if _, err := f.client.Report(as("agent-1"), report); grpcstatus.Code(err) != codes.Unauthenticated {
-		t.Fatalf("Report of an agent without a row: %v, want Unauthenticated", err)
-	}
-	if tasks, err := f.store.ListAgentTasks(ctx, "agent-1"); err != nil || len(tasks) != 0 {
-		t.Fatalf("the refused report stored tasks %v: %v", tasks, err)
-	}
-	f.poll(t, "agent-1", "", 0)
-	if _, err := f.client.Report(as("agent-1"), report); err != nil {
-		t.Fatalf("Report once the agent polled: %v", err)
-	}
+}
+
+// A write of an authenticated agent without a row, as one deleted while it
+// ran, is Unavailable with a RetryInfo of two seconds, as Poll answers a row
+// that is gone, to be sent again once the agent's next poll registered it. It
+// stores nothing, writes no row and takes nothing from the leader's ingest
+// rate: after the poll, the same report and the same upload are stored, the
+// upload of over 2 KiB passing a bucket of 1 KiB a second that lets it through
+// only full.
+func TestWritesOfAnUnregisteredAgentAreRetried(t *testing.T) {
+	frozen := time.Now()
+	eachBackend(t, apiOptions{logs: logs.Config{IngestRate: 1 << 10}, clock: func() time.Time { return frozen }}, func(t *testing.T, f *agentAPIFixture) {
+		ctx := context.Background()
+		meta, err := f.store.GetStoreMeta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := &agentv1.ReportRequest{
+			AgentId: "agent-1", StoreId: meta.ID(), AppliedRevision: 1,
+			Tasks: []*agentv1.TaskReport{{Name: "task-1", Uid: "uid-1", Generation: 1, Status: reconciledStatus()}},
+		}
+		upload := &agentv1.UploadLogsRequest{AgentId: "agent-1"}
+		for i := range uint64(4) {
+			upload.Records = append(upload.Records, &agentv1.LogRecord{TaskName: "task-1", TaskUid: "uid-1", Kind: &agentv1.LogRecord_Chunk{Chunk: &taskv1.OutputChunk{
+				Generation: 1, Attempt: 1, Stream: taskv1.OutputStreamKind_OUTPUT_STREAM_KIND_STDOUT, Seq: i, Line: []byte(strings.Repeat("x", 512)),
+			}}})
+		}
+
+		_, reportErr := f.client.Report(as("agent-1"), report)
+		_, uploadErr := f.client.UploadLogs(as("agent-1"), upload)
+		for what, err := range map[string]error{"Report": reportErr, "UploadLogs": uploadErr} {
+			unavailableWithRetry(t, what+" of an agent without a row", err)
+			if msg := grpcstatus.Convert(err).Message(); msg != "agent not registered: poll again" {
+				t.Fatalf("%s of an agent without a row: %q, want the hint to poll again", what, msg)
+			}
+		}
+		if tasks, err := f.store.ListAgentTasks(ctx, "agent-1"); err != nil || len(tasks) != 0 {
+			t.Fatalf("the refused report stored tasks %v: %v", tasks, err)
+		}
+		if recs, err := f.logs.Tail(ctx, "agent-1", "uid-1", 0, 100); err != nil || len(recs) != 0 {
+			t.Fatalf("the refused upload stored %d records: %v", len(recs), err)
+		}
+		if _, err := f.store.GetAgent(ctx, "agent-1"); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("a refused write wrote the agent's row: %v", err)
+		}
+		for _, rpc := range []string{metrics.RPCReport, metrics.RPCUploadLogs} {
+			if got := f.requests(t, rpc, metrics.AgentUnavailable); got != 1 {
+				t.Fatalf("unavailable %s calls: %v, want 1", rpc, got)
+			}
+		}
+
+		f.poll(t, "agent-1", "", 0)
+		if _, err := f.client.Report(as("agent-1"), report); err != nil {
+			t.Fatalf("Report once the agent polled: %v", err)
+		}
+		if _, err := f.client.UploadLogs(as("agent-1"), upload); err != nil {
+			t.Fatalf("UploadLogs once the agent polled: %v", err)
+		}
+		if tasks, err := f.store.ListAgentTasks(ctx, "agent-1"); err != nil || len(tasks) != 1 {
+			t.Fatalf("tasks once the agent polled: %v, %v; want the reported one", tasks, err)
+		}
+		if recs, err := f.logs.Tail(ctx, "agent-1", "uid-1", 0, 100); err != nil || len(recs) != 4 {
+			t.Fatalf("log records once the agent polled: %d, %v; want the four sent", len(recs), err)
+		}
+	})
 }
 
 // The token failures of an agent ID block that ID from its client IP, and no

@@ -22,8 +22,9 @@ import (
 	"github.com/soltiHQ/control-plane/internal/storage"
 )
 
-// ErrUnknownAgent is the error of a report of an agent that has no row: a poll
-// registers the agent before it reports. It is storage.ErrNotFound.
+// ErrUnknownAgent is the error of a report, or of KnownTasks, of an agent that
+// has no row: a poll registers the agent before it writes. It is
+// storage.ErrNotFound.
 var ErrUnknownAgent = fmt.Errorf("%w: report: the agent has no row", storage.ErrNotFound)
 
 // reconciledType is the type of the condition that says whether the agent's
@@ -412,8 +413,16 @@ func capText(s string) string {
 }
 
 // KnownTasks returns the names of the tasks of the agent agentID that podium
-// knows: those of its rollouts, and those it reported, orphans included.
+// knows: those of its rollouts, and those it reported, orphans included. An
+// agent without a row is ErrUnknownAgent.
 func (s *Service) KnownTasks(ctx context.Context, agentID string) (map[string]bool, error) {
+	_, err := s.store.GetAgent(ctx, agentID)
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, ErrUnknownAgent
+	}
+	if err != nil {
+		return nil, err
+	}
 	rollouts, err := storage.AllRollouts(ctx, s.store, s.store.BuildRolloutFilter(storage.RolloutQueryCriteria{AgentID: agentID}))
 	if err != nil {
 		return nil, err

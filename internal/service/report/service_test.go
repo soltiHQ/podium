@@ -466,7 +466,8 @@ func TestApplyRefusals(t *testing.T) {
 }
 
 // KnownTasks names the tasks of an agent that podium knows: those of its
-// rollouts, and those it reported, orphans included.
+// rollouts, and those it reported, orphans included. An agent without a row
+// has none: ErrUnknownAgent, as for a report.
 func TestKnownTasks(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
@@ -484,5 +485,8 @@ func TestKnownTasks(t *testing.T) {
 	}
 	if len(known) != 2 || !known[deployed] || !known["reported"] {
 		t.Fatalf("known tasks %v, want the deployed and the reported one", known)
+	}
+	if known, err := f.svc.KnownTasks(ctx, "unknown"); !errors.Is(err, ErrUnknownAgent) || known != nil {
+		t.Fatalf("KnownTasks of an agent without a row: %v, %v; want ErrUnknownAgent", known, err)
 	}
 }
