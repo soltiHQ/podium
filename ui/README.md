@@ -137,11 +137,10 @@ without a manifest among them with their error, and the orphans, tasks another
 store labelled, with "Delete orphaned tasks" for `agents:edit`. Run history is
 bounded by the archive's retention. Logs are the stored records of a task's
 incarnation, bounded by `history.logs.*`, then followed live: a viewer that
-opens again replays the newest stored records, up to 256 KiB, before it
-follows. Log stream URLs
-carry the inspected task UID so reconnection cannot silently switch to a
-same-name replacement. Modal identifiers are encoded as lowercase UTF-8 hex so
-HTML attribute normalization preserves case-sensitive UID identity.
+opens again replays the newest stored records, up to 256 KiB, before it follows.
+Log stream URLs carry the inspected task UID so reconnection cannot silently
+switch to a same-name replacement. Modal identifiers are encoded as lowercase
+UTF-8 hex so HTML attribute normalization preserves case-sensitive UID identity.
 
 The log and event streams are Server-Sent Events. `http.write_timeout` does not
 end a stream: before each write the stream gives that write 30 seconds instead.

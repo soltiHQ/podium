@@ -1293,12 +1293,12 @@ move leaves `Unavailable` `leader unreachable` with the `x-leader` hint, the
 gRPC address of the leader it tried
 (`TestUnaryLeaderSendsAReportAgainAfterAHandover`). Both of the follower's own
 answers, `leader unreachable` and `not the leader`, carry a `RetryInfo` of 2 s,
-which the SDK waits out before it calls again. The heartbeat of a poll
-waits for no handover: without a reachable leader the poll answers `Unavailable`
-with a `RetryInfo` of 2 s, and the agent polls again. A follower never forwards
-a call that carries `x-podium-forwarded`: it answers it `Unavailable` with the
-hint, so a call crosses one node at most, even when a stale view of the leader
-or nodes that serve gRPC on different ports would send it round
+which the SDK waits out before it calls again. The heartbeat of a poll waits for
+no handover: without a reachable leader the poll answers `Unavailable` with a
+`RetryInfo` of 2 s, and the agent polls again. A follower never forwards a call
+that carries `x-podium-forwarded`: it answers it `Unavailable` with the hint, so
+a call crosses one node at most, even when a stale view of the leader or nodes
+that serve gRPC on different ports would send it round
 (`TestUnaryLeaderAnswersWithTheLeadersGRPCAddress`). The follower that forwarded
 the call passes that answer on with its hint, the refusing node's view of the
 leader. An HTTP forward carries `X-Podium-Forwarded`, which the `Leader`

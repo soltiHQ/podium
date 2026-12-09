@@ -284,10 +284,10 @@ transaction, and so are its reads.
   task reads by (`ListLogRecords`, after an ID and before one, by ascending ID
   or newest first, either way along the index `podium_logs_task`), its run,
   which an eviction reads by, and its size, kind, stream and sequence, from
-  which `ScanLogUsage`
-  counts the usage in one snapshot without reading a body. `AppendLogRecords`
-  checks and encodes every record of a batch first, so that a refused batch
-  writes nothing, and a record under the ID of a stored one replaces it
+  which `ScanLogUsage` counts the usage in one snapshot without reading a body.
+  `AppendLogRecords` checks and encodes every record of a batch first, so that a
+  refused batch writes nothing, and a record under the ID of a stored one
+  replaces it
 - **Change notifications.** A write of an agent row notifies its key
   (`changefeed.RevKey`), and an append of log records the key of each of their
   agents (`changefeed.LogsKey`), with `pg_notify` on `podium_changes`, each key

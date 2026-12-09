@@ -305,9 +305,9 @@ is: a handler whose call meets a leadership error all the same, as the agent API
 does on a leader that lost its leadership, answers it with
 `interceptor.HintLeader`, which sets the hint of the leader the node knows then,
 and the mark of a routing answer, so `UnaryLogger` logs it at WARN as well; with
-no leader known it sets neither.
-`StreamLogger` logs every stream at INFO when it ends, a failed one included, as
-before, but a health `Watch` (see "gRPC" above).
+no leader known it sets neither. `StreamLogger` logs every stream at INFO when
+it ends, a failed one included, as before, but a health `Watch` (see "gRPC"
+above).
 
 ## TLS
 

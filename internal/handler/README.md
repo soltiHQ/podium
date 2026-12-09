@@ -642,11 +642,11 @@ then the poll waits for a change of the agent's revision (`changefeed.RevKey`,
 `TestPollWaitsAndTimesOutAt25s`); then it answers without a desired state. The
 25 s count from the poll's entry, on the API's clock, so the heartbeat and a
 follower's forward of it take from them (`TestPollWaitCountsFromItsEntry`), and
-a caller's deadline that comes first ends the wait at it. A
-follower that does not hold the agent's row yet waits for it as for a change; on
-the leader a row that is gone, as an operator deleted it, answers `Unavailable`,
-and the next poll registers the agent again. As the gRPC listener starts to shut
-down, every poll that waits answers at once (`AgentAPI.Drain`,
+a caller's deadline that comes first ends the wait at it. A follower that does
+not hold the agent's row yet waits for it as for a change; on the leader a row
+that is gone, as an operator deleted it, answers `Unavailable`, and the next
+poll registers the agent again. As the gRPC listener starts to shut down, every
+poll that waits answers at once (`AgentAPI.Drain`,
 `TestDrainAnswersWaitingPolls`).
 
 The desired state is the manifests deployed to the agent, each labelled
@@ -693,13 +693,13 @@ and a rollout's reason is cut to 4 KiB, each text on a UTF-8 boundary
 counts, which it does not bound. The fields of a status or of a condition that
 podium does not know are not stored, so they cannot carry a status past these
 bounds in memory and raft modes, and the database mode, which stores protojson,
-never kept them; their drop is not logged (`TestApplyDropsUnknownFieldsOfStatuses`).
-An entry that cannot be stored, a task without
-a name or with a name, a UID or a store ID over 1 KiB, or a run the archive
-refuses, is left out. What is left out or cut is logged at WARN. The rollout's
-status follows the report as the agent sent it. A report sent again changes
-nothing more, so a follower may forward it again after a handover. Each rollout
-that turned failed records a `sync_failed` issue.
+never kept them; their drop is not logged
+(`TestApplyDropsUnknownFieldsOfStatuses`). An entry that cannot be stored, a
+task without a name or with a name, a UID or a store ID over 1 KiB, or a run the
+archive refuses, is left out. What is left out or cut is logged at WARN. The
+rollout's status follows the report as the agent sent it. A report sent again
+changes nothing more, so a follower may forward it again after a handover. Each
+rollout that turned failed records a `sync_failed` issue.
 
 **UploadLogs.** The leader keeps the records of the tasks it knows of the agent,
 those of its rollouts and those it reported, and drops the rest. The bytes go
@@ -709,8 +709,8 @@ burst of one second's worth: a batch over it is `ResourceExhausted`, with the
 logs service stores the rest, within `history.logs.*`, and drops the records it
 holds already, so a batch sent again stores nothing twice
 (`TestUploadLogsStoresAndWakesTail`). The bytes are taken before the logs store
-them, so the rate bounds what is stored, and given back when the store fails,
-so a batch the agent sends again pays once
+them, so the rate bounds what is stored, and given back when the store fails, so
+a batch the agent sends again pays once
 (`TestUploadWhoseAppendFailsGivesItsBytesBack`); a commit that failed and may
 have landed gives them back too, and the batch sent again pays for it.
 `podium_agent_log_bytes_total` counts the bytes taken in.
