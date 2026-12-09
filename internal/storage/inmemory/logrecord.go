@@ -119,11 +119,12 @@ func (l *logStore) clones(ids []uint64) []*model.LogRecord {
 	return out
 }
 
-// all returns copies of every record, in no order.
+// all returns every record, in no order: the records themselves, which are
+// immutable, so that a snapshot copies none.
 func (l *logStore) all() []*model.LogRecord {
 	out := make([]*model.LogRecord, 0, len(l.records))
 	for _, r := range l.records {
-		out = append(out, r.Clone())
+		out = append(out, r)
 	}
 	return out
 }

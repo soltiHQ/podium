@@ -36,7 +36,9 @@ type SnapshotContent struct {
 // Safe to call concurrently with mutations: the underlying maps are
 // shallow-copied while held under each GenericStore's read lock, and the
 // values are already clones of caller inputs. Callers must not mutate the
-// returned objects; each entity is cloned before releasing the store gate.
+// returned objects; each entity is cloned before releasing the store gate,
+// but for the log records, which are immutable and so shared with the store:
+// a snapshot of the logs costs a slice, not a second copy of them.
 func (s *Store) SnapshotForRaft() SnapshotContent {
 	s.gate.RLock()
 	defer s.gate.RUnlock()
@@ -67,7 +69,8 @@ func (s *Store) SnapshotForRaft() SnapshotContent {
 //
 // Used by the Raft FSM during snapshot-based recovery; must not be called
 // during normal operation. Existing data is dropped. Element pointers are
-// cloned before installation, so callers retain no mutable store aliases.
+// cloned before installation, so callers retain no mutable store aliases; the
+// log records, which are immutable, are installed as they are.
 func (s *Store) RestoreFromSnapshot(c SnapshotContent) {
 	s.gate.Lock()
 	defer s.gate.Unlock()
@@ -91,7 +94,7 @@ func (s *Store) RestoreFromSnapshot(c SnapshotContent) {
 	})
 	s.logs = newLogStore()
 	for _, r := range c.Logs {
-		s.logs.put(r.Clone())
+		s.logs.put(r)
 	}
 }
 

@@ -1718,6 +1718,21 @@ node also snapshots once the records it applied since its last snapshot exceed
 `max_bytes` (see "Log compaction" in `internal/raft/README.md`, which also says
 what the logs cost a raft node's disk).
 
+**Memory.** In memory mode, and on each raft node, the logs live on the heap,
+where a record costs more than its weight: about 360 bytes for a line of up to
+16 bytes and 440 for one of 80, each record with its agent ID, task name and
+task UID (`BenchmarkLogRecordHeap` in `internal/storage/inmemory`, Go 1.27 on
+arm64). Full logs hold about 4.5 times `max_bytes` on the heap with lines of 16
+bytes, 5.6 times with empty lines and 3.1 times with lines of 80 bytes, a raft
+node a little more: at the default 64 MiB of 16-byte lines, about 290 MiB in
+memory mode and 307 MiB on a raft node. A raft node needs more for a moment: up
+to about 2.2 times that while it takes a snapshot, and up to about 3.3 times
+while a follower installs one over a full state, for the snapshot's encoding,
+some 185 bytes a record, and what encoding and decoding allocate. The Go runtime
+also lets the heap grow to twice what is live between two collections unless
+`GOMEMLIMIT` is set. Size a node's memory limit for all of it, or lower
+`max_bytes`; the database mode keeps the logs in the database.
+
 `history.collector.tick_interval` is how often the leader prunes the archive and
 the logs to these bounds. The collector's other settings went with the push path
 (see "Every setting").

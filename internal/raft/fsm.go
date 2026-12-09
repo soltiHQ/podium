@@ -173,9 +173,10 @@ func applyEventOp(hub *event.Hub, op *raftv1.Op) {
 // Snapshot captures the current store state for log compaction.
 //
 // The returned hraft.FSMSnapshot holds a decoupled copy of every entity
-// (shallow-copied maps under each store's read lock, values are clones).
-// Apply may run concurrently with the subsequent Persist call — the
-// snapshot is not observed by later mutations.
+// (shallow-copied maps under each store's read lock, values are clones), and
+// the log records themselves, which are immutable. Apply may run concurrently
+// with the subsequent Persist call — the snapshot is not observed by later
+// mutations.
 //
 // Currently only *inmemory.Store is supported; passing any other backend
 // at construction time results in a descriptive error here.
