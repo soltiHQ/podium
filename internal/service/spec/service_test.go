@@ -196,26 +196,68 @@ func TestDeployRetriesFailedRollout(t *testing.T) {
 	}
 }
 
+// A deploy of an edit of what the spec runs replaces the manifest of a rollout
+// synced at the earlier generation with the edited spec's, and records the
+// agent's new revision in the rollout, which is pending at the new generation
+// until the agent applies it.
 func TestDeployQueuesUpdateForStaleRollout(t *testing.T) {
 	svc, store := mkService(t)
+	ctx := context.Background()
 	ts := mkSpec(t, svc, store, "sp-1", []string{"agent-a"})
 
-	_ = svc.Deploy(context.Background(), "sp-1", nil)
-	rA, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-a"))
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	rA, err := store.GetRollout(ctx, model.RolloutID("sp-1", "agent-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := rA.Manifest()
 	rA.MarkSynced(1)
-	_ = store.UpsertRollout(context.Background(), rA)
-
-	ts.SetTimeoutMs(60_000)
-	if _, err := svc.Upsert(context.Background(), ts, 0); err != nil {
-		t.Fatalf("Upsert: %v", err)
+	if err := store.UpsertRollout(ctx, rA); err != nil {
+		t.Fatal(err)
 	}
 
-	_ = svc.Deploy(context.Background(), "sp-1", nil)
+	ts.SetTimeoutMs(60_000)
+	if _, err := svc.Upsert(ctx, ts, 0); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	edited, err := store.GetSpec(ctx, "sp-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, before := revisions(t, store, "agent-a")
 
-	rA2, _ := store.GetRollout(context.Background(), model.RolloutID("sp-1", "agent-a"))
+	if err := svc.Deploy(ctx, "sp-1", nil); err != nil {
+		t.Fatalf("Deploy of the edit: %v", err)
+	}
+
+	rA2, err := store.GetRollout(ctx, model.RolloutID("sp-1", "agent-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if rA2.Status() != enum.SyncStatusPending || rA2.DesiredGeneration() != 2 || rA2.ObservedGeneration() != 1 {
 		t.Errorf("stale rollout: status %s desired %d observed %d, want pending at 2, observed 1",
 			rA2.Status(), rA2.DesiredGeneration(), rA2.ObservedGeneration())
+	}
+	meta, err := store.GetStoreMeta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := wire.SpecManifest(edited, meta.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(rA2.Manifest(), want) {
+		t.Errorf("rollout manifest %v, want the edited spec's %v", rA2.Manifest(), want)
+	}
+	if proto.Equal(want, first) {
+		t.Fatalf("the edited spec's manifest is the first deploy's: the edit changed nothing the test can see")
+	}
+	_, after := revisions(t, store, "agent-a")
+	if after["agent-a"] <= before["agent-a"] || rA2.Revision() != after["agent-a"] {
+		t.Errorf("revisions: agent %d → %d, rollout %d; want a new revision of the agent recorded in the rollout",
+			before["agent-a"], after["agent-a"], rA2.Revision())
 	}
 }
 
